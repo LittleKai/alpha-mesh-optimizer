@@ -1,0 +1,179 @@
+use crate::types::{
+    CancelToken, EncodedTexture, OptError, TexturePayload, MAX_TEXTURE_DIMENSION,
+    MAX_TEXTURE_RGBA_BYTES,
+};
+use fast_image_resize::images::Image as FirImage;
+use fast_image_resize::{FilterType, PixelType, ResizeAlg, ResizeOptions, Resizer};
+use image::{ImageFormat, ImageReader};
+use std::collections::HashMap;
+use std::io::Cursor;
+
+fn validate_dimensions(w: u32, h: u32) -> Result<(), OptError> {
+    if w == 0 || h == 0 || w > MAX_TEXTURE_DIMENSION || h > MAX_TEXTURE_DIMENSION {
+        return Err(OptError::TextureSafety(format!(
+            "Texture dimensions {w}x{h} exceed cap ({MAX_TEXTURE_DIMENSION}x{MAX_TEXTURE_DIMENSION})."
+        )));
+    }
+    let rgba = (w as u64) * (h as u64) * 4;
+    if rgba > MAX_TEXTURE_RGBA_BYTES {
+        return Err(OptError::TextureSafety(format!(
+            "Texture RGBA size ({rgba} bytes) exceeds 256 MiB cap."
+        )));
+    }
+    Ok(())
+}
+
+pub fn process_textures<F>(
+    textures: &[TexturePayload],
+    max_tex_size: u32,
+    webp_quality: f32,
+    strip_textures: bool,
+    cancel: &CancelToken,
+    mut on_progress: F,
+) -> Result<Vec<Option<EncodedTexture>>, OptError>
+where
+    F: FnMut(usize, usize),
+{
+    if strip_textures || textures.is_empty() {
+        return Ok(vec![None; textures.len()]);
+    }
+
+    let total = textures.len();
+    let mut cache: HashMap<u64, EncodedTexture> = HashMap::new();
+    let mut out = Vec::with_capacity(total);
+    let mut resizer = Resizer::new();
+    let quality_pct = (webp_quality.clamp(0.1, 1.0) * 100.0).round();
+
+    for (idx, tex) in textures.iter().enumerate() {
+        cancel.check()?;
+        if let Some(cached) = cache.get(&tex.content_hash) {
+            out.push(Some(cached.clone()));
+            on_progress(idx + 1, total);
+            continue;
+        }
+
+        let reader = ImageReader::new(Cursor::new(&tex.raw_bytes))
+            .with_guessed_format()
+            .map_err(|e| OptError::TextureSafety(format!("Texture '{}' format error: {e}", tex.name)))?;
+        let detected_fmt = reader.format();
+        let (orig_w, orig_h) = reader
+            .into_dimensions()
+            .map_err(|e| OptError::TextureSafety(format!("Texture '{}' header error: {e}", tex.name)))?;
+        validate_dimensions(orig_w, orig_h)?;
+
+        // Keep original bytes untouched when Keep mode is active and format is glTF-native/WebP
+        if max_tex_size == 0 {
+            if let Some(fmt) = detected_fmt {
+                let (mime, is_webp) = match fmt {
+                    ImageFormat::Png => (Some("image/png"), false),
+                    ImageFormat::Jpeg => (Some("image/jpeg"), false),
+                    ImageFormat::WebP => (Some("image/webp"), true),
+                    _ => (None, false),
+                };
+                if let Some(mime_str) = mime {
+                    let encoded = EncodedTexture {
+                        bytes: tex.raw_bytes.clone(),
+                        mime_type: mime_str.to_string(),
+                        is_webp,
+                        width: orig_w,
+                        height: orig_h,
+                    };
+                    cache.insert(tex.content_hash, encoded.clone());
+                    out.push(Some(encoded));
+                    on_progress(idx + 1, total);
+                    continue;
+                }
+            }
+        }
+
+        let dyn_img = ImageReader::new(Cursor::new(&tex.raw_bytes))
+            .with_guessed_format()
+            .map_err(|e| OptError::TextureSafety(format!("Texture '{}' read error: {e}", tex.name)))?
+            .decode()
+            .map_err(|e| OptError::TextureSafety(format!("Texture '{}' decode error: {e}", tex.name)))?;
+
+        let rgba = dyn_img.to_rgba8();
+        let (src_w, src_h) = rgba.dimensions();
+        validate_dimensions(src_w, src_h)?;
+
+        let (dst_w, dst_h, final_rgba): (u32, u32, Vec<u8>) =
+            if max_tex_size > 0 && src_w.max(src_h) > max_tex_size {
+                let scale = (max_tex_size as f64) / (src_w.max(src_h) as f64);
+                let tw = ((src_w as f64) * scale).round().max(1.0) as u32;
+                let th = ((src_h as f64) * scale).round().max(1.0) as u32;
+                let src_img = FirImage::from_vec_u8(src_w, src_h, rgba.into_raw(), PixelType::U8x4)
+                    .map_err(|e| OptError::TextureSafety(format!("Resize source error: {e}")))?;
+                let mut dst_img = FirImage::new(tw, th, PixelType::U8x4);
+                let resize_opts = ResizeOptions::new()
+                    .resize_alg(ResizeAlg::Convolution(FilterType::Lanczos3));
+                resizer
+                    .resize(&src_img, &mut dst_img, Some(&resize_opts))
+                    .map_err(|e| OptError::TextureSafety(format!("Lanczos3 resize error: {e}")))?;
+                (tw, th, dst_img.into_vec())
+            } else {
+                (src_w, src_h, rgba.into_raw())
+            };
+
+        let webp_mem = webp::Encoder::from_rgba(&final_rgba, dst_w, dst_h).encode(quality_pct);
+        let encoded = EncodedTexture {
+            bytes: webp_mem.to_vec(),
+            mime_type: "image/webp".to_string(),
+            is_webp: true,
+            width: dst_w,
+            height: dst_h,
+        };
+        cache.insert(tex.content_hash, encoded.clone());
+        out.push(Some(encoded));
+        on_progress(idx + 1, total);
+    }
+
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::fnv1a_64;
+    use image::{ImageBuffer, Rgba};
+
+    #[test]
+    fn resizes_and_deduplicates_textures_to_webp() {
+        let mut img = ImageBuffer::<Rgba<u8>, Vec<u8>>::new(64, 32);
+        for (x, y, px) in img.enumerate_pixels_mut() {
+            *px = Rgba([(x * 3) as u8, (y * 7) as u8, 180, 255]);
+        }
+        let mut png_bytes = Vec::new();
+        img.write_to(&mut Cursor::new(&mut png_bytes), ImageFormat::Png)
+            .unwrap();
+        let hash = fnv1a_64(&png_bytes);
+        let payloads = vec![
+            TexturePayload {
+                name: "TexA".to_string(),
+                mime_type: "image/png".to_string(),
+                raw_bytes: png_bytes.clone(),
+                width: 64,
+                height: 32,
+                content_hash: hash,
+            },
+            TexturePayload {
+                name: "TexB_dup".to_string(),
+                mime_type: "image/png".to_string(),
+                raw_bytes: png_bytes,
+                width: 64,
+                height: 32,
+                content_hash: hash,
+            },
+        ];
+
+        let encoded = process_textures(&payloads, 32, 0.8, false, &CancelToken::new(), |_, _| {})
+            .unwrap();
+        assert_eq!(encoded.len(), 2);
+        let t0 = encoded[0].as_ref().unwrap();
+        assert!(t0.is_webp);
+        assert_eq!(t0.width, 32);
+        assert_eq!(t0.height, 16);
+        assert_eq!(&t0.bytes[0..4], b"RIFF");
+        assert_eq!(&t0.bytes[8..12], b"WEBP");
+        assert_eq!(t0.bytes, encoded[1].as_ref().unwrap().bytes);
+    }
+}

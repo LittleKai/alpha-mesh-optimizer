@@ -1,0 +1,262 @@
+﻿<#
+.SYNOPSIS
+    Build ALPHA Mesh Optimizer Windows Desktop & CLI release.
+
+.DESCRIPTION
+    - Update version in Cargo.toml, package.json, and src-tauri/tauri.conf.json
+    - Run pre-build verification (cargo test, cargo clippy, npm run build)
+    - Build release binaries (alpha-mesh-optimizer.exe + mesh-opt-cli.exe)
+    - Package portable Windows ZIP (and optional NSIS/MSI setup) into build/release/
+
+.PARAMETER Version
+    Semantic version string (e.g. "1.0.0" or "v1.0.0").
+
+.PARAMETER Targets
+    Comma-separated build targets: "windows" (default), "installer", "cli".
+
+.PARAMETER SkipVersionUpdate
+    Skip updating version fields in project manifests.
+
+.PARAMETER SkipChecks
+    Skip cargo test, cargo clippy, and tsc checks before building.
+#>
+
+param(
+    [Parameter(Mandatory = $true)]
+    [string]$Version,
+
+    [string]$Targets = "windows",
+
+    [switch]$SkipVersionUpdate,
+
+    [switch]$SkipChecks
+)
+
+$ErrorActionPreference = "Stop"
+
+function Write-Step {
+    param([string]$Message)
+    Write-Host ""
+    Write-Host "=== $Message ===" -ForegroundColor Cyan
+    Write-Host ""
+}
+
+function Write-Success {
+    param([string]$Message)
+    Write-Host "[OK] $Message" -ForegroundColor Green
+}
+
+function Write-Err {
+    param([string]$Message)
+    Write-Host "[ERROR] $Message" -ForegroundColor Red
+}
+
+function Write-Utf8NoBom {
+    param([string]$FilePath, [string]$Text)
+    $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+    [System.IO.File]::WriteAllText($FilePath, $Text, $utf8NoBom)
+}
+
+# --- Resolve project root ---
+
+$ProjectRoot = Split-Path -Parent (Split-Path -Parent (Split-Path -Parent (Split-Path -Parent $PSScriptRoot)))
+if (-not (Test-Path (Join-Path $ProjectRoot "Cargo.toml"))) {
+    $ProjectRoot = Split-Path -Parent (Split-Path -Parent (Split-Path -Parent $PSScriptRoot))
+}
+if (-not (Test-Path (Join-Path $ProjectRoot "Cargo.toml"))) {
+    $ProjectRoot = (Get-Location).Path
+}
+if (-not (Test-Path (Join-Path $ProjectRoot "Cargo.toml")) -or -not (Test-Path (Join-Path $ProjectRoot "src-tauri\tauri.conf.json"))) {
+    Write-Err "Could not locate Cargo.toml and src-tauri\tauri.conf.json from $ProjectRoot."
+    exit 1
+}
+
+Set-Location $ProjectRoot
+
+# --- Parse & validate version ---
+
+$SemVer = ($Version.Trim()) -replace '^v', ''
+if ($SemVer -notmatch '^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$') {
+    Write-Err "Invalid semantic version: '$Version' (expected e.g. 1.0.0 or v1.0.0)."
+    exit 1
+}
+$TagVersion = "v$SemVer"
+
+$TargetList = $Targets.Split(',') | ForEach-Object { $_.Trim().ToLower() } | Where-Object { $_ }
+$BuildWindows = ($TargetList -contains "windows") -or ($TargetList -contains "installer")
+$BuildInstaller = $TargetList -contains "installer"
+$BuildCliOnly = ($TargetList -contains "cli") -and (-not $BuildWindows)
+
+Write-Host "Project root : $ProjectRoot"
+Write-Host "Version      : $SemVer ($TagVersion)"
+Write-Host "Targets      : $($TargetList -join ', ')"
+
+# --- Update version manifests (UTF-8 without BOM) ---
+
+if (-not $SkipVersionUpdate) {
+    Write-Step "Updating version to $SemVer"
+
+    $CargoPath = Join-Path $ProjectRoot "Cargo.toml"
+    $CargoText = [System.IO.File]::ReadAllText($CargoPath, (New-Object System.Text.UTF8Encoding($false)))
+    $UpdatedCargo = [regex]::Replace(
+        $CargoText,
+        '(\[workspace\.package\][\s\S]*?^version\s*=\s*")[^"]+(")',
+        ('${1}' + $SemVer + '${2}'),
+        [System.Text.RegularExpressions.RegexOptions]::Multiline
+    )
+    Write-Utf8NoBom -FilePath $CargoPath -Text $UpdatedCargo
+    Write-Success "Cargo.toml -> $SemVer"
+
+    $PkgPath = Join-Path $ProjectRoot "package.json"
+    $PkgText = [System.IO.File]::ReadAllText($PkgPath, (New-Object System.Text.UTF8Encoding($false)))
+    $UpdatedPkg = [regex]::Replace($PkgText, '("version"\s*:\s*")[^"]+(")', ('${1}' + $SemVer + '${2}'), 1)
+    Write-Utf8NoBom -FilePath $PkgPath -Text $UpdatedPkg
+    Write-Success "package.json -> $SemVer"
+
+    $TauriPath = Join-Path $ProjectRoot "src-tauri\tauri.conf.json"
+    $TauriText = [System.IO.File]::ReadAllText($TauriPath, (New-Object System.Text.UTF8Encoding($false)))
+    $UpdatedTauri = [regex]::Replace($TauriText, '("version"\s*:\s*")[^"]+(")', ('${1}' + $SemVer + '${2}'), 1)
+    Write-Utf8NoBom -FilePath $TauriPath -Text $UpdatedTauri
+    Write-Success "src-tauri/tauri.conf.json -> $SemVer"
+}
+
+# --- Pre-build checks ---
+
+if (-not $SkipChecks) {
+    Write-Step "Running pre-build checks (cargo test, clippy, frontend build)"
+
+    & cmd /c "cargo test --workspace"
+    if ($LASTEXITCODE -ne 0) {
+        Write-Err "cargo test --workspace failed!"
+        exit 1
+    }
+    Write-Success "cargo test passed"
+
+    & cmd /c "cargo clippy --workspace --all-targets -- -D warnings"
+    if ($LASTEXITCODE -ne 0) {
+        Write-Err "cargo clippy failed!"
+        exit 1
+    }
+    Write-Success "cargo clippy clean"
+
+    & cmd /c "npm run build"
+    if ($LASTEXITCODE -ne 0) {
+        Write-Err "Frontend build (tsc && vite build) failed!"
+        exit 1
+    }
+    Write-Success "Frontend dist/ built"
+}
+
+# --- Build CLI ---
+
+Write-Step "Building release CLI (mesh-opt-cli.exe)"
+& cmd /c "cargo build --release -p mesh-opt-cli"
+if ($LASTEXITCODE -ne 0) {
+    Write-Err "cargo build --release -p mesh-opt-cli failed!"
+    exit 1
+}
+
+$CliExe = Join-Path $ProjectRoot "target\release\mesh-opt-cli.exe"
+if (-not (Test-Path $CliExe)) {
+    Write-Err "Missing built CLI at $CliExe"
+    exit 1
+}
+Write-Success "CLI built: $CliExe"
+
+if ($BuildCliOnly) {
+    Write-Step "CLI-only build completed!"
+    exit 0
+}
+
+# --- Build Tauri Desktop App ---
+
+$ReleaseDir = Join-Path $ProjectRoot "build\release"
+if (Test-Path $ReleaseDir) {
+    Remove-Item $ReleaseDir -Recurse -Force
+}
+New-Item -ItemType Directory -Path $ReleaseDir -Force | Out-Null
+
+if ($BuildWindows) {
+    $BundleFlag = if ($BuildInstaller) { "" } else { " --no-bundle" }
+    Write-Step "Building Windows Desktop (release$BundleFlag)"
+
+    & cmd /c "npx tauri build$BundleFlag"
+    if ($LASTEXITCODE -ne 0) {
+        Write-Err "npx tauri build failed!"
+        exit 1
+    }
+
+    $GuiExe = Join-Path $ProjectRoot "target\release\alpha-mesh-optimizer.exe"
+    if (-not (Test-Path $GuiExe)) {
+        Write-Err "Desktop binary not found at $GuiExe"
+        exit 1
+    }
+
+    # --- Package portable ZIP (GUI + CLI + notices + quickstart) ---
+
+    $StageDir = Join-Path $ReleaseDir "portable-staging"
+    New-Item -ItemType Directory -Path $StageDir -Force | Out-Null
+
+    Copy-Item $GuiExe (Join-Path $StageDir "alpha-mesh-optimizer.exe") -Force
+    Copy-Item $CliExe (Join-Path $StageDir "mesh-opt-cli.exe") -Force
+
+    $NoticesPath = Join-Path $ProjectRoot "THIRD_PARTY_NOTICES.md"
+    if (Test-Path $NoticesPath) {
+        Copy-Item $NoticesPath (Join-Path $StageDir "THIRD_PARTY_NOTICES.md") -Force
+    }
+
+    $QuickStart = @"
+ALPHA Mesh Optimizer v$SemVer — Portable Windows Package
+======================================================
+
+1. GUI Desktop App:
+   Run 'alpha-mesh-optimizer.exe' (requires Windows 10/11 64-bit + Microsoft Edge WebView2 Runtime).
+   Drag & drop '.glb', '.gltf', '.fbx', or '.obj' files (80 MB - 2+ GB) to analyze & optimize
+   with LED Screen UV protection and export compressed '.glb' (EXT_meshopt_compression + WebP)
+   compatible with ALPHA Creative LED Studio (LumiStage).
+
+2. Batch CLI:
+   mesh-opt-cli.exe optimize <input.fbx|.glb|.gltf|.obj> -o <output.glb> --ratio 0.5 --max-tex 2048
+
+3. Download & Documentation:
+   https://giaiphapsangtao.com/studio/mesh-optimizer
+"@
+    Write-Utf8NoBom -FilePath (Join-Path $StageDir "README-QUICKSTART.txt") -Text $QuickStart
+
+    $ZipDest = Join-Path $ReleaseDir "alpha-mesh-optimizer-windows-v$SemVer.zip"
+    Write-Step "Compressing Windows Portable -> ZIP"
+    Compress-Archive -Path "$StageDir\*" -DestinationPath $ZipDest -Force
+    Remove-Item $StageDir -Recurse -Force
+
+    $ZipSize = [math]::Round((Get-Item $ZipDest).Length / 1MB, 2)
+    Write-Success "Windows Portable ZIP: $ZipDest ($ZipSize MB)"
+
+    if ($BuildInstaller) {
+        $NsisExe = Get-ChildItem -Path (Join-Path $ProjectRoot "target\release\bundle\nsis") -Filter "*.exe" -File -ErrorAction SilentlyContinue | Select-Object -First 1
+        if ($NsisExe) {
+            $SetupDest = Join-Path $ReleaseDir "alpha-mesh-optimizer-setup-v$SemVer.exe"
+            Copy-Item $NsisExe.FullName $SetupDest -Force
+            Write-Success "NSIS Installer: $SetupDest"
+        }
+        $MsiFile = Get-ChildItem -Path (Join-Path $ProjectRoot "target\release\bundle\msi") -Filter "*.msi" -File -ErrorAction SilentlyContinue | Select-Object -First 1
+        if ($MsiFile) {
+            $MsiDest = Join-Path $ReleaseDir "alpha-mesh-optimizer-setup-v$SemVer.msi"
+            Copy-Item $MsiFile.FullName $MsiDest -Force
+            Write-Success "MSI Installer: $MsiDest"
+        }
+    }
+}
+
+# --- Summary ---
+
+Write-Step "Build completed!"
+$Artifacts = Get-ChildItem $ReleaseDir -File
+Write-Host "Artifacts in build/release/:" -ForegroundColor Yellow
+foreach ($f in $Artifacts) {
+    $Size = [math]::Round($f.Length / 1MB, 2)
+    Write-Host "  - $($f.Name)  ($Size MB)"
+}
+
+Write-Host ""
+Write-Host "Next step: run release.ps1 to publish to Backblaze B2 (and optional GitHub Release)." -ForegroundColor Cyan
+exit 0

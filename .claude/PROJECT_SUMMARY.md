@@ -1,0 +1,87 @@
+# PROJECT SUMMARY — ALPHA Mesh Optimizer
+
+**Last Updated:** 2026-11-28 · **Session:** 1 · **Setup baseline:** 2026-11-27 · **applied:** 2026-11-28 · **mode:** new
+
+> File này phản ánh **trạng thái hiện tại**. Không dùng làm changelog hay bug-fix log — lỗi im lặng ghi vào `.claude/IMPORTANT_FIXED_BUGS.md`; lỗi vặt không ghi đâu cả.
+
+**Chỉ cập nhật file này khi trạng thái đổi:** dòng `Last Updated` + `Session`, bảng Trạng thái (`⏳/🚧/✅`), Giả định, Cấu trúc file, Phụ thuộc hoặc `Known Issues & TODOs` (mục xong hoàn toàn thì xóa khỏi TODO). **Giữ gọn:** ô `Ghi chú` viết ngắn theo *cái gì* + symbol chính; không ghi chi tiết UI hay lịch sử. Ngưỡng giữ gọn: **7,500 bytes** LF — vượt ngưỡng phải dọn trước khi thêm.
+
+---
+
+## 1. Tổng quan
+
+- **Loại:** Windows Desktop App (Tauri v2) + Native Headless CLI (`mesh-opt-cli.exe`).
+- **Artifact bàn giao:** `target/release/alpha-mesh-optimizer.exe`, `target/release/mesh-opt-cli.exe`, gói `build/release/alpha-mesh-optimizer-windows-v<version>.zip` và `mesh-optimizer-app/version.json` trên B2 CDN.
+- **Bằng chứng "xong":** `cargo test --workspace`, `cargo clippy --workspace --all-targets -- -D warnings`, `npm run build` pass + roundtrip `scripts/verify-led-studio-roundtrip.mjs` + kiểm tra artifact `.exe`/`.zip` hoặc HTTP 200 CDN khi release.
+- **Tech stack:** Rust (`mesh-opt-core`, `mesh-opt-cli`, Tauri v2), C bridge (`ufbx`), TypeScript + Vite (`src/`), PowerShell (`build-and-release`) · **Package manager:** `cargo` + `npm` · **Phân phối:** Backblaze B2 (`mesh-optimizer-app/`).
+
+## 2. Trạng thái
+
+| Hạng mục | Trạng thái | File liên quan | Ghi chú |
+|---|---|---|---|
+| Core Ingest (GLB/glTF/FBX/OBJ) | ✅ | `crates/mesh-opt-core/src/ingest/{glb_reader,ufbx_reader}.rs` | Đọc `EXT_meshopt_compression`, `ufbx` streaming + `memory_limit_bytes`, reject `.skp` có hướng dẫn |
+| Analyze & LED Protection | ✅ | `crates/mesh-opt-core/src/analyze.rs` | Đếm tris/area/hotspots theo m², tự khóa anim/skin, `<24` tris, tên LED và panel phẳng |
+| Weld, Simplify & Meshopt Encode | ✅ | `crates/mesh-opt-core/src/{weld,meshopt_facade}.rs` | QEM có kiểm `calc_uv_offset_and_scale_checked`, `convert_indices_checked`, encode v0/v1 đa luồng |
+| WebP Textures & GLB Writer | ✅ | `crates/mesh-opt-core/src/{texture,glb_writer,pipeline}.rs` | Dedupe & resize texture WebP, ép cap `64 MiB/view` & `256 MiB/GLB`, khóa overwrite đầu vào |
+| CLI & Tauri Desktop UI | ✅ | `crates/mesh-opt-cli/src/main.rs`, `src-tauri/src/lib.rs`, `src/main.ts` | Song ngữ VI/EN, `CancelToken`, progress channel, icon Tauri & drag-drop |
+| Build & Release B2 Skill | ✅ | `.agents/skills/build-and-release/scripts/{build,release,upload-b2}.ps1` | Build ZIP portable (`v1.0.0`), upload B2 `mesh-optimizer-app/` giữ 3 bản mới nhất |
+
+## 3. Giả định đang giữ
+
+| Giả định | Giá trị | Suy ra từ đâu |
+|---|---|---|
+| Giới hạn RAM WebView & ufbx | `memLimitMb = 2048` mặc định | `src/main.ts` & `src-tauri/src/lib.rs` |
+| Giới hạn Meshopt WebGL2 Importer | `64 MiB` / bufferView · `256 MiB` / GLB · cảnh báo `> 1.5M` tris | `glb_writer.rs` & LumiStage Web Importer |
+| Nén Texture mặc định | `max_tex = 2048px`, `webp_quality = 0.80` | `crates/mesh-opt-cli/src/main.rs` & `src/main.ts` |
+| SketchUp `.skp` | Từ chối trực tiếp, yêu cầu export `.glb`/`.fbx` | `analyze.rs::rejects_skp_with_guided_error` |
+| Kênh phát hành mặc định | Backblaze B2 `alpha-studio/mesh-optimizer-app/` | `.agents/skills/build-and-release/SKILL.md` |
+
+## 4. Cấu trúc file
+
+```text
+Cargo.toml · package.json · vite.config.ts    Workspace Rust, Vite TS UI
+crates/mesh-opt-core/src/                     Core Rust: ingest, analyze, weld, simplify, texture, glb_writer, pipeline
+crates/mesh-opt-core/vendor/ufbx/             C ufbx + ufbx_bridge.{h,c}
+crates/mesh-opt-cli/src/main.rs               Headless CLI (analyze, optimize)
+src-tauri/                                    Tauri v2 shell, commands IPC, icons, capabilities
+src/                                          Frontend Vite/TS song ngữ (main.ts, i18n.ts, styles.css)
+scripts/verify-led-studio-roundtrip.mjs       Kiểm tra roundtrip CLI <-> LumiStage decoder
+.agents/skills/build-and-release/             Skill & scripts PowerShell đóng gói / phát hành B2
+.claude/{IMPORTANT_FIXED_BUGS,SMOKE_TEST_CHECKLIST}.md  Bẫy im lặng & checklist kiểm tay
+```
+
+## 5. Kiến trúc & luồng dữ liệu
+
+```mermaid
+flowchart LR
+    UI["src/main.ts UI"] -->|Tauri invoke + Channel| TAURI["src-tauri/src/lib.rs"]
+    CLI["mesh-opt-cli.exe"] --> PIPE["pipeline::optimize_file"]
+    TAURI --> PIPE
+    PIPE --> ING["ingest::{glb_reader,ufbx_reader}"]
+    ING --> ANA["analyze + LED lock"]
+    ANA --> OPT["weld + meshopt_facade + texture"]
+    OPT --> WR["glb_writer -> .glb (EXT_meshopt_compression)"]
+```
+
+| Sau khi đổi / ghi ở | Phải invalidate | Cơ chế | Quên thì bị |
+|---|---|---|---|
+| `Cargo.toml` / `package.json` / `tauri.conf.json` | Phiên bản giữa 3 file & B2 `version.json` | Tự động qua `build.ps1` + `upload-b2.ps1` (`thủ công` nếu sửa tay) | Lệch version giữa GUI, CLI và link tải web |
+| `crates/mesh-opt-core/` encoder hoặc GLB layout | Bản giải mã của LumiStage | **Thủ công** chạy `scripts/verify-led-studio-roundtrip.mjs` | LumiStage fail import dù `cargo test` xanh |
+| `.agents/skills/` hoặc worktree mới trên Windows | `.claude/skills` junction (gitignored) | **Thủ công** chạy `cmd /c mklink /J .claude\skills .agents\skills` | Claude Code trên worktree mới thiếu skill cục bộ |
+
+## 6. Phụ thuộc & tài nguyên ngoài
+
+- **Crates chính:** `meshopt`, `gltf` (`names, extensions, extras`), `image`, `webp`, `fast_image_resize`, `rayon`, `clap`, `tauri` (`2.x`).
+- **JS/Tauri:** `@tauri-apps/api` (`~2.12.0`), `@tauri-apps/plugin-dialog` (`~2.8.0`), `vite`, `typescript`.
+- **Release secrets:** `upload-b2.ps1` đọc `B2_ACCESS_KEY_ID`, `B2_SECRET_ACCESS_KEY`, `B2_BUCKET_NAME`, `CDN_BASE_URL` từ biến môi trường hoặc `.env` của backend ngoài repo (chỉ dùng tên biến, không lưu giá trị).
+
+## 7. Known Issues & TODOs
+
+### 🔴 Cao
+- Chưa có mục mở.
+
+### 🟡 Trung bình
+- [ ] Repo độc lập: hiện nằm trong `tools/alpha-mesh-optimizer/` chưa khởi tạo `.git` và GitHub `origin` remote (nên `release.ps1` đang `[SKIP]` bước GitHub Release).
+
+### 🟢 Thấp
+- [ ] Bộ cài NSIS/MSI: mới phát hành Portable ZIP vì máy build chưa cấu hình `makensis`/`candle`.

@@ -1,0 +1,174 @@
+use mesh_opt_core::pipeline::{analyze_file, optimize_file};
+use mesh_opt_core::types::{
+    AnalysisReport, CancelToken, JobConfig, OptimizationReport, ProgressEvent,
+};
+use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use tauri::ipc::Channel;
+use tauri::State;
+
+pub struct AppState {
+    pub active_cancel: Arc<Mutex<Option<Arc<AtomicBool>>>>,
+    pub initial_file: Option<String>,
+}
+
+struct ActiveJobGuard {
+    slot: Arc<Mutex<Option<Arc<AtomicBool>>>>,
+}
+
+impl Drop for ActiveJobGuard {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.slot.lock() {
+            *guard = None;
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Capabilities {
+    pub version: &'static str,
+    pub supported_extensions: Vec<&'static str>,
+    pub cpu_threads: usize,
+    pub initial_file: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OptimizeRequest {
+    pub input_path: String,
+    pub output_path: String,
+    pub ratio: f32,
+    pub target_error: f32,
+    pub max_tex_size: u32,
+    pub webp_quality: f32,
+    pub strip_textures: bool,
+    pub locked_meshes: Vec<usize>,
+    pub memory_limit_mb: Option<usize>,
+}
+
+fn acquire_job_slot(
+    slot: &Arc<Mutex<Option<Arc<AtomicBool>>>>,
+) -> Result<(CancelToken, ActiveJobGuard), String> {
+    let mut guard = slot
+        .lock()
+        .map_err(|_| "Internal job lock poisoned.".to_string())?;
+    if guard.is_some() {
+        return Err("Another analysis or optimization job is already running.".to_string());
+    }
+    let cancel = CancelToken::new();
+    *guard = Some(cancel.arc());
+    Ok((
+        cancel,
+        ActiveJobGuard {
+            slot: Arc::clone(slot),
+        },
+    ))
+}
+
+#[tauri::command]
+fn get_capabilities(state: State<'_, AppState>) -> Capabilities {
+    let cpu_threads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4);
+    Capabilities {
+        version: mesh_opt_core::core_version(),
+        supported_extensions: vec![".glb", ".gltf", ".fbx", ".obj"],
+        cpu_threads,
+        initial_file: state.initial_file.clone(),
+    }
+}
+
+#[tauri::command]
+async fn analyze_stage(
+    path: String,
+    mem_limit_mb: Option<usize>,
+    state: State<'_, AppState>,
+) -> Result<AnalysisReport, String> {
+    let (cancel, _job_guard) = acquire_job_slot(&state.active_cancel)?;
+    let mem_bytes = mem_limit_mb.unwrap_or(2048).saturating_mul(1024 * 1024);
+
+    let res = tauri::async_runtime::spawn_blocking(move || {
+        analyze_file(&PathBuf::from(path), mem_bytes, &cancel).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| format!("Worker task panicked: {e}"))?;
+
+    res
+}
+
+#[tauri::command]
+async fn optimize_stage(
+    req: OptimizeRequest,
+    on_progress: Channel<ProgressEvent>,
+    state: State<'_, AppState>,
+) -> Result<OptimizationReport, String> {
+    let (cancel, _job_guard) = acquire_job_slot(&state.active_cancel)?;
+    let mem_bytes = req
+        .memory_limit_mb
+        .unwrap_or(2048)
+        .saturating_mul(1024 * 1024);
+
+    let cfg = JobConfig {
+        ratio: req.ratio,
+        target_error: req.target_error,
+        max_tex_size: req.max_tex_size,
+        webp_quality: req.webp_quality,
+        strip_textures: req.strip_textures,
+        use_auto_locks: false, // UI passes explicit final lock set
+        locked_meshes: req.locked_meshes.into_iter().collect::<HashSet<_>>(),
+        memory_limit_bytes: mem_bytes,
+    };
+
+    let in_path = PathBuf::from(req.input_path);
+    let out_path = PathBuf::from(req.output_path);
+
+    let res = tauri::async_runtime::spawn_blocking(move || {
+        optimize_file(&in_path, &out_path, &cfg, &cancel, |ev| {
+            let _ = on_progress.send(ev);
+        })
+        .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| format!("Worker task panicked: {e}"))?;
+
+    res
+}
+
+#[tauri::command]
+fn cancel_optimization(state: State<'_, AppState>) -> bool {
+    if let Ok(guard) = state.active_cancel.lock() {
+        if let Some(flag) = guard.as_ref() {
+            flag.store(true, Ordering::SeqCst);
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    let initial_file = std::env::args()
+        .nth(1)
+        .filter(|p| PathBuf::from(p).is_file());
+
+    let app_state = AppState {
+        active_cancel: Arc::new(Mutex::new(None)),
+        initial_file,
+    };
+
+    tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
+        .manage(app_state)
+        .invoke_handler(tauri::generate_handler![
+            get_capabilities,
+            analyze_stage,
+            optimize_stage,
+            cancel_optimization
+        ])
+        .run(tauri::generate_context!())
+        .expect("error while running tauri application");
+}

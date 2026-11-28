@@ -1,0 +1,316 @@
+use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use thiserror::Error;
+
+pub const MAX_MESHOPT_VIEW_BYTES: usize = 67_108_864; // 64 MiB
+pub const MAX_MESHOPT_TOTAL_BYTES: usize = 268_435_456; // 256 MiB
+pub const WEB_IMPORT_MAX_TRIS: usize = 1_500_000;
+pub const MAX_TEXTURE_DIMENSION: u32 = 16_384;
+pub const MAX_TEXTURE_RGBA_BYTES: u64 = 268_435_456; // 256 MiB
+
+#[derive(Debug, Error)]
+pub enum OptError {
+    #[error("Unsupported format (.skp): Export SketchUp files to .glb or .fbx first before optimizing.")]
+    UnsupportedSkp,
+    #[error("Unsupported format (.dae): Collada > 80 MB is deferred to v1.1; export to .glb or .fbx first.")]
+    UnsupportedDae,
+    #[error("Unsupported file extension: {0}")]
+    UnsupportedFormat(String),
+    #[error("Forbidden glTF extension '{0}': re-export without Draco or KTX2/BasisU compression.")]
+    ForbiddenGltfExtension(String),
+    #[error("Invalid input geometry: {0}")]
+    InvalidGeometry(String),
+    #[error("Invalid Meshopt parameters: {0}")]
+    InvalidMeshopt(String),
+    #[error("Meshopt bufferView cap exceeded on mesh '{mesh}': {bytes} bytes > {limit} bytes (64 MiB). Try a lower triangle ratio or split the mesh.")]
+    BufferViewCapExceeded {
+        mesh: String,
+        bytes: usize,
+        limit: usize,
+    },
+    #[error("Aggregate Meshopt decoded size cap exceeded: {bytes} bytes > {limit} bytes (256 MiB). Try a lower triangle ratio.")]
+    TotalMeshoptCapExceeded { bytes: usize, limit: usize },
+    #[error("Memory limit exceeded while loading scene: {0}")]
+    MemoryLimitExceeded(String),
+    #[error("Texture safety check failed: {0}")]
+    TextureSafety(String),
+    #[error("Path safety error: {0}")]
+    PathSafety(String),
+    #[error("Refusing to overwrite input file in-place: choose a different output path.")]
+    SameInputOutputPath,
+    #[error("Optimization cancelled by user.")]
+    Cancelled,
+    #[error("Ingest failed: {0}")]
+    Ingest(String),
+    #[error("IO error: {0}")]
+    Io(#[from] std::io::Error),
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct CancelToken {
+    flag: Arc<AtomicBool>,
+}
+
+impl CancelToken {
+    pub fn new() -> Self {
+        Self {
+            flag: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    pub fn from_arc(flag: Arc<AtomicBool>) -> Self {
+        Self { flag }
+    }
+
+    pub fn arc(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.flag)
+    }
+
+    pub fn cancel(&self) {
+        self.flag.store(true, Ordering::SeqCst);
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.flag.load(Ordering::Relaxed)
+    }
+
+    pub fn check(&self) -> Result<(), OptError> {
+        if self.is_cancelled() {
+            Err(OptError::Cancelled)
+        } else {
+            Ok(())
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "UPPERCASE")]
+pub enum AlphaMode {
+    #[default]
+    Opaque,
+    Mask,
+    Blend,
+}
+
+#[derive(Debug, Clone)]
+pub struct TexturePayload {
+    pub name: String,
+    pub mime_type: String,
+    pub raw_bytes: Vec<u8>,
+    pub width: u32,
+    pub height: u32,
+    pub content_hash: u64,
+}
+
+#[derive(Debug, Clone)]
+pub struct EncodedTexture {
+    pub bytes: Vec<u8>,
+    pub mime_type: String,
+    pub is_webp: bool,
+    pub width: u32,
+    pub height: u32,
+}
+
+#[derive(Debug, Clone)]
+pub struct StageMaterial {
+    pub name: String,
+    pub base_color_factor: [f32; 4],
+    pub roughness_factor: f32,
+    pub metallic_factor: f32,
+    pub emissive_factor: [f32; 3],
+    pub alpha_mode: AlphaMode,
+    pub alpha_cutoff: f32,
+    pub double_sided: bool,
+    pub base_color_texture: Option<usize>,
+}
+
+impl Default for StageMaterial {
+    fn default() -> Self {
+        Self {
+            name: "DefaultMaterial".to_string(),
+            base_color_factor: [0.65, 0.67, 0.70, 1.0],
+            roughness_factor: 0.65,
+            metallic_factor: 0.0,
+            emissive_factor: [0.0, 0.0, 0.0],
+            alpha_mode: AlphaMode::Opaque,
+            alpha_cutoff: 0.5,
+            double_sided: false,
+            base_color_texture: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct StageMesh {
+    pub id: usize,
+    pub name: String,
+    pub positions: Vec<[f32; 3]>,
+    pub normals: Vec<[f32; 3]>,
+    pub uvs: Vec<[f32; 2]>,
+    pub indices: Vec<u32>,
+    pub material_index: Option<usize>,
+    pub has_skin_or_morph: bool,
+}
+
+impl StageMesh {
+    pub fn tri_count(&self) -> usize {
+        self.indices.len() / 3
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct StageNode {
+    pub name: String,
+    /// Column-major 4x4 local transform relative to parent node.
+    pub matrix: [f32; 16],
+    pub mesh_index: Option<usize>,
+    pub children: Vec<usize>,
+    pub is_animated: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct StageScene {
+    pub name: String,
+    pub root_nodes: Vec<usize>,
+    pub nodes: Vec<StageNode>,
+    pub meshes: Vec<StageMesh>,
+    pub materials: Vec<StageMaterial>,
+    pub textures: Vec<TexturePayload>,
+    pub has_animations: bool,
+    pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct JobConfig {
+    pub ratio: f32,
+    pub target_error: f32,
+    /// 0 = Keep original textures, > 0 = max edge in px (e.g. 2048 or 1024)
+    pub max_tex_size: u32,
+    /// 0.0..=1.0 (e.g. 0.80)
+    pub webp_quality: f32,
+    pub strip_textures: bool,
+    #[serde(default = "default_true")]
+    pub use_auto_locks: bool,
+    pub locked_meshes: HashSet<usize>,
+    pub memory_limit_bytes: usize,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+impl Default for JobConfig {
+    fn default() -> Self {
+        Self {
+            ratio: 0.5,
+            target_error: 0.02,
+            max_tex_size: 2048,
+            webp_quality: 0.80,
+            strip_textures: false,
+            use_auto_locks: true,
+            locked_meshes: HashSet::new(),
+            memory_limit_bytes: 2 * 1024 * 1024 * 1024,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProgressEvent {
+    pub phase: String,
+    pub done: usize,
+    pub total: usize,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HotspotItem {
+    pub name: String,
+    pub tris: usize,
+    pub area_m2: f64,
+    pub tris_per_m2: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MeshAnalysisItem {
+    pub index: usize,
+    pub name: String,
+    pub tris: usize,
+    pub vertex_count: usize,
+    pub hard_locked: bool,
+    pub auto_locked: bool,
+    pub lock_reason: String,
+    pub min_extent_m: f32,
+    pub max_extent_m: f32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AnalysisReport {
+    pub file_name: String,
+    pub file_bytes: u64,
+    pub total_tris: usize,
+    pub unique_tris: usize,
+    pub mesh_count: usize,
+    pub unique_mesh_count: usize,
+    pub texture_count: usize,
+    pub max_tex_dim: u32,
+    pub surface_area_m2: f64,
+    pub footprint_area_m2: f64,
+    pub max_extent_m: f64,
+    pub tris_per_m2: u64,
+    pub meshes_per_m2: f64,
+    pub scale_anomaly: Option<String>,
+    pub heavy: bool,
+    pub exceeds_web_tri_cap: bool,
+    pub has_animations: bool,
+    pub hotspots: Vec<HotspotItem>,
+    pub reasons: Vec<String>,
+    pub warnings: Vec<String>,
+    pub meshes: Vec<MeshAnalysisItem>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MeshOptResultItem {
+    pub index: usize,
+    pub name: String,
+    pub before_tris: usize,
+    pub after_tris: usize,
+    pub actual_error: f32,
+    pub skipped: bool,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OptimizationReport {
+    pub input_path: String,
+    pub output_path: String,
+    pub input_bytes: u64,
+    pub output_bytes: u64,
+    pub byte_savings_pct: f64,
+    pub before_tris: usize,
+    pub after_tris: usize,
+    pub tri_savings_pct: f64,
+    pub mesh_count: usize,
+    pub texture_count: usize,
+    pub elapsed_ms: u64,
+    pub exceeds_web_tri_cap: bool,
+    pub warnings: Vec<String>,
+    pub mesh_results: Vec<MeshOptResultItem>,
+}
+
+pub fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for &b in bytes {
+        hash ^= b as u64;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash
+}

@@ -1,0 +1,11 @@
+target/
+node_modules/
+dist/
+build/
+*.tmp
+*.glb.tmp
+*.bak
+src-tauri/gen/
+.claude/skills
+.DS_Store
+Thumbs.db
