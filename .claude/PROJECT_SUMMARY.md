@@ -24,7 +24,7 @@
 | Weld, Simplify & Meshopt Encode | ✅ | `crates/mesh-opt-core/src/{weld,meshopt_facade}.rs` | QEM có kiểm `calc_uv_offset_and_scale_checked`, `convert_indices_checked`, encode v0/v1 đa luồng |
 | WebP Textures & GLB Writer | ✅ | `crates/mesh-opt-core/src/{texture,glb_writer,pipeline}.rs` | Dedupe & resize texture WebP, ép cap `64 MiB/view` & `256 MiB/GLB`, khóa overwrite đầu vào |
 | CLI & Tauri Desktop UI | ✅ | `crates/mesh-opt-cli/src/main.rs`, `src-tauri/src/lib.rs`, `src/main.ts` | Song ngữ VI/EN, `CancelToken`, progress channel, icon Tauri & drag-drop |
-| Build & Release B2 Skill | ✅ | `.agents/skills/build-and-release/scripts/{build,release,upload-b2}.ps1` | Build ZIP portable (`v1.0.0`), upload B2 `mesh-optimizer-app/` giữ 3 bản mới nhất |
+| Build & Release B2 Skill | ✅ | `.agents/skills/build-and-release/scripts/{build,release,upload-b2}.ps1` | Build ZIP portable (`v1.0.1`), upload B2 `mesh-optimizer-app/` giữ 3 bản mới nhất |
 | Self-update GUI | ✅ | `src-tauri/src/{updater.rs,update.ps1}` | `check_update` lúc boot, `install_update` tải + kiểm `size`/`sha256` qua PowerShell, thay file sau khi app thoát |
 
 ## 3. Giả định đang giữ
