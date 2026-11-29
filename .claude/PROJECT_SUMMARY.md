@@ -1,6 +1,6 @@
 # PROJECT SUMMARY — ALPHA Mesh Optimizer
 
-**Last Updated:** 2026-11-28 · **Session:** 1 · **Setup baseline:** 2026-11-27 · **applied:** 2026-11-28 · **mode:** new
+**Last Updated:** 2026-11-29 · **Session:** 2 · **Setup baseline:** 2026-11-27 · **applied:** 2026-11-28 · **mode:** new
 
 > File này phản ánh **trạng thái hiện tại**. Không dùng làm changelog hay bug-fix log — lỗi im lặng ghi vào `.claude/IMPORTANT_FIXED_BUGS.md`; lỗi vặt không ghi đâu cả.
 
@@ -25,6 +25,7 @@
 | WebP Textures & GLB Writer | ✅ | `crates/mesh-opt-core/src/{texture,glb_writer,pipeline}.rs` | Dedupe & resize texture WebP, ép cap `64 MiB/view` & `256 MiB/GLB`, khóa overwrite đầu vào |
 | CLI & Tauri Desktop UI | ✅ | `crates/mesh-opt-cli/src/main.rs`, `src-tauri/src/lib.rs`, `src/main.ts` | Song ngữ VI/EN, `CancelToken`, progress channel, icon Tauri & drag-drop |
 | Build & Release B2 Skill | ✅ | `.agents/skills/build-and-release/scripts/{build,release,upload-b2}.ps1` | Build ZIP portable (`v1.0.0`), upload B2 `mesh-optimizer-app/` giữ 3 bản mới nhất |
+| Self-update GUI | ✅ | `src-tauri/src/{updater.rs,update.ps1}` | `check_update` lúc boot, `install_update` tải + kiểm `size`/`sha256` qua PowerShell, thay file sau khi app thoát |
 
 ## 3. Giả định đang giữ
 
@@ -35,6 +36,7 @@
 | Nén Texture mặc định | `max_tex = 2048px`, `webp_quality = 0.80` | `crates/mesh-opt-cli/src/main.rs` & `src/main.ts` |
 | SketchUp `.skp` | Từ chối trực tiếp, yêu cầu export `.glb`/`.fbx` | `analyze.rs::rejects_skp_with_guided_error` |
 | Kênh phát hành mặc định | Backblaze B2 `alpha-studio/mesh-optimizer-app/` | `.agents/skills/build-and-release/SKILL.md` |
+| Mạng của app | Chỉ updater (Rust) GET prefix B2 ghim sẵn, kiểm toàn vẹn `sha256` (chưa ký số); webview `connect-src 'none'` | `updater.rs::pick_update` |
 
 ## 4. Cấu trúc file
 
@@ -81,7 +83,7 @@ flowchart LR
 - Chưa có mục mở.
 
 ### 🟡 Trung bình
-- [ ] Repo độc lập: hiện nằm trong `tools/alpha-mesh-optimizer/` chưa khởi tạo `.git` và GitHub `origin` remote (nên `release.ps1` đang `[SKIP]` bước GitHub Release).
+- Chưa có mục mở.
 
 ### 🟢 Thấp
 - [ ] Bộ cài NSIS/MSI: mới phát hành Portable ZIP vì máy build chưa cấu hình `makensis`/`candle`.

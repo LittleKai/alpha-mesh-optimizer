@@ -66,7 +66,7 @@ Khi đã có rào chắn code + test `bug_<N>` khoá hoàn toàn một bẫy, r�
 ## 🔒 BẢO MẬT
 
 - **Không** ghi API key, B2 key, `GITHUB_TOKEN`, password hoặc connection string thật vào bất kỳ file nào (kể cả comment, test fixture, `.claude/*.md`). Chỉ dùng placeholder `<YOUR_API_KEY>`.
-- **100% Offline Desktop:** `src-tauri/tauri.conf.json` giữ `connect-src 'none'`; ứng dụng GUI/CLI không gửi model 3D, texture hay đường dẫn cục bộ của người dùng ra mạng.
+- **Xử lý offline:** `src-tauri/tauri.conf.json` giữ `connect-src 'none'`; GUI/CLI không gửi model 3D, texture hay đường dẫn cục bộ ra mạng. Ngoại lệ duy nhất: `src-tauri/src/updater.rs` GET `version.json` + `.zip` theo prefix B2 ghim sẵn, bắt buộc khớp `sha256` để kiểm toàn vẹn file tải (chưa phải chữ ký số độc lập).
 - **Credential phát hành:** script upload B2 chỉ đọc biến môi trường tại runtime hoặc file `.env` ở backend ngoài repo này; cấm đóng gói `.env` vào `dist/`, `src-tauri/` hoặc in giá trị secret ra stdout/log.
 - **An toàn file & I/O:** giữ kiểm tra path traversal trên URI glTF ngoài thư mục gốc, cấm ghi đè trực tiếp file đầu vào (`pipeline::pipeline_refuses_in_place_overwrite`) và escape HTML (`esc`) khi render tên mesh/đường dẫn ra DOM.
 

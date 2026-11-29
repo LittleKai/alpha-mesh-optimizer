@@ -10,6 +10,8 @@ use std::sync::{Arc, Mutex};
 use tauri::ipc::Channel;
 use tauri::State;
 
+mod updater;
+
 pub struct AppState {
     pub active_cancel: Arc<Mutex<Option<Arc<AtomicBool>>>>,
     pub initial_file: Option<String>,
@@ -149,6 +151,24 @@ fn cancel_optimization(state: State<'_, AppState>) -> bool {
     false
 }
 
+#[tauri::command]
+async fn check_update() -> Result<updater::UpdateInfo, String> {
+    tauri::async_runtime::spawn_blocking(updater::check)
+        .await
+        .map_err(|e| format!("Worker task panicked: {e}"))?
+}
+
+#[tauri::command]
+async fn install_update(app: tauri::AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+    // Hold the job slot so no optimization starts while the update is staged.
+    let (_cancel, _job_guard) = acquire_job_slot(&state.active_cancel)?;
+    tauri::async_runtime::spawn_blocking(updater::download_and_stage)
+        .await
+        .map_err(|e| format!("Worker task panicked: {e}"))??;
+    app.exit(0);
+    Ok(())
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let initial_file = std::env::args()
@@ -167,7 +187,9 @@ pub fn run() {
             get_capabilities,
             analyze_stage,
             optimize_stage,
-            cancel_optimization
+            cancel_optimization,
+            check_update,
+            install_update
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

@@ -1,0 +1,56 @@
+# Self-update helper for ALPHA Mesh Optimizer.
+# Inputs come only from AMO_* environment variables set by src-tauri/src/updater.rs
+# (never interpolated into the script text). Written to disk with a UTF-8 BOM so
+# Windows PowerShell 5.1 reads the Vietnamese strings correctly.
+param([Parameter(Mandatory = $true)][ValidateSet('download', 'apply')][string]$Phase)
+
+$ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
+$zip = Join-Path $env:AMO_WORK 'update.zip'
+$stage = Join-Path $env:AMO_WORK 'extracted'
+$log = Join-Path $env:AMO_WORK 'update.log'
+function Write-Log($msg) { Add-Content -LiteralPath $log -Value "[$(Get-Date -Format s)] $msg" -Encoding UTF8 }
+
+if ($Phase -eq 'download') {
+    try {
+        [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+        Invoke-WebRequest -UseBasicParsing -TimeoutSec 300 -Uri $env:AMO_URL -OutFile $zip
+        $len = (Get-Item -LiteralPath $zip).Length
+        if ($len -ne [int64]$env:AMO_SIZE) { throw "Size mismatch: got $len bytes, expected $env:AMO_SIZE." }
+        $hash = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash
+        if ($hash -ne $env:AMO_SHA256) { throw 'SHA-256 mismatch: downloaded package is corrupted or tampered.' }
+        Expand-Archive -LiteralPath $zip -DestinationPath $stage -Force
+        if (-not (Test-Path -LiteralPath (Join-Path $stage $env:AMO_EXE))) { throw "$env:AMO_EXE is missing from the package." }
+        exit 0
+    } catch {
+        Write-Log $_
+        [Console]::Error.WriteLine($_.Exception.Message)
+        exit 1
+    }
+}
+
+# apply: wait for the running app to exit, copy the new files over it, restart.
+try {
+    Wait-Process -Id ([int]$env:AMO_PID) -Timeout 30 -ErrorAction SilentlyContinue
+    $done = $false
+    for ($i = 0; $i -lt 10 -and -not $done; $i++) {
+        try {
+            Copy-Item -Path (Join-Path $stage '*') -Destination $env:AMO_APP_DIR -Recurse -Force
+            $done = $true
+        } catch {
+            Write-Log $_
+            Start-Sleep -Seconds 1
+        }
+    }
+    if (-not $done) { throw 'Không ghi đè được file ứng dụng (mesh-opt-cli.exe đang chạy hoặc thư mục chỉ đọc). / Could not replace app files.' }
+    Start-Process -FilePath (Join-Path $env:AMO_APP_DIR $env:AMO_EXE)
+    Remove-Item -LiteralPath $env:AMO_WORK -Recurse -Force -ErrorAction SilentlyContinue
+    exit 0
+} catch {
+    Write-Log $_
+    Add-Type -AssemblyName PresentationFramework
+    [System.Windows.MessageBox]::Show("Cập nhật thất bại / Update failed:`n$($_.Exception.Message)`n`nLog: $log", 'ALPHA Mesh Optimizer') | Out-Null
+    $old = Join-Path $env:AMO_APP_DIR $env:AMO_EXE
+    if (Test-Path -LiteralPath $old) { Start-Process -FilePath $old }
+    exit 1
+}

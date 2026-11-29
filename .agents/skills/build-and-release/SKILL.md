@@ -72,7 +72,7 @@ powershell -NoProfile -ExecutionPolicy Bypass `
 
 ## Storage & Retention on Backblaze B2
 
-- Manifest: `mesh-optimizer-app/version.json` (UTF-8 without BOM, `assets` array with `browser_download_url` + `size`)
+- Remote manifest key on B2: `mesh-optimizer-app/version.json` (`https://download.giaiphapsangtao.com/file/alpha-studio/mesh-optimizer-app/version.json`, UTF-8 without BOM, `assets` array with `browser_download_url` + `size` + `sha256`). `browser_download_url` MUST start with `updater.rs::RELEASE_PREFIX` (`https://download.giaiphapsangtao.com/file/alpha-studio/mesh-optimizer-app/releases/`) and include a valid `sha256`, or installed clients will reject the update; always publish via `upload-b2.ps1` without overriding `CDN_BASE_URL`.
 - Binaries: `mesh-optimizer-app/releases/alpha-mesh-optimizer-windows-v<version>.zip` (and optional setup executable)
 - Retention: `upload-b2.ps1` keeps the **`KeepVersions` (default `3`)** newest semantic versions in `mesh-optimizer-app/releases/` and deletes older ones.
 - Backend B2 orphan cleanup (`alpha-studio-backend/server/routes/admin.js` `APP_RELEASE_PREFIXES`) allowlists `mesh-optimizer-app/` so release files are protected.

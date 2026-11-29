@@ -76,6 +76,13 @@ interface OptimizationReport {
   warnings: string[];
 }
 
+interface UpdateInfo {
+  current: string;
+  latest: string;
+  notes: string;
+  available: boolean;
+}
+
 function esc(value: unknown): string {
   return String(value ?? '').replace(/[&<>"']/g, (ch) =>
     ({
@@ -104,7 +111,23 @@ const state = {
   progressMsg: '',
   errorMsg: '',
   result: null as OptimizationReport | null,
+  update: null as UpdateInfo | null,
+  updating: false,
 };
+
+async function installUpdate() {
+  if (state.busy || state.updating) return;
+  state.updating = true;
+  state.errorMsg = '';
+  render();
+  try {
+    await invoke('install_update'); // app exits and restarts on success
+  } catch (err) {
+    state.errorMsg = String(err);
+    state.updating = false;
+    render();
+  }
+}
 
 function defaultOutPath(inPath: string): string {
   const clean = inPath.trim();
@@ -115,7 +138,7 @@ function defaultOutPath(inPath: string): string {
 }
 
 async function analyzePath(filePath: string) {
-  if (!filePath || state.busy) return;
+  if (!filePath || state.busy || state.updating) return;
   state.busy = true;
   state.errorMsg = '';
   state.result = null;
@@ -147,7 +170,7 @@ async function analyzePath(filePath: string) {
 }
 
 async function browseInputFile() {
-  if (state.busy) return;
+  if (state.busy || state.updating) return;
   const selected = await open({
     multiple: false,
     title: t(state.lang, 'Chọn file sân khấu 3D', 'Select 3D Stage File'),
@@ -162,7 +185,7 @@ async function browseInputFile() {
 }
 
 async function runOptimize() {
-  if (!state.analysis || !state.inputPath || state.busy) return;
+  if (!state.analysis || !state.inputPath || state.busy || state.updating) return;
   const outPath = await save({
     title: t(state.lang, 'Lưu GLB đã tối ưu', 'Save Optimized GLB'),
     defaultPath: defaultOutPath(state.inputPath),
@@ -288,7 +311,8 @@ function render() {
         </div>
       </div>
       <div class="topbar-actions">
-        <span class="pill">${esc(t(L, `100% Offline · ${state.caps?.cpuThreads ?? '-'} luồng`, `100% Offline · ${state.caps?.cpuThreads ?? '-'} threads`))}</span>
+        ${state.update ? `<button id="updateBtn" type="button" class="btn primary small" title="${esc(state.update.notes)}" ${state.busy || state.updating ? 'disabled' : ''}>${esc(state.updating ? t(L, 'Đang tải bản cập nhật...', 'Downloading update...') : t(L, `Cập nhật v${state.update.latest}`, `Update to v${state.update.latest}`))}</button>` : ''}
+        <span class="pill">${esc(t(L, `Xử lý offline · ${state.caps?.cpuThreads ?? '-'} luồng`, `Offline processing · ${state.caps?.cpuThreads ?? '-'} threads`))}</span>
         <button id="langToggle" type="button" class="btn small">${L === 'vi' ? 'EN' : 'VI'}</button>
       </div>
     </header>
@@ -300,7 +324,7 @@ function render() {
         <div class="dropzone-note">${esc(t(L, 'File .skp (SketchUp): hãy Export sang .glb hoặc .fbx trước khi tối ưu.', '.skp (SketchUp): please Export to .glb or .fbx before optimizing.'))}</div>
       </div>
       <div>
-        <button id="openBtn" type="button" class="btn primary" ${state.busy ? 'disabled' : ''}>${esc(t(L, 'Chọn File 3D...', 'Open 3D File...'))}</button>
+        <button id="openBtn" type="button" class="btn primary" ${state.busy || state.updating ? 'disabled' : ''}>${esc(t(L, 'Chọn File 3D...', 'Open 3D File...'))}</button>
       </div>
     </section>
 
@@ -396,7 +420,7 @@ function render() {
           <div class="callout">${esc(t(L, 'Đầu ra dùng EXT_meshopt_compression (ATTRIBUTES v0 + TRIANGLES v1), giới hạn 64 MiB/view & 256 MiB/GLB.', 'Output uses EXT_meshopt_compression (ATTRIBUTES v0 + TRIANGLES v1) within 64 MiB/view & 256 MiB/GLB caps.'))}</div>
 
           <div class="actions-row">
-            <button id="optimizeBtn" type="button" class="btn primary" ${state.busy ? 'disabled' : ''}>${esc(t(L, 'Tối ưu & Xuất .GLB...', 'Optimize & Export .GLB...'))}</button>
+            <button id="optimizeBtn" type="button" class="btn primary" ${state.busy || state.updating ? 'disabled' : ''}>${esc(t(L, 'Tối ưu & Xuất .GLB...', 'Optimize & Export .GLB...'))}</button>
           </div>
         </div>
       </section>
@@ -412,6 +436,9 @@ function wireEvents() {
   document.getElementById('langToggle')?.addEventListener('click', () => {
     state.lang = state.lang === 'vi' ? 'en' : 'vi';
     render();
+  });
+  document.getElementById('updateBtn')?.addEventListener('click', () => {
+    void installUpdate();
   });
   document.getElementById('openBtn')?.addEventListener('click', () => {
     void browseInputFile();
@@ -499,6 +526,15 @@ async function boot() {
     };
   }
   render();
+
+  invoke<UpdateInfo>('check_update')
+    .then((u) => {
+      if (u.available) {
+        state.update = u;
+        render();
+      }
+    })
+    .catch((err) => console.debug('check_update skipped:', err));
 
   try {
     await getCurrentWebview().onDragDropEvent((event) => {

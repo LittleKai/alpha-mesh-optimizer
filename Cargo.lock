@@ -37,6 +37,7 @@ name = "alpha-mesh-optimizer"
 version = "1.0.0"
 dependencies = [
  "mesh-opt-core",
+ "semver",
  "serde",
  "serde_json",
  "tauri",

@@ -96,6 +96,12 @@ if (-not $BucketName) { $BucketName = "alpha-studio" }
 if (-not $CdnBase) { $CdnBase = "https://download.giaiphapsangtao.com/file/$BucketName" }
 $CdnBase = $CdnBase.TrimEnd('/')
 
+$ExpectedCdnBase = "https://download.giaiphapsangtao.com/file/alpha-studio"
+if ($CdnBase -cne $ExpectedCdnBase) {
+    Write-Err "CDN URL '$CdnBase' does not match updater.rs RELEASE_PREFIX ('$ExpectedCdnBase/$AppPrefix/releases/'). Refusing to publish broken update manifest."
+    exit 1
+}
+
 # --- Locate build artifacts ---
 
 $ReleaseDir = Join-Path $ProjectRoot "build\release"
@@ -194,11 +200,13 @@ foreach ($f in $Files) {
     Upload-B2File -LocalPath $f.FullName -RemoteKey $RemoteKey -ContentType $MimeType | Out-Null
 
     $PublicUrl = "$CdnBase/$RemoteKey"
+    $Sha256 = (Get-FileHash -LiteralPath $f.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
     $AssetsList += [ordered]@{
         name                 = $f.Name
         browser_download_url = $PublicUrl
         size                 = $f.Length
         content_type         = $MimeType
+        sha256               = $Sha256
     }
 }
 
