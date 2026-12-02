@@ -1,0 +1,799 @@
+use crate::analyze::{classify_mesh_lock, is_led_named};
+use crate::meshopt_facade::optimize_cache_and_fetch;
+use crate::types::{
+    CancelToken, OptError, StageMesh, StageNode, StageScene, MAX_MESHOPT_TOTAL_BYTES,
+};
+use std::collections::{BTreeMap, HashMap, HashSet};
+
+const MAX_CHUNK_VERTICES: usize = 500_000;
+const MAX_CHUNK_INDICES: usize = 2_000_000;
+
+const IDENTITY_MAT4: [f32; 16] = [
+    1.0, 0.0, 0.0, 0.0,
+    0.0, 1.0, 0.0, 0.0,
+    0.0, 0.0, 1.0, 0.0,
+    0.0, 0.0, 0.0, 1.0,
+];
+
+fn mul_mat4(a: &[f32; 16], b: &[f32; 16]) -> [f32; 16] {
+    let mut out = [0.0f32; 16];
+    for c in 0..4 {
+        for r in 0..4 {
+            out[c * 4 + r] = a[r] * b[c * 4]
+                + a[4 + r] * b[c * 4 + 1]
+                + a[8 + r] * b[c * 4 + 2]
+                + a[12 + r] * b[c * 4 + 3];
+        }
+    }
+    out
+}
+
+fn transform_point(m: &[f32; 16], p: [f32; 3]) -> [f32; 3] {
+    let w = m[3] * p[0] + m[7] * p[1] + m[11] * p[2] + m[15];
+    let inv_w = if w.abs() > 1e-6 { 1.0 / w } else { 1.0 };
+    [
+        (m[0] * p[0] + m[4] * p[1] + m[8] * p[2] + m[12]) * inv_w,
+        (m[1] * p[0] + m[5] * p[1] + m[9] * p[2] + m[13]) * inv_w,
+        (m[2] * p[0] + m[6] * p[1] + m[10] * p[2] + m[14]) * inv_w,
+    ]
+}
+
+/// Returns `(upper_left_3x3_det, inverse_transpose_3x3_row_major)` for normal transformation.
+fn normal_matrix_3x3(m: &[f32; 16]) -> (f64, [[f64; 3]; 3]) {
+    // Column-major 4x4 -> row-major 3x3:
+    // row 0: m[0], m[4], m[8]
+    // row 1: m[1], m[5], m[9]
+    // row 2: m[2], m[6], m[10]
+    let a00 = m[0] as f64;
+    let a01 = m[4] as f64;
+    let a02 = m[8] as f64;
+    let a10 = m[1] as f64;
+    let a11 = m[5] as f64;
+    let a12 = m[9] as f64;
+    let a20 = m[2] as f64;
+    let a21 = m[6] as f64;
+    let a22 = m[10] as f64;
+
+    let c00 = a11 * a22 - a12 * a21;
+    let c01 = -(a10 * a22 - a12 * a20);
+    let c02 = a10 * a21 - a11 * a20;
+    let c10 = -(a01 * a22 - a02 * a21);
+    let c11 = a00 * a22 - a02 * a20;
+    let c12 = -(a00 * a21 - a01 * a20);
+    let c20 = a01 * a12 - a02 * a11;
+    let c21 = -(a00 * a12 - a02 * a10);
+    let c22 = a00 * a11 - a01 * a10;
+
+    let det = a00 * c00 + a01 * c01 + a02 * c02;
+    if det.abs() > 1e-12 {
+        let inv = 1.0 / det;
+        // (M^-1)^T = cof(M) / det(M)
+        (
+            det,
+            [
+                [c00 * inv, c01 * inv, c02 * inv],
+                [c10 * inv, c11 * inv, c12 * inv],
+                [c20 * inv, c21 * inv, c22 * inv],
+            ],
+        )
+    } else {
+        (
+            det,
+            [
+                [a00, a01, a02],
+                [a10, a11, a12],
+                [a20, a21, a22],
+            ],
+        )
+    }
+}
+
+fn transform_normal(nrm_mat: &[[f64; 3]; 3], n: [f32; 3]) -> [f32; 3] {
+    let x = nrm_mat[0][0] * n[0] as f64 + nrm_mat[0][1] * n[1] as f64 + nrm_mat[0][2] * n[2] as f64;
+    let y = nrm_mat[1][0] * n[0] as f64 + nrm_mat[1][1] * n[1] as f64 + nrm_mat[1][2] * n[2] as f64;
+    let z = nrm_mat[2][0] * n[0] as f64 + nrm_mat[2][1] * n[1] as f64 + nrm_mat[2][2] * n[2] as f64;
+    let len = (x * x + y * y + z * z).sqrt();
+    if len > 1e-8 && len.is_finite() {
+        [(x / len) as f32, (y / len) as f32, (z / len) as f32]
+    } else {
+        [0.0, 1.0, 0.0]
+    }
+}
+
+fn estimate_mesh_decoded_bytes(verts: usize, indices: usize) -> usize {
+    let idx_stride = if verts > 65_535 { 4 } else { 2 };
+    verts
+        .saturating_mul(32)
+        .saturating_add(indices.saturating_mul(idx_stride))
+}
+
+struct MergeInstance {
+    node_idx: Option<usize>,
+    mesh_idx: usize,
+    world: [f32; 16],
+}
+
+fn is_protected_instance(
+    mesh: &StageMesh,
+    mesh_idx: usize,
+    node_name: &str,
+    ancestor_animated: bool,
+    locked_set: &HashSet<usize>,
+) -> bool {
+    if ancestor_animated || mesh.has_skin_or_morph {
+        return true;
+    }
+    if is_led_named(&mesh.name) || is_led_named(node_name) {
+        return true;
+    }
+    let (_, _, lock_reason) = classify_mesh_lock(mesh, false);
+    if lock_reason == "planar_panel" {
+        return true;
+    }
+    if locked_set.contains(&mesh_idx) && lock_reason != "small" {
+        return true;
+    }
+    false
+}
+
+fn resolve_roots(scene: &StageScene) -> Vec<usize> {
+    if !scene.root_nodes.is_empty() {
+        return scene.root_nodes.clone();
+    }
+    let mut is_child = vec![false; scene.nodes.len()];
+    for nd in &scene.nodes {
+        for &c in &nd.children {
+            if c < is_child.len() {
+                is_child[c] = true;
+            }
+        }
+    }
+    let roots: Vec<usize> = (0..scene.nodes.len()).filter(|i| !is_child[*i]).collect();
+    if roots.is_empty() {
+        (0..scene.nodes.len()).collect()
+    } else {
+        roots
+    }
+}
+
+/// Merges static, non-LED, non-locked mesh instances grouped by `material_index`,
+/// baking world transforms into vertex streams and updating `scene.nodes`/`scene.meshes`.
+/// Returns the number of source mesh instances absorbed into merged chunks.
+pub fn merge_static_by_material(
+    scene: &mut StageScene,
+    locked_set: &HashSet<usize>,
+    cancel: &CancelToken,
+) -> Result<usize, OptError> {
+    if scene.meshes.len() < 2 && scene.nodes.len() < 2 {
+        return Ok(0);
+    }
+
+    let mut groups: BTreeMap<Option<usize>, Vec<MergeInstance>> = BTreeMap::new();
+    let mut kept_mesh_counts: HashMap<usize, usize> = HashMap::new();
+
+    if scene.nodes.is_empty() {
+        for (mi, mesh) in scene.meshes.iter().enumerate() {
+            if is_protected_instance(mesh, mi, &mesh.name, false, locked_set) {
+                *kept_mesh_counts.entry(mi).or_default() += 1;
+            } else {
+                groups
+                    .entry(mesh.material_index)
+                    .or_default()
+                    .push(MergeInstance {
+                        node_idx: None,
+                        mesh_idx: mi,
+                        world: IDENTITY_MAT4,
+                    });
+            }
+        }
+    } else {
+        struct WalkCtx<'a> {
+            scene: &'a StageScene,
+            locked_set: &'a HashSet<usize>,
+            groups: &'a mut BTreeMap<Option<usize>, Vec<MergeInstance>>,
+            kept_mesh_counts: &'a mut HashMap<usize, usize>,
+            visited: HashSet<usize>,
+        }
+
+        fn walk(
+            ctx: &mut WalkCtx<'_>,
+            node_idx: usize,
+            parent_mat: &[f32; 16],
+            parent_animated: bool,
+        ) {
+            if node_idx >= ctx.scene.nodes.len() || !ctx.visited.insert(node_idx) {
+                return;
+            }
+            let nd = &ctx.scene.nodes[node_idx];
+            let world = mul_mat4(parent_mat, &nd.matrix);
+            let animated = parent_animated || nd.is_animated;
+
+            if let Some(mi) = nd.mesh_index {
+                if let Some(mesh) = ctx.scene.meshes.get(mi) {
+                    if is_protected_instance(mesh, mi, &nd.name, animated, ctx.locked_set) {
+                        *ctx.kept_mesh_counts.entry(mi).or_default() += 1;
+                    } else {
+                        ctx.groups
+                            .entry(mesh.material_index)
+                            .or_default()
+                            .push(MergeInstance {
+                                node_idx: Some(node_idx),
+                                mesh_idx: mi,
+                                world,
+                            });
+                    }
+                }
+            }
+
+            for &child in &nd.children {
+                walk(ctx, child, &world, animated);
+            }
+            ctx.visited.remove(&node_idx);
+        }
+
+        let roots = resolve_roots(scene);
+        let mut ctx = WalkCtx {
+            scene,
+            locked_set,
+            groups: &mut groups,
+            kept_mesh_counts: &mut kept_mesh_counts,
+            visited: HashSet::new(),
+        };
+        for r in roots {
+            walk(&mut ctx, r, &IDENTITY_MAT4, false);
+        }
+    }
+
+    // Material groups with < 2 instances stay untouched.
+    let mut mergeable_groups: Vec<(Option<usize>, Vec<MergeInstance>)> = Vec::new();
+    for (mat_idx, instances) in groups {
+        if instances.len() >= 2 {
+            mergeable_groups.push((mat_idx, instances));
+        } else {
+            for inst in instances {
+                *kept_mesh_counts.entry(inst.mesh_idx).or_default() += 1;
+            }
+        }
+    }
+
+    if mergeable_groups.is_empty() {
+        return Ok(0);
+    }
+
+    // Check Meshopt decoded 256 MiB budget before baking instanced copies.
+    let unmerged_bytes: usize = scene
+        .meshes
+        .iter()
+        .map(|m| estimate_mesh_decoded_bytes(m.positions.len(), m.indices.len()))
+        .sum();
+    let mut post_merge_bytes: usize = kept_mesh_counts
+        .keys()
+        .filter_map(|&mi| scene.meshes.get(mi))
+        .map(|m| estimate_mesh_decoded_bytes(m.positions.len(), m.indices.len()))
+        .sum();
+    for (_, instances) in &mergeable_groups {
+        let mut chunk_v = 0usize;
+        let mut chunk_i = 0usize;
+        for inst in instances {
+            let m = &scene.meshes[inst.mesh_idx];
+            let mv = m.positions.len();
+            let mi = m.indices.len();
+            if chunk_v > 0 && (chunk_v + mv > MAX_CHUNK_VERTICES || chunk_i + mi > MAX_CHUNK_INDICES) {
+                post_merge_bytes = post_merge_bytes.saturating_add(estimate_mesh_decoded_bytes(chunk_v, chunk_i));
+                chunk_v = 0;
+                chunk_i = 0;
+            }
+            chunk_v += mv;
+            chunk_i += mi;
+        }
+        if chunk_v > 0 {
+            post_merge_bytes = post_merge_bytes.saturating_add(estimate_mesh_decoded_bytes(chunk_v, chunk_i));
+        }
+    }
+
+    let safe_budget = (MAX_MESHOPT_TOTAL_BYTES * 85) / 100;
+    if post_merge_bytes > safe_budget && post_merge_bytes > unmerged_bytes {
+        scene.warnings.push(
+            "Skipped static mesh merge because baking instanced geometry would approach the 256 MiB Meshopt decoded cap.".to_string(),
+        );
+        return Ok(0);
+    }
+
+    let mut merged_source_nodes: HashSet<usize> = HashSet::new();
+    let mut merged_instance_count = 0usize;
+    let mut merged_meshes: Vec<StageMesh> = Vec::new();
+
+    for (mat_idx, instances) in mergeable_groups {
+        cancel.check()?;
+        let base_name = match mat_idx.and_then(|i| scene.materials.get(i)) {
+            Some(mat) if !mat.name.trim().is_empty() => format!("Merged_{}", mat.name.trim()),
+            Some(mat_idx_val) => {
+                let _ = mat_idx_val;
+                "Merged_Material".to_string()
+            }
+            None => "Merged_Default".to_string(),
+        };
+
+        let mut chunk_idx = 0usize;
+        let mut positions: Vec<[f32; 3]> = Vec::new();
+        let mut normals: Vec<[f32; 3]> = Vec::new();
+        let mut uvs: Vec<[f32; 2]> = Vec::new();
+        let mut indices: Vec<u32> = Vec::new();
+
+        let flush_chunk = |chunk_idx: &mut usize,
+                           positions: &mut Vec<[f32; 3]>,
+                           normals: &mut Vec<[f32; 3]>,
+                           uvs: &mut Vec<[f32; 2]>,
+                           indices: &mut Vec<u32>,
+                           out: &mut Vec<StageMesh>|
+         -> Result<(), OptError> {
+            if positions.is_empty() || indices.is_empty() {
+                positions.clear();
+                normals.clear();
+                uvs.clear();
+                indices.clear();
+                return Ok(());
+            }
+            *chunk_idx += 1;
+            let name = if *chunk_idx == 1 {
+                base_name.clone()
+            } else {
+                format!("{base_name}_{}", *chunk_idx)
+            };
+            let (opt_pos, opt_nrm, opt_uv, opt_idx) =
+                optimize_cache_and_fetch(positions, normals, uvs, indices)?;
+            out.push(StageMesh {
+                id: 0,
+                name,
+                positions: opt_pos,
+                normals: opt_nrm,
+                uvs: opt_uv,
+                indices: opt_idx,
+                material_index: mat_idx,
+                has_skin_or_morph: false,
+            });
+            positions.clear();
+            normals.clear();
+            uvs.clear();
+            indices.clear();
+            Ok(())
+        };
+
+        for inst in instances {
+            cancel.check()?;
+            if let Some(ni) = inst.node_idx {
+                merged_source_nodes.insert(ni);
+            }
+            merged_instance_count += 1;
+
+            let src = &scene.meshes[inst.mesh_idx];
+            if src.positions.is_empty() || src.indices.is_empty() {
+                continue;
+            }
+            let src_v = src.positions.len();
+            let src_i = src.indices.len();
+            if !positions.is_empty()
+                && (positions.len() + src_v > MAX_CHUNK_VERTICES
+                    || indices.len() + src_i > MAX_CHUNK_INDICES)
+            {
+                flush_chunk(
+                    &mut chunk_idx,
+                    &mut positions,
+                    &mut normals,
+                    &mut uvs,
+                    &mut indices,
+                    &mut merged_meshes,
+                )?;
+            }
+
+            let base_v = u32::try_from(positions.len()).map_err(|_| {
+                OptError::InvalidGeometry("Merged mesh vertex count overflowed u32.".to_string())
+            })?;
+            let (det3, nrm_mat) = normal_matrix_3x3(&inst.world);
+            let flip_winding = det3 < 0.0;
+
+            for i in 0..src_v {
+                positions.push(transform_point(&inst.world, src.positions[i]));
+                let n = src.normals.get(i).copied().unwrap_or([0.0, 1.0, 0.0]);
+                normals.push(transform_normal(&nrm_mat, n));
+                uvs.push(src.uvs.get(i).copied().unwrap_or([0.0, 0.0]));
+            }
+
+            for &[i0, i1, i2] in src.indices.as_chunks::<3>().0 {
+                if (i0 as usize) < src_v && (i1 as usize) < src_v && (i2 as usize) < src_v {
+                    if flip_winding {
+                        indices.push(base_v + i0);
+                        indices.push(base_v + i2);
+                        indices.push(base_v + i1);
+                    } else {
+                        indices.push(base_v + i0);
+                        indices.push(base_v + i1);
+                        indices.push(base_v + i2);
+                    }
+                }
+            }
+        }
+
+        flush_chunk(
+            &mut chunk_idx,
+            &mut positions,
+            &mut normals,
+            &mut uvs,
+            &mut indices,
+            &mut merged_meshes,
+        )?;
+    }
+
+    // Clear mesh_index on merged source nodes, then prune empty non-animated subtrees.
+    if scene.nodes.is_empty() {
+        let mut next_meshes: Vec<StageMesh> = Vec::new();
+        let mut kept_ids: Vec<usize> = kept_mesh_counts.keys().copied().collect();
+        kept_ids.sort_unstable();
+        for old_idx in kept_ids {
+            if let Some(mut m) = scene.meshes.get(old_idx).cloned() {
+                m.id = next_meshes.len();
+                next_meshes.push(m);
+            }
+        }
+        for mut m in merged_meshes {
+            m.id = next_meshes.len();
+            next_meshes.push(m);
+        }
+        scene.meshes = next_meshes;
+        return Ok(merged_instance_count);
+    }
+
+    for &ni in &merged_source_nodes {
+        if let Some(nd) = scene.nodes.get_mut(ni) {
+            nd.mesh_index = None;
+        }
+    }
+
+    let n_len = scene.nodes.len();
+    let mut needed = vec![false; n_len];
+    let mut visiting = vec![false; n_len];
+
+    fn mark_needed(
+        idx: usize,
+        nodes: &[StageNode],
+        needed: &mut [bool],
+        visiting: &mut [bool],
+    ) -> bool {
+        if idx >= nodes.len() {
+            return false;
+        }
+        if needed[idx] {
+            return true;
+        }
+        if visiting[idx] {
+            return false;
+        }
+        visiting[idx] = true;
+        let nd = &nodes[idx];
+        let mut keep = nd.mesh_index.is_some() || nd.is_animated;
+        for &c in &nd.children {
+            if mark_needed(c, nodes, needed, visiting) {
+                keep = true;
+            }
+        }
+        visiting[idx] = false;
+        needed[idx] = keep;
+        keep
+    }
+
+    let orig_roots = resolve_roots(scene);
+    for &r in &orig_roots {
+        mark_needed(r, &scene.nodes, &mut needed, &mut visiting);
+    }
+
+    // Compact needed nodes and collect only referenced kept meshes (no orphans).
+    let mut node_remap: HashMap<usize, usize> = HashMap::new();
+    let mut next_nodes: Vec<StageNode> = Vec::new();
+    for (old_ni, nd) in scene.nodes.iter().enumerate() {
+        if needed[old_ni] {
+            node_remap.insert(old_ni, next_nodes.len());
+            next_nodes.push(nd.clone());
+        }
+    }
+
+    let mut mesh_remap: HashMap<usize, usize> = HashMap::new();
+    let mut next_meshes: Vec<StageMesh> = Vec::new();
+
+    for nd in &mut next_nodes {
+        nd.children = nd
+            .children
+            .iter()
+            .filter_map(|old_c| node_remap.get(old_c).copied())
+            .collect();
+        if let Some(old_mi) = nd.mesh_index {
+            if let Some(&new_mi) = mesh_remap.get(&old_mi) {
+                nd.mesh_index = Some(new_mi);
+            } else if let Some(mut m) = scene.meshes.get(old_mi).cloned() {
+                let new_mi = next_meshes.len();
+                m.id = new_mi;
+                mesh_remap.insert(old_mi, new_mi);
+                next_meshes.push(m);
+                nd.mesh_index = Some(new_mi);
+            } else {
+                nd.mesh_index = None;
+            }
+        }
+    }
+
+    let mut next_roots: Vec<usize> = orig_roots
+        .iter()
+        .filter_map(|r| node_remap.get(r).copied())
+        .collect();
+
+    for mut m in merged_meshes {
+        let new_mi = next_meshes.len();
+        m.id = new_mi;
+        let node_name = m.name.clone();
+        next_meshes.push(m);
+        let new_ni = next_nodes.len();
+        next_nodes.push(StageNode {
+            name: node_name,
+            matrix: IDENTITY_MAT4,
+            mesh_index: Some(new_mi),
+            children: Vec::new(),
+            is_animated: false,
+        });
+        next_roots.push(new_ni);
+    }
+
+    scene.nodes = next_nodes;
+    scene.root_nodes = next_roots;
+    scene.meshes = next_meshes;
+
+    Ok(merged_instance_count)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::StageMaterial;
+
+    fn make_quad(name: &str, mat: Option<usize>) -> StageMesh {
+        StageMesh {
+            id: 0,
+            name: name.to_string(),
+            positions: vec![
+                [0.0, 0.0, 0.0],
+                [1.0, 0.0, 0.0],
+                [1.0, 1.0, 0.0],
+                [0.0, 1.0, 0.0],
+            ],
+            normals: vec![[0.0, 0.0, 1.0]; 4],
+            uvs: vec![[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]],
+            indices: vec![0, 1, 2, 0, 2, 3],
+            material_index: mat,
+            has_skin_or_morph: false,
+        }
+    }
+
+    fn translation_mat(tx: f32, ty: f32, tz: f32) -> [f32; 16] {
+        [
+            1.0, 0.0, 0.0, 0.0,
+            0.0, 1.0, 0.0, 0.0,
+            0.0, 0.0, 1.0, 0.0,
+            tx, ty, tz, 1.0,
+        ]
+    }
+
+    fn mirrored_x_mat(tx: f32) -> [f32; 16] {
+        [
+            -1.0, 0.0, 0.0, 0.0,
+            0.0, 1.0, 0.0, 0.0,
+            0.0, 0.0, 1.0, 0.0,
+            tx, 0.0, 0.0, 1.0,
+        ]
+    }
+
+    #[test]
+    fn merges_static_meshes_by_material_preserving_led_and_locked() {
+        let mat0 = StageMaterial {
+            name: "TrussSteel".to_string(),
+            ..Default::default()
+        };
+        let mat1 = StageMaterial {
+            name: "ScreenMat".to_string(),
+            ..Default::default()
+        };
+
+        // 0: static small truss part A (mat 0)
+        // 1: static small truss part B (mat 0, instanced twice including mirrored)
+        // 2: LED-named < 24 tris wall (mat 1, MUST NOT merge)
+        // 3: animated part (mat 0, MUST NOT merge)
+        // 4: explicitly user-locked non-small mesh (mat 0, MUST NOT merge)
+        let mut locked_mesh = make_quad("CustomProp", Some(0));
+        // give >= 24 tris so it is not classified "small"
+        locked_mesh.positions = (0..30).map(|i| [i as f32 * 0.1, 0.0, 0.0]).collect();
+        locked_mesh.normals = vec![[0.0, 0.0, 1.0]; 30];
+        locked_mesh.uvs = vec![[0.0, 0.0]; 30];
+        locked_mesh.indices = (0..26).flat_map(|i| [0u32, (i + 1) as u32, (i + 2) as u32]).collect();
+
+        let mut scene = StageScene {
+            name: "MergeTest".to_string(),
+            root_nodes: vec![0, 1, 2, 3, 4, 5],
+            nodes: vec![
+                StageNode {
+                    name: "TrussA".to_string(),
+                    matrix: translation_mat(2.0, 0.0, 0.0),
+                    mesh_index: Some(0),
+                    children: vec![],
+                    is_animated: false,
+                },
+                StageNode {
+                    name: "TrussB".to_string(),
+                    matrix: translation_mat(5.0, 0.0, 0.0),
+                    mesh_index: Some(1),
+                    children: vec![],
+                    is_animated: false,
+                },
+                StageNode {
+                    name: "TrussB_Mirror".to_string(),
+                    matrix: mirrored_x_mat(10.0),
+                    mesh_index: Some(1),
+                    children: vec![],
+                    is_animated: false,
+                },
+                StageNode {
+                    name: "Main_LED_Wall".to_string(),
+                    matrix: IDENTITY_MAT4,
+                    mesh_index: Some(2),
+                    children: vec![],
+                    is_animated: false,
+                },
+                StageNode {
+                    name: "AnimDoor".to_string(),
+                    matrix: IDENTITY_MAT4,
+                    mesh_index: Some(3),
+                    children: vec![],
+                    is_animated: true,
+                },
+                StageNode {
+                    name: "CustomPropNode".to_string(),
+                    matrix: IDENTITY_MAT4,
+                    mesh_index: Some(4),
+                    children: vec![],
+                    is_animated: false,
+                },
+            ],
+            meshes: vec![
+                make_quad("TrussA", Some(0)),
+                make_quad("TrussB", Some(0)),
+                make_quad("Main_LED_Wall", Some(1)),
+                make_quad("AnimDoor", Some(0)),
+                locked_mesh,
+            ],
+            materials: vec![mat0, mat1],
+            textures: vec![],
+            has_animations: true,
+            warnings: vec![],
+        };
+
+        // Include mesh 0 ("small") and mesh 4 ("CustomProp") in locked_set:
+        // small non-LED parts still merge, CustomProp stays protected.
+        let locked_set: HashSet<usize> = [0usize, 2usize, 4usize].into_iter().collect();
+        let merged_count = merge_static_by_material(&mut scene, &locked_set, &CancelToken::new()).unwrap();
+
+        assert_eq!(merged_count, 3); // TrussA + TrussB + TrussB_Mirror
+        // Remaining meshes: Main_LED_Wall, AnimDoor, CustomProp, Merged_TrussSteel
+        assert_eq!(scene.meshes.len(), 4);
+        assert_eq!(scene.nodes.len(), 4);
+        assert!(scene.meshes.iter().any(|m| m.name == "Main_LED_Wall"));
+        assert!(scene.meshes.iter().any(|m| m.name == "AnimDoor"));
+        assert!(scene.meshes.iter().any(|m| m.name == "CustomProp"));
+        let merged = scene.meshes.iter().find(|m| m.name == "Merged_TrussSteel").unwrap();
+        assert_eq!(merged.tri_count(), 6); // 3 quads * 2 tris
+
+        // Verify mirrored triangle winding produces outward +Z normal (same side as unmirrored quads)
+        let mut pos_z_tris = 0;
+        for &[i0, i1, i2] in merged.indices.as_chunks::<3>().0 {
+            let a = merged.positions[i0 as usize];
+            let b = merged.positions[i1 as usize];
+            let c = merged.positions[i2 as usize];
+            let ux = b[0] - a[0];
+            let uy = b[1] - a[1];
+            let vx = c[0] - a[0];
+            let vy = c[1] - a[1];
+            let nz = ux * vy - uy * vx;
+            if nz > 0.0 {
+                pos_z_tris += 1;
+            }
+        }
+        assert_eq!(pos_z_tris, 6);
+
+        // No orphan meshes: every mesh index is referenced by a node
+        let ref_meshes: HashSet<usize> = scene.nodes.iter().filter_map(|n| n.mesh_index).collect();
+        assert_eq!(ref_meshes.len(), scene.meshes.len());
+    }
+
+    #[test]
+    fn skips_merge_when_unmerged_already_near_or_over_safe_budget_and_instancing_grows_it() {
+        let mut big = make_quad("BigStatic", Some(0));
+        // 7_200_000 * 32 = 230_400_000 bytes > 85% of 256 MiB (228_170_137 bytes).
+        big.positions = vec![[0.0, 0.0, 0.0]; 7_200_000];
+        big.normals = vec![[0.0, 1.0, 0.0]; 7_200_000];
+        big.uvs = vec![[0.0, 0.0]; 7_200_000];
+        big.indices = vec![0, 1, 2];
+
+        let mut scene = StageScene {
+            name: "BudgetOverTest".to_string(),
+            root_nodes: vec![0, 1],
+            nodes: vec![
+                StageNode {
+                    name: "InstA".to_string(),
+                    matrix: IDENTITY_MAT4,
+                    mesh_index: Some(0),
+                    children: vec![],
+                    is_animated: false,
+                },
+                StageNode {
+                    name: "InstB".to_string(),
+                    matrix: translation_mat(2.0, 0.0, 0.0),
+                    mesh_index: Some(0),
+                    children: vec![],
+                    is_animated: false,
+                },
+            ],
+            meshes: vec![big],
+            materials: vec![StageMaterial {
+                name: "Steel".to_string(),
+                ..Default::default()
+            }],
+            textures: vec![],
+            has_animations: false,
+            warnings: vec![],
+        };
+
+        let merged = merge_static_by_material(&mut scene, &HashSet::new(), &CancelToken::new()).unwrap();
+        assert_eq!(merged, 0);
+        assert_eq!(scene.meshes.len(), 1);
+        assert!(!scene.warnings.is_empty());
+    }
+
+    #[test]
+    fn infer_root_nodes_avoids_double_walking_children_when_root_nodes_empty() {
+        let mut scene = StageScene {
+            name: "EmptyRootsHierarchy".to_string(),
+            root_nodes: vec![],
+            nodes: vec![
+                StageNode {
+                    name: "Parent".to_string(),
+                    matrix: translation_mat(10.0, 0.0, 0.0),
+                    mesh_index: None,
+                    children: vec![1, 2],
+                    is_animated: false,
+                },
+                StageNode {
+                    name: "ChildA".to_string(),
+                    matrix: translation_mat(1.0, 0.0, 0.0),
+                    mesh_index: Some(0),
+                    children: vec![],
+                    is_animated: false,
+                },
+                StageNode {
+                    name: "ChildB".to_string(),
+                    matrix: translation_mat(2.0, 0.0, 0.0),
+                    mesh_index: Some(1),
+                    children: vec![],
+                    is_animated: false,
+                },
+            ],
+            meshes: vec![make_quad("QuadA", Some(0)), make_quad("QuadB", Some(0))],
+            materials: vec![StageMaterial {
+                name: "Frame".to_string(),
+                ..Default::default()
+            }],
+            textures: vec![],
+            has_animations: false,
+            warnings: vec![],
+        };
+
+        let merged = merge_static_by_material(&mut scene, &HashSet::new(), &CancelToken::new()).unwrap();
+        assert_eq!(merged, 2);
+        assert_eq!(scene.meshes.len(), 1);
+        assert_eq!(scene.meshes[0].tri_count(), 4);
+    }
+}

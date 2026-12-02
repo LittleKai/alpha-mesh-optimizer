@@ -48,6 +48,8 @@ pub struct OptimizeRequest {
     pub max_tex_size: u32,
     pub webp_quality: f32,
     pub strip_textures: bool,
+    #[serde(default)]
+    pub merge_static_by_material: bool,
     pub locked_meshes: Vec<usize>,
     pub memory_limit_mb: Option<usize>,
 }
@@ -121,6 +123,7 @@ async fn optimize_stage(
         webp_quality: req.webp_quality,
         strip_textures: req.strip_textures,
         use_auto_locks: false, // UI passes explicit final lock set
+        merge_static_by_material: req.merge_static_by_material,
         locked_meshes: req.locked_meshes.into_iter().collect::<HashSet<_>>(),
         memory_limit_bytes: mem_bytes,
     };

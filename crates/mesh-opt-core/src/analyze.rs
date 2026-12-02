@@ -3,17 +3,17 @@ use crate::types::{
 };
 use std::collections::HashSet;
 
-const STAGE_TRIS_LIMIT: usize = 250_000;
+pub(crate) const STAGE_TRIS_LIMIT: usize = 250_000;
 const STAGE_BYTES_LIMIT: u64 = 50 * 1024 * 1024;
-const STAGE_MESHES_LIMIT: usize = 250;
+pub(crate) const STAGE_MESHES_LIMIT: usize = 250;
 const STAGE_TEX_DIM_LIMIT: u32 = 4096;
 const STAGE_TRIS_PER_M2_LIMIT: f64 = 3000.0;
 const STAGE_MIN_TRIS_FOR_DENSITY: usize = 80_000;
 const STAGE_HOTSPOT_TRIS_PER_M2: f64 = 15_000.0;
 const STAGE_HOTSPOT_MIN_TRIS: usize = 10_000;
 const STAGE_HOTSPOT_MIN_AREA_M2: f64 = 0.05;
-const STAGE_MESHES_PER_M2_LIMIT: f64 = 1.5;
-const STAGE_MIN_MESHES_FOR_DENSITY: usize = 100;
+pub(crate) const STAGE_MESHES_PER_M2_LIMIT: f64 = 1.5;
+pub(crate) const STAGE_MIN_MESHES_FOR_DENSITY: usize = 100;
 const STAGE_MIN_EXTENT_M: f64 = 0.5;
 const STAGE_MAX_EXTENT_M: f64 = 500.0;
 
@@ -60,7 +60,7 @@ fn mesh_local_extents(mesh: &StageMesh) -> ([f32; 3], [f32; 3], f32, f32) {
     (mn, mx, sx.min(sy).min(sz), sx.max(sy).max(sz))
 }
 
-fn is_led_named(name: &str) -> bool {
+pub(crate) fn is_led_named(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
     for token in lower.split(|c: char| !c.is_ascii_alphanumeric()) {
         if matches!(token, "led" | "screen" | "display" | "panel" | "manhinh") {
@@ -345,6 +345,35 @@ pub fn analyze_scene(scene: &StageScene, file_name: &str, file_bytes: u64) -> An
 
     let unique_tris: usize = scene.meshes.iter().map(StageMesh::tri_count).sum();
 
+    let recommended_merge_static = mesh_count > STAGE_MESHES_LIMIT
+        || (scale_anomaly.is_none()
+            && footprint_area_m2 >= 1.0
+            && mesh_count >= STAGE_MIN_MESHES_FOR_DENSITY
+            && meshes_per_m2 > STAGE_MESHES_PER_M2_LIMIT);
+
+    let recommended_ratio_pct: u32 = if total_tris <= STAGE_TRIS_LIMIT {
+        let high_density = scale_anomaly.is_none()
+            && (!hotspots.is_empty()
+                || (total_area_m2 > 0.0
+                    && total_tris >= STAGE_MIN_TRIS_FOR_DENSITY
+                    && tris_per_m2 > STAGE_TRIS_PER_M2_LIMIT));
+        if high_density {
+            70
+        } else {
+            85
+        }
+    } else {
+        // Target ~215k tris with 0.82 headroom for QEM early-stops / locked LED parts.
+        let raw = (215_000.0 / (total_tris as f64)) * 0.82 * 100.0;
+        let stepped = ((raw / 5.0).floor() as i32) * 5;
+        stepped.clamp(15, 50) as u32
+    };
+    let recommended_target_error: f32 = if total_tris > STAGE_TRIS_LIMIT && recommended_ratio_pct <= 40 {
+        0.05
+    } else {
+        0.02
+    };
+
     AnalysisReport {
         file_name: file_name.to_string(),
         file_bytes,
@@ -363,6 +392,9 @@ pub fn analyze_scene(scene: &StageScene, file_name: &str, file_bytes: u64) -> An
         heavy: !reasons.is_empty(),
         exceeds_web_tri_cap: total_tris > WEB_IMPORT_MAX_TRIS,
         has_animations: scene.has_animations,
+        recommended_ratio_pct,
+        recommended_target_error,
+        recommended_merge_static,
         hotspots,
         reasons,
         warnings: scene.warnings.clone(),

@@ -83,6 +83,12 @@ where
     let mut scene = load_stage_scene(in_path, config.memory_limit_bytes, cancel)?;
     cancel.check()?;
 
+    let in_name = in_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("model");
+    let pre_analysis = analyze_scene(&scene, in_name, input_bytes);
+
     let mut animated_mesh_flags = vec![false; scene.meshes.len()];
     for nd in &scene.nodes {
         if nd.is_animated {
@@ -225,6 +231,23 @@ where
     }
     scene.meshes = next_meshes;
 
+    if config.merge_static_by_material {
+        on_progress(ProgressEvent {
+            phase: "merge".to_string(),
+            done: 0,
+            total: 1,
+            message: "Merging static meshes by material...".to_string(),
+        });
+        let merged = crate::merge::merge_static_by_material(&mut scene, &locked_set, cancel)?;
+        cancel.check()?;
+        on_progress(ProgressEvent {
+            phase: "merge".to_string(),
+            done: 1,
+            total: 1,
+            message: format!("Merged {merged} static mesh instance(s)."),
+        });
+    }
+
     let tex_total = scene.textures.len();
     on_progress(ProgressEvent {
         phase: "textures".to_string(),
@@ -259,6 +282,20 @@ where
     let output_bytes = glb_bytes.len() as u64;
     write_glb_atomic(out_path, &glb_bytes)?;
 
+    if config.strip_textures {
+        scene.textures.clear();
+    } else {
+        for (tex, enc_opt) in scene.textures.iter_mut().zip(encoded_textures.iter()) {
+            if let Some(enc) = enc_opt {
+                tex.width = enc.width;
+                tex.height = enc.height;
+            } else {
+                tex.width = 0;
+                tex.height = 0;
+            }
+        }
+    }
+
     let post_analysis = analyze_scene(
         &scene,
         out_path
@@ -267,9 +304,8 @@ where
             .unwrap_or("optimized.glb"),
         output_bytes,
     );
-    let before_tris: usize = mesh_results.iter().map(|r| r.before_tris).sum();
-    let after_tris_unique: usize = mesh_results.iter().map(|r| r.after_tris).sum();
-    let after_tris = post_analysis.total_tris.max(after_tris_unique);
+    let before_tris = pre_analysis.total_tris;
+    let after_tris = post_analysis.total_tris;
 
     let byte_savings_pct = if input_bytes > 0 {
         ((1.0 - (output_bytes as f64 / input_bytes as f64)) * 1000.0).round() / 10.0
@@ -277,7 +313,7 @@ where
         0.0
     };
     let tri_savings_pct = if before_tris > 0 {
-        ((1.0 - (after_tris_unique as f64 / before_tris as f64)) * 1000.0).round() / 10.0
+        ((1.0 - (after_tris as f64 / before_tris as f64)) * 1000.0).round() / 10.0
     } else {
         0.0
     };
@@ -306,10 +342,13 @@ where
         before_tris,
         after_tris,
         tri_savings_pct,
+        before_mesh_count: pre_analysis.mesh_count,
         mesh_count: post_analysis.mesh_count,
         texture_count: encoded_textures.iter().filter(|t| t.is_some()).count(),
         elapsed_ms: started.elapsed().as_millis() as u64,
         exceeds_web_tri_cap,
+        post_heavy: post_analysis.heavy,
+        post_reasons: post_analysis.reasons,
         warnings,
         mesh_results,
     })
@@ -372,5 +411,55 @@ mod tests {
         let err = run_quick_cancel_smoke(&scene, &CancelToken::new()).unwrap_err();
         assert!(matches!(err, OptError::Cancelled));
         assert!(t0.elapsed().as_millis() < 500);
+    }
+
+    #[test]
+    fn pipeline_merge_static_reduces_mesh_count_and_reports_post_status() {
+        let dir = std::env::temp_dir().join("alpha_mesh_opt_pipeline_merge");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let in_obj = dir.join("multi.obj");
+        let out_glb = dir.join("multi-opt.glb");
+
+        let obj = "\
+mtllib none
+o TrussPart_1
+v 0 0 0
+v 1 0 0
+v 1 1 0
+v 0 1 0
+f 1 2 3
+f 1 3 4
+o TrussPart_2
+v 3 0 0
+v 4 0 0
+v 4 1 0
+v 3 1 0
+f 5 6 7
+f 5 7 8
+o Main_LED
+v 0 2 0
+v 2 2 0
+v 2 4 0
+v 0 4 0
+f 9 10 11
+f 9 11 12
+";
+        fs::write(&in_obj, obj).unwrap();
+
+        let cfg = JobConfig {
+            merge_static_by_material: true,
+            ..Default::default()
+        };
+        let report = optimize_file(&in_obj, &out_glb, &cfg, &CancelToken::new(), |_| {}).unwrap();
+
+        assert_eq!(report.before_mesh_count, 3);
+        assert_eq!(report.mesh_count, 2); // TrussPart_1 + TrussPart_2 merged, Main_LED kept separate
+        assert_eq!(report.before_tris, 6);
+        assert_eq!(report.after_tris, 6);
+        assert!(!report.post_heavy);
+        assert!(report.post_reasons.is_empty());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

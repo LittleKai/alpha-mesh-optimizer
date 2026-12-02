@@ -2,6 +2,15 @@ import { Channel, invoke } from '@tauri-apps/api/core';
 import { getCurrentWebview } from '@tauri-apps/api/webview';
 import { open, save } from '@tauri-apps/plugin-dialog';
 import { formatBytes, Lang, t } from './i18n';
+import {
+  applyDomTheme,
+  bindSystemThemeListeners,
+  loadThemePreference,
+  resolveSystemTheme,
+  saveThemePreference,
+  syncNativeWindowTheme,
+  ThemePreference,
+} from './theme';
 
 interface Capabilities {
   version: string;
@@ -47,6 +56,9 @@ interface AnalysisReport {
   heavy: boolean;
   exceedsWebTriCap: boolean;
   hasAnimations: boolean;
+  recommendedRatioPct: number;
+  recommendedTargetError: number;
+  recommendedMergeStatic: boolean;
   hotspots: HotspotItem[];
   reasons: string[];
   warnings: string[];
@@ -69,10 +81,13 @@ interface OptimizationReport {
   beforeTris: number;
   afterTris: number;
   triSavingsPct: number;
+  beforeMeshCount: number;
   meshCount: number;
   textureCount: number;
   elapsedMs: number;
   exceedsWebTriCap: boolean;
+  postHeavy: boolean;
+  postReasons: string[];
   warnings: string[];
 }
 
@@ -82,6 +97,34 @@ interface UpdateInfo {
   notes: string;
   available: boolean;
 }
+
+const LANG_STORAGE_KEY = 'alpha-mesh-opt:lang';
+
+function loadLangPreference(): Lang {
+  try {
+    const saved = localStorage.getItem(LANG_STORAGE_KEY);
+    return saved === 'en' ? 'en' : 'vi';
+  } catch {
+    return 'vi';
+  }
+}
+
+function saveLangPreference(lang: Lang): void {
+  try {
+    localStorage.setItem(LANG_STORAGE_KEY, lang);
+  } catch {
+    // Ignore storage restriction.
+  }
+}
+
+const initialTheme = loadThemePreference();
+applyDomTheme(
+  initialTheme,
+  initialTheme === 'system' ? resolveSystemTheme() : initialTheme
+);
+
+const initialLang = loadLangPreference();
+document.documentElement.lang = initialLang;
 
 function esc(value: unknown): string {
   return String(value ?? '').replace(/[&<>"']/g, (ch) =>
@@ -95,8 +138,28 @@ function esc(value: unknown): string {
   );
 }
 
+const ICONS = {
+  brandCube: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 2.5L20 7v10l-8 4.5L4 17V7l8-4.5Z"/><path d="M12 2.5v19M4 7l8 4.5L20 7M4 17l8-5.5L20 17"/><circle cx="12" cy="2.5" r="1.2" fill="currentColor"/><circle cx="20" cy="7" r="1.2" fill="currentColor"/><circle cx="20" cy="17" r="1.2" fill="currentColor"/><circle cx="12" cy="21.5" r="1.2" fill="currentColor"/><circle cx="4" cy="17" r="1.2" fill="currentColor"/><circle cx="4" cy="7" r="1.2" fill="currentColor"/></svg>`,
+  sun: `<svg class="icon icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2.5M12 19.5V22M4.93 4.93l1.77 1.77M17.3 17.3l1.77 1.77M2 12h2.5M19.5 12H22M4.93 19.07l1.77-1.77M17.3 6.7l1.77-1.77"/></svg>`,
+  moon: `<svg class="icon icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20.4 14.5A8.5 8.5 0 0 1 9.5 3.6a8.5 8.5 0 1 0 10.9 10.9Z"/></svg>`,
+  monitor: `<svg class="icon icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8M12 16v4"/></svg>`,
+  upload: `<svg class="icon icon-lg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3l7.5 4.25v9.5L12 21l-7.5-4.25v-9.5L12 3Z"/><path d="M12 14V8.5M9.5 10.5L12 8l2.5 2.5"/></svg>`,
+  cube: `<svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 2.8L20 7.4v9.2L12 21.2 4 16.6V7.4L12 2.8Z"/><path d="M4 7.4l8 4.6 8-4.6M12 12v9.2"/></svg>`,
+  shield: `<svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3l7 3v5.5c0 4.6-2.9 8.4-7 9.5-4.1-1.1-7-4.9-7-9.5V6l7-3Z"/><path d="M9.5 12l1.8 1.8 3.4-3.6"/></svg>`,
+  sliders: `<svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 7h16M4 17h16"/><circle cx="9" cy="7" r="2.2" fill="var(--bg-surface)"/><circle cx="15" cy="17" r="2.2" fill="var(--bg-surface)"/></svg>`,
+  image: `<svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3.5" y="4.5" width="17" height="15" rx="2"/><circle cx="9" cy="9.5" r="1.4"/><path d="M20.5 15.5l-4.5-4.5-6.5 6.5-2.5-2.5-3.5 3.5"/></svg>`,
+  search: `<svg class="icon icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="6.5"/><path d="M20 20l-4-4"/></svg>`,
+  folderOpen: `<svg class="icon icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3.5 7.5a2 2 0 0 1 2-2H9l2 2h7.5a2 2 0 0 1 2 2v1H3.5v-3Z"/><path d="M3.5 10.5h17l-1.3 7.3a1.8 1.8 0 0 1-1.8 1.5H6.6a1.8 1.8 0 0 1-1.8-1.5l-1.3-7.3Z"/></svg>`,
+  exportGlb: `<svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 4v10M8.5 10.5L12 14l3.5-3.5"/><path d="M4.5 15.5v2.5a2 2 0 0 0 2 2h11a2 2 0 0 0 2-2v-2.5"/></svg>`,
+  checkCircle: `<svg class="icon callout-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M8.5 12.2l2.4 2.4 4.8-4.8"/></svg>`,
+  warnTriangle: `<svg class="icon callout-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3.8L21 19.5H3L12 3.8Z"/><path d="M12 9.5v4.2M12 16.5h.01"/></svg>`,
+  errCircle: `<svg class="icon callout-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M15 9l-6 6M9 9l6 6"/></svg>`,
+  download: `<svg class="icon icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 4v11M8.5 11.5L12 15l3.5-3.5"/><path d="M5 19h14"/></svg>`,
+};
+
 const state = {
-  lang: 'vi' as Lang,
+  lang: initialLang as Lang,
+  theme: initialTheme as ThemePreference,
   caps: null as Capabilities | null,
   inputPath: '',
   analysis: null as AnalysisReport | null,
@@ -105,6 +168,7 @@ const state = {
   ratioPct: 50,
   targetError: 0.02,
   texMode: '2048' as '2048' | '1024' | 'keep' | 'strip',
+  mergeStatic: false,
   busy: false,
   isDragging: false,
   progressPct: 0,
@@ -114,6 +178,21 @@ const state = {
   update: null as UpdateInfo | null,
   updating: false,
 };
+
+function setThemePreference(pref: ThemePreference) {
+  state.theme = pref;
+  saveThemePreference(pref);
+  const resolved = pref === 'system' ? resolveSystemTheme() : pref;
+  applyDomTheme(pref, resolved);
+  void syncNativeWindowTheme(pref, () => state.theme);
+
+  document.querySelectorAll<HTMLButtonElement>('[data-theme-choice]').forEach((btn) => {
+    const active = btn.dataset.themeChoice === pref;
+    btn.classList.toggle('is-active', active);
+    btn.setAttribute('aria-checked', active ? 'true' : 'false');
+    btn.tabIndex = active ? 0 : -1;
+  });
+}
 
 async function installUpdate() {
   if (state.busy || state.updating) return;
@@ -143,7 +222,11 @@ async function analyzePath(filePath: string) {
   state.errorMsg = '';
   state.result = null;
   state.progressPct = 15;
-  state.progressMsg = t(state.lang, 'Đang đọc và phân tích model 3D...', 'Loading and analyzing 3D model...');
+  state.progressMsg = t(
+    state.lang,
+    'Đang đọc và phân tích model 3D...',
+    'Loading and analyzing 3D model...'
+  );
   render();
 
   try {
@@ -153,6 +236,12 @@ async function analyzePath(filePath: string) {
     });
     state.inputPath = filePath;
     state.analysis = report;
+    state.ratioPct = report.recommendedRatioPct ?? 50;
+    state.targetError = report.recommendedTargetError ?? 0.02;
+    state.mergeStatic = Boolean(report.recommendedMergeStatic);
+    if (report.maxTexDim >= 4096 && state.texMode === 'keep') {
+      state.texMode = '2048';
+    }
     state.lockedMeshes = new Set<number>();
     for (const m of report.meshes) {
       if (m.hardLocked || m.autoLocked) {
@@ -197,14 +286,19 @@ async function runOptimize() {
   state.errorMsg = '';
   state.result = null;
   state.progressPct = 5;
-  state.progressMsg = t(state.lang, 'Đang khởi chạy pipeline Meshopt...', 'Starting Meshopt pipeline...');
+  state.progressMsg = t(
+    state.lang,
+    'Đang khởi chạy pipeline Meshopt...',
+    'Starting Meshopt pipeline...'
+  );
   render();
 
   const onProgress = new Channel<ProgressEvent>();
   onProgress.onmessage = (ev) => {
     const pct = ev.total > 0 ? Math.min(99, Math.round((ev.done / ev.total) * 100)) : 50;
     if (ev.phase === 'ingest') state.progressPct = 12;
-    else if (ev.phase === 'simplify') state.progressPct = 15 + Math.round(pct * 0.45);
+    else if (ev.phase === 'simplify') state.progressPct = 15 + Math.round(pct * 0.42);
+    else if (ev.phase === 'merge') state.progressPct = 58;
     else if (ev.phase === 'textures') state.progressPct = 60 + Math.round(pct * 0.3);
     else if (ev.phase === 'encode_glb') state.progressPct = 92;
     else if (ev.phase === 'done') state.progressPct = 100;
@@ -226,6 +320,7 @@ async function runOptimize() {
         maxTexSize,
         webpQuality: 0.80,
         stripTextures,
+        mergeStaticByMaterial: state.mergeStatic,
         lockedMeshes: Array.from(state.lockedMeshes),
         memoryLimitMb: 2048,
       },
@@ -255,16 +350,34 @@ async function cancelJob() {
 function updateProgressDomOnly() {
   const fill = document.getElementById('progressFill');
   const msg = document.getElementById('progressMsg');
+  const pct = document.getElementById('progressPct');
   if (fill) fill.style.width = `${state.progressPct}%`;
   if (msg) msg.textContent = state.progressMsg;
+  if (pct) pct.textContent = `${state.progressPct}%`;
 }
 
-function lockReasonLabel(m: MeshAnalysisItem): string {
+function lockReasonLabel(m: MeshAnalysisItem, checked: boolean): string {
   if (m.lockReason === 'animated') return t(state.lang, 'Khóa Anim/Skin', 'Locked Anim/Skin');
   if (m.lockReason === 'small') return t(state.lang, 'Khóa <24 tris', 'Locked <24 tris');
   if (m.lockReason === 'led_named_planar') return t(state.lang, 'Khóa LED', 'Locked LED');
   if (m.lockReason === 'planar_panel') return t(state.lang, 'Khóa Phẳng', 'Locked Planar');
+  if (checked) return t(state.lang, 'Khóa thủ công', 'Manual Lock');
   return `${m.tris.toLocaleString()} tris`;
+}
+
+function lockTagClass(m: MeshAnalysisItem, checked: boolean): string {
+  if (m.hardLocked) return 'is-hard';
+  if (!checked) return '';
+  return m.autoLocked ? 'is-auto' : 'is-manual';
+}
+
+function lockedSummaryText(): string {
+  if (!state.analysis) return '0 / 0';
+  return t(
+    state.lang,
+    `${state.lockedMeshes.size}/${state.analysis.meshes.length} khóa`,
+    `${state.lockedMeshes.size}/${state.analysis.meshes.length} locked`
+  );
 }
 
 function renderMeshRowsHtml(): string {
@@ -273,26 +386,122 @@ function renderMeshRowsHtml(): string {
   const filtered = state.analysis.meshes.filter(
     (m) => !q || m.name.toLowerCase().includes(q)
   );
+  if (filtered.length === 0) {
+    return `<div class="mesh-empty">${esc(
+      t(state.lang, 'Không có mesh nào khớp bộ lọc tìm kiếm.', 'No meshes match your search filter.')
+    )}</div>`;
+  }
   const shown = filtered.slice(0, 300);
   const rows = shown
     .map((m) => {
       const checked = state.lockedMeshes.has(m.index);
-      const tagClass = m.hardLocked ? 'is-hard' : checked ? 'is-auto' : '';
+      const tagClass = lockTagClass(m, checked);
       return `<div class="mesh-row">
         <label>
           <input type="checkbox" data-mesh-lock="${m.index}" ${checked ? 'checked' : ''} ${m.hardLocked || state.busy ? 'disabled' : ''}>
           <span class="mesh-name" title="${esc(m.name)}">${esc(m.name)}</span>
         </label>
-        <span class="tag ${tagClass}">${esc(lockReasonLabel(m))}</span>
+        <span class="tag tabular ${tagClass}" data-mesh-tag="${m.index}">${esc(lockReasonLabel(m, checked))}</span>
       </div>`;
     })
     .join('');
 
   const overflow =
     filtered.length > 300
-      ? `<div class="dropzone-note">${esc(t(state.lang, `+${filtered.length - 300} mesh nữa (lọc bằng ô tìm kiếm)...`, `+${filtered.length - 300} more meshes (use search filter)...`))}</div>`
+      ? `<div class="dropzone-note" style="padding:4px 2px;">${esc(
+          t(
+            state.lang,
+            `+${filtered.length - 300} mesh nữa (lọc bằng ô tìm kiếm)...`,
+            `+${filtered.length - 300} more meshes (use search filter)...`
+          )
+        )}</div>`
       : '';
   return rows + overflow;
+}
+
+function renderThemeSwitcherHtml(L: Lang): string {
+  const options: Array<{ id: ThemePreference; label: string; icon: string }> = [
+    { id: 'light', label: t(L, 'Sáng', 'Light'), icon: ICONS.sun },
+    { id: 'dark', label: t(L, 'Tối', 'Dark'), icon: ICONS.moon },
+    { id: 'system', label: t(L, 'Hệ thống', 'System'), icon: ICONS.monitor },
+  ];
+
+  return `
+    <div class="segmented-control" role="radiogroup" aria-label="${esc(t(L, 'Giao diện sáng / tối', 'Color theme'))}">
+      ${options
+        .map((opt) => {
+          const active = state.theme === opt.id;
+          return `<button type="button" role="radio" aria-checked="${active ? 'true' : 'false'}" tabindex="${active ? '0' : '-1'}" class="seg-btn ${active ? 'is-active' : ''}" data-theme-choice="${opt.id}" title="${esc(opt.label)}">${opt.icon}<span class="seg-label">${esc(opt.label)}</span></button>`;
+        })
+        .join('')}
+    </div>
+  `;
+}
+
+function renderDropzoneHtml(L: Lang, a: AnalysisReport | null): string {
+  if (!a) {
+    return `
+      <section id="dropZone" class="dropzone is-empty ${state.isDragging ? 'is-drag' : ''}">
+        <div class="hero-emblem">${ICONS.upload}</div>
+        <div class="hero-copy">
+          <h2>${esc(t(L, 'Kéo thả mô hình sân khấu 3D vào đây', 'Drop a 3D stage model here to begin'))}</h2>
+          <p>${esc(t(L, 'Đọc trực tiếp từ ổ đĩa cục bộ với giới hạn RAM an toàn, không sao chép vào bộ nhớ trình duyệt.', 'Streamed directly from disk with bounded memory — never copied into WebView RAM.'))}</p>
+        </div>
+        <div class="hero-actions">
+          <button id="openBtn" type="button" class="btn primary" ${state.busy || state.updating ? 'disabled' : ''}>${ICONS.folderOpen}<span>${esc(t(L, 'Chọn File 3D...', 'Open 3D File...'))}</span></button>
+          <div class="format-chips">
+            <span class="format-chip">.GLB</span>
+            <span class="format-chip">.GLTF</span>
+            <span class="format-chip">.FBX</span>
+            <span class="format-chip">.OBJ</span>
+          </div>
+          <div class="dropzone-note">${esc(t(L, 'File .skp (SketchUp): hãy Export sang .glb hoặc .fbx trước khi tối ưu.', '.skp (SketchUp): please Export to .glb or .fbx before optimizing.'))}</div>
+        </div>
+        <div class="hero-capabilities">
+          <div class="cap-item">
+            <div class="cap-icon">${ICONS.shield}</div>
+            <div>
+              <strong>${esc(t(L, 'Bảo vệ bề mặt LED UV', 'LED UV Surface Lock'))}</strong>
+              <span>${esc(t(L, 'Tự động khóa panel phẳng, màn LED và mesh có animation.', 'Auto-locks planar LED panels, screen meshes, and skinning.'))}</span>
+            </div>
+          </div>
+          <div class="cap-item">
+            <div class="cap-icon">${ICONS.sliders}</div>
+            <div>
+              <strong>${esc(t(L, 'Nén Meshopt chuẩn WebGL2', 'WebGL2 Meshopt Pipeline'))}</strong>
+              <span>${esc(t(L, 'Giữ nguyên cấu trúc tương thích LumiStage, giới hạn 64 MiB/view.', 'Outputs EXT_meshopt_compression within 64 MiB/view caps.'))}</span>
+            </div>
+          </div>
+          <div class="cap-item">
+            <div class="cap-icon">${ICONS.image}</div>
+            <div>
+              <strong>${esc(t(L, 'Chuyển đổi Texture WebP', 'WebP Texture Pipeline'))}</strong>
+              <span>${esc(t(L, 'Loại trùng lặp và hạ kích thước texture tự động (EXT_texture_webp).', 'Deduplicates and resizes textures into compact WebP assets.'))}</span>
+            </div>
+          </div>
+        </div>
+      </section>
+    `;
+  }
+
+  return `
+    <section id="dropZone" class="dropzone is-loaded ${state.isDragging ? 'is-drag' : ''}">
+      <div class="file-strip-main">
+        <div class="file-strip-icon">${ICONS.cube}</div>
+        <div class="file-strip-meta">
+          <div class="file-strip-title">
+            <strong title="${esc(a.fileName)}">${esc(a.fileName)}</strong>
+            <span class="size-pill tabular">${esc(formatBytes(a.fileBytes))}</span>
+          </div>
+          <div class="file-strip-path mono" title="${esc(state.inputPath)}">${esc(state.inputPath)}</div>
+        </div>
+      </div>
+      <div class="file-strip-actions">
+        <span class="drop-hint-inline">${esc(t(L, 'Kéo thả file khác để thay thế', 'Drop another file to replace'))}</span>
+        <button id="openBtn" type="button" class="btn" ${state.busy || state.updating ? 'disabled' : ''}>${ICONS.folderOpen}<span>${esc(t(L, 'Đổi File...', 'Change File...'))}</span></button>
+      </div>
+    </section>
+  `;
 }
 
 function render() {
@@ -304,38 +513,48 @@ function render() {
   app.innerHTML = `
     <header class="topbar">
       <div class="brand">
-        <div class="brand-mark">α</div>
+        <div class="brand-mark">${ICONS.brandCube}</div>
         <div>
-          <h1>ALPHA Mesh Optimizer <small style="color:var(--text-tertiary);font-weight:400;">v${esc(state.caps?.version ?? '1.0.0')}</small></h1>
-          <p>${esc(t(L, 'Tối ưu sân khấu 3D cỡ lớn (80 MB – 2+ GB) · Xuất GLB Meshopt cho ALPHA LED Studio', 'Optimize large 3D stages (80 MB – 2+ GB) · Export Meshopt GLB for ALPHA LED Studio'))}</p>
+          <div class="brand-title-row">
+            <h1>ALPHA Mesh Optimizer</h1>
+            <span class="version-badge tabular">v${esc(state.caps?.version ?? '1.0.1')}</span>
+          </div>
+          <p class="brand-subtitle">${esc(t(L, 'Tối ưu sân khấu 3D cỡ lớn (80 MB – 2+ GB) · Xuất GLB Meshopt cho ALPHA LED Studio', 'Optimize large 3D stages (80 MB – 2+ GB) · Export Meshopt GLB for ALPHA LED Studio'))}</p>
         </div>
       </div>
       <div class="topbar-actions">
-        ${state.update ? `<button id="updateBtn" type="button" class="btn primary small" title="${esc(state.update.notes)}" ${state.busy || state.updating ? 'disabled' : ''}>${esc(state.updating ? t(L, 'Đang tải bản cập nhật...', 'Downloading update...') : t(L, `Cập nhật v${state.update.latest}`, `Update to v${state.update.latest}`))}</button>` : ''}
-        <span class="pill">${esc(t(L, `Xử lý offline · ${state.caps?.cpuThreads ?? '-'} luồng`, `Offline processing · ${state.caps?.cpuThreads ?? '-'} threads`))}</span>
-        <button id="langToggle" type="button" class="btn small">${L === 'vi' ? 'EN' : 'VI'}</button>
+        ${
+          state.update
+            ? `<button id="updateBtn" type="button" class="btn primary small" title="${esc(state.update.notes)}" ${state.busy || state.updating ? 'disabled' : ''}>${ICONS.download}<span>${esc(
+                state.updating
+                  ? t(L, 'Đang tải bản cập nhật...', 'Downloading update...')
+                  : t(L, `Cập nhật v${state.update.latest}`, `Update to v${state.update.latest}`)
+              )}</span></button>`
+            : ''
+        }
+        <span class="status-pill tabular"><span class="status-dot" aria-hidden="true"></span>${esc(t(L, `Offline · ${state.caps?.cpuThreads ?? '-'} luồng`, `Offline · ${state.caps?.cpuThreads ?? '-'} threads`))}</span>
+        ${renderThemeSwitcherHtml(L)}
+        <button id="langToggle" type="button" class="btn small" title="${esc(t(L, 'Chuyển sang tiếng Anh', 'Switch to Vietnamese'))}">${L === 'vi' ? 'EN' : 'VI'}</button>
       </div>
     </header>
 
-    <section id="dropZone" class="dropzone ${state.isDragging ? 'is-drag' : ''}">
-      <div class="dropzone-info">
-        <strong>${esc(a ? `${a.fileName} (${formatBytes(a.fileBytes)})` : t(L, 'Kéo thả file .glb / .gltf / .fbx / .obj vào đây', 'Drag & drop .glb / .gltf / .fbx / .obj here'))}</strong>
-        <span>${esc(state.inputPath || t(L, 'Đọc trực tiếp từ ổ đĩa, không sao chép vào bộ nhớ trình duyệt.', 'Streamed natively from disk without copying into WebView memory.'))}</span>
-        <div class="dropzone-note">${esc(t(L, 'File .skp (SketchUp): hãy Export sang .glb hoặc .fbx trước khi tối ưu.', '.skp (SketchUp): please Export to .glb or .fbx before optimizing.'))}</div>
-      </div>
-      <div>
-        <button id="openBtn" type="button" class="btn primary" ${state.busy || state.updating ? 'disabled' : ''}>${esc(t(L, 'Chọn File 3D...', 'Open 3D File...'))}</button>
-      </div>
-    </section>
+    ${renderDropzoneHtml(L, a)}
 
-    ${state.errorMsg ? `<div class="callout err">${esc(state.errorMsg)}</div>` : ''}
+    ${
+      state.errorMsg
+        ? `<div class="callout err" role="alert">${ICONS.errCircle}<div class="callout-body">${esc(state.errorMsg)}</div></div>`
+        : ''
+    }
 
     ${
       state.busy
         ? `<div class="progress-box">
-            <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
-              <span id="progressMsg">${esc(state.progressMsg)}</span>
-              <button id="cancelBtn" type="button" class="btn danger small">${esc(t(L, 'Hủy', 'Cancel'))}</button>
+            <div class="progress-head">
+              <span id="progressMsg" class="progress-label">${esc(state.progressMsg)}</span>
+              <div class="progress-right">
+                <span id="progressPct" class="progress-pct tabular">${state.progressPct}%</span>
+                <button id="cancelBtn" type="button" class="btn danger small">${esc(t(L, 'Hủy', 'Cancel'))}</button>
+              </div>
             </div>
             <div class="progress-track"><div id="progressFill" class="progress-fill" style="width:${state.progressPct}%"></div></div>
           </div>`
@@ -344,11 +563,41 @@ function render() {
 
     ${
       state.result
-        ? `<div class="callout ok">
-            <strong>${esc(t(L, 'Xuất GLB tối ưu thành công!', 'Optimized GLB exported successfully!'))}</strong>
-            <div>${esc(formatBytes(state.result.inputBytes))} → <b>${esc(formatBytes(state.result.outputBytes))}</b> (${state.result.byteSavingsPct >= 0 ? `-${state.result.byteSavingsPct}%` : `+${Math.abs(state.result.byteSavingsPct)}%`}) · ${state.result.beforeTris.toLocaleString()} → <b>${state.result.afterTris.toLocaleString()}</b> tris (-${state.result.triSavingsPct}%) · ${state.result.elapsedMs} ms</div>
-            <div style="margin-top:4px;">${esc(t(L, 'Đầu ra:', 'Output:'))} <code>${esc(state.result.outputPath)}</code> — ${esc(t(L, 'Hãy mở ALPHA Creative LED Studio và Import file .glb này.', 'Import this .glb directly inside ALPHA Creative LED Studio.'))}</div>
-            ${state.result.warnings.length ? `<div style="margin-top:4px;color:var(--amber);">${state.result.warnings.map(esc).join('<br>')}</div>` : ''}
+        ? `<div class="callout ${state.result.postHeavy ? 'warn' : 'ok'}">
+            ${state.result.postHeavy ? ICONS.warnTriangle : ICONS.checkCircle}
+            <div class="callout-body">
+              <strong>
+                ${esc(t(L, 'Xuất GLB tối ưu thành công!', 'Optimized GLB exported successfully!'))}
+                ${
+                  !state.result.postHeavy
+                    ? `<span class="web-ready-pill">${esc(t(L, 'Đạt chuẩn Web · Sẵn sàng import', 'Web-ready · Clean import'))}</span>`
+                    : ''
+                }
+              </strong>
+              <div class="result-metrics tabular">
+                <span>${esc(formatBytes(state.result.inputBytes))} → <b>${esc(formatBytes(state.result.outputBytes))}</b></span>
+                <span class="delta-badge">${state.result.byteSavingsPct >= 0 ? `-${state.result.byteSavingsPct}%` : `+${Math.abs(state.result.byteSavingsPct)}%`}</span>
+                <span>· ${state.result.beforeTris.toLocaleString()} → <b>${state.result.afterTris.toLocaleString()}</b> tris</span>
+                <span class="delta-badge">${state.result.triSavingsPct >= 0 ? `-${state.result.triSavingsPct}%` : `+${Math.abs(state.result.triSavingsPct)}%`}</span>
+                <span>· ${state.result.beforeMeshCount.toLocaleString()} → <b>${state.result.meshCount.toLocaleString()}</b> mesh</span>
+                <span>· ${state.result.elapsedMs.toLocaleString()} ms</span>
+              </div>
+              <div class="result-path">${esc(t(L, 'Đầu ra:', 'Output:'))} <code>${esc(state.result.outputPath)}</code> — ${esc(t(L, 'Hãy mở ALPHA Creative LED Studio và Import file .glb này.', 'Import this .glb directly inside ALPHA Creative LED Studio.'))}</div>
+              ${
+                state.result.postHeavy && state.result.postReasons.length
+                  ? `<div class="post-warn-box">
+                      <strong>${esc(t(L, 'Web vẫn có thể cảnh báo hiệu năng:', 'Web Studio may still show a performance warning:'))}</strong>
+                      ${state.result.postReasons.map(esc).join(' · ')}
+                      <div style="margin-top:3px;">${esc(t(L, 'Gợi ý: thử hạ tỷ lệ tam giác xuống thấp hơn hoặc bật "Gộp mesh tĩnh cùng vật liệu" trước khi xuất lại.', 'Tip: lower the triangle ratio or enable "Merge static meshes by material" and re-export.'))}</div>
+                    </div>`
+                  : ''
+              }
+              ${
+                state.result.warnings.length
+                  ? `<div style="margin-top:6px;color:var(--warn-text);">${state.result.warnings.map(esc).join('<br>')}</div>`
+                  : ''
+              }
+            </div>
           </div>`
         : ''
     }
@@ -356,43 +605,88 @@ function render() {
     ${
       a
         ? `
-      <section class="stats-grid">
-        <div class="stat-card"><small>${esc(t(L, 'Tổng tam giác (Instances)', 'Total Triangles (Instances)'))}</small><b>${a.totalTris.toLocaleString()}</b></div>
-        <div class="stat-card"><small>${esc(t(L, 'Số mesh / node', 'Sub-meshes / Nodes'))}</small><b>${a.uniqueMeshCount} / ${a.meshCount}</b></div>
-        <div class="stat-card"><small>${esc(t(L, 'Mật độ bề mặt', 'Surface Density'))}</small><b>${a.trisPerM2 > 0 ? `${a.trisPerM2.toLocaleString()}/m²` : '—'}</b></div>
-        <div class="stat-card"><small>${esc(t(L, 'Mesh / m²', 'Meshes / m²'))}</small><b>${a.meshesPerM2 > 0 ? a.meshesPerM2.toFixed(2) : '—'}</b></div>
-        <div class="stat-card"><small>${esc(t(L, 'Texture tối đa', 'Max Texture'))}</small><b>${a.textureCount > 0 ? `${a.textureCount} (${a.maxTexDim}px)` : '0'}</b></div>
+      <section class="stats-bar tabular">
+        <div class="stat-cell ${a.totalTris > 250_000 ? 'is-warn' : ''}">
+          <small>${esc(t(L, 'Tổng tam giác (Instances)', 'Total Triangles (Instances)'))}</small>
+          <b>${a.totalTris.toLocaleString()}</b>
+        </div>
+        <div class="stat-cell ${a.meshCount > 250 ? 'is-warn' : ''}">
+          <small>${esc(t(L, 'Số mesh / node', 'Sub-meshes / Nodes'))}</small>
+          <b>${a.uniqueMeshCount} / ${a.meshCount}</b>
+        </div>
+        <div class="stat-cell">
+          <small>${esc(t(L, 'Mật độ bề mặt', 'Surface Density'))}</small>
+          <b>${a.trisPerM2 > 0 ? `${a.trisPerM2.toLocaleString()}/m²` : '—'}</b>
+        </div>
+        <div class="stat-cell ${a.meshesPerM2 > 1.5 ? 'is-warn' : ''}">
+          <small>${esc(t(L, 'Mesh / m²', 'Meshes / m²'))}</small>
+          <b>${a.meshesPerM2 > 0 ? a.meshesPerM2.toFixed(2) : '—'}</b>
+        </div>
+        <div class="stat-cell ${a.maxTexDim >= 4096 ? 'is-warn' : ''}">
+          <small>${esc(t(L, 'Texture tối đa', 'Max Texture'))}</small>
+          <b>${a.textureCount > 0 ? `${a.textureCount} (${a.maxTexDim}px)` : '0'}</b>
+        </div>
       </section>
 
-      ${a.exceedsWebTriCap ? `<div class="callout warn">${esc(t(L, 'Model vượt ngưỡng 1.500.000 tam giác của Web Importer. Hãy chọn tỷ lệ giảm sâu hơn (30%–50%) để import mượt trên trình duyệt.', 'Model exceeds ALPHA LED Studio Web Importer 1,500,000-triangle cap. Use a lower ratio (30%–50%) for smooth web import.'))}</div>` : ''}
-      ${a.hotspots.length ? `<div class="callout warn">${esc(t(L, 'Điểm nóng polygon: ', 'Polygon hotspots: '))}${a.hotspots.map((h) => `${esc(h.name)} (${h.tris.toLocaleString()} tris, ~${h.trisPerM2.toLocaleString()}/m²)`).join('; ')}</div>` : ''}
-      ${a.warnings.length ? `<div class="callout warn">${a.warnings.map(esc).join('<br>')}</div>` : ''}
+      ${
+        a.heavy && a.reasons.length
+          ? `<div class="callout warn">${ICONS.warnTriangle}<div class="callout-body"><strong>${esc(t(L, 'Cảnh báo chuẩn Web ALPHA LED Studio:', 'ALPHA LED Studio Web threshold warning:'))}</strong>${a.reasons.map(esc).join(' · ')}<div style="margin-top:3px;">${esc(t(L, `Đã tự động điền cấu hình khuyến nghị (${a.recommendedRatioPct}% tam giác${a.recommendedTargetError > 0.02 ? ` · QEM ${a.recommendedTargetError}` : ''}${a.recommendedMergeStatic ? ' + Gộp mesh tĩnh' : ''}) để đạt chuẩn Web.`, `Pre-selected recommended settings (${a.recommendedRatioPct}% triangles${a.recommendedTargetError > 0.02 ? ` · QEM ${a.recommendedTargetError}` : ''}${a.recommendedMergeStatic ? ' + Merge static meshes' : ''}) for clean Web import.`))}</div></div></div>`
+          : ''
+      }
+      ${
+        a.exceedsWebTriCap
+          ? `<div class="callout warn">${ICONS.warnTriangle}<div class="callout-body">${esc(t(L, 'Model vượt ngưỡng 1.500.000 tam giác của Web Importer. Hãy chọn tỷ lệ giảm sâu hơn (30%–50%) để import mượt trên trình duyệt.', 'Model exceeds ALPHA LED Studio Web Importer 1,500,000-triangle cap. Use a lower ratio (30%–50%) for smooth web import.'))}</div></div>`
+          : ''
+      }
+      ${
+        a.hotspots.length
+          ? `<div class="callout warn">${ICONS.warnTriangle}<div class="callout-body">${esc(t(L, 'Điểm nóng polygon: ', 'Polygon hotspots: '))}${a.hotspots.map((h) => `${esc(h.name)} (${h.tris.toLocaleString()} tris, ~${h.trisPerM2.toLocaleString()}/m²)`).join('; ')}</div></div>`
+          : ''
+      }
+      ${
+        a.warnings.length
+          ? `<div class="callout warn">${ICONS.warnTriangle}<div class="callout-body">${a.warnings.map(esc).join('<br>')}</div></div>`
+          : ''
+      }
 
       <section class="main-grid">
         <div class="panel">
           <div class="panel-head">
-            <h2>${esc(t(L, 'Bảo vệ màn LED & Mesh quan trọng', 'Protect LED Screens & Key Meshes'))}</h2>
-            <div style="display:flex;gap:6px;">
+            <div class="panel-title">
+              ${ICONS.shield}
+              <h2>${esc(t(L, 'Bảo vệ màn LED & Mesh', 'LED & Mesh Protection'))}</h2>
+              <span id="lockedCountBadge" class="count-badge tabular">${esc(lockedSummaryText())}</span>
+            </div>
+            <div class="panel-tools">
               <button id="lockAutoBtn" type="button" class="btn small" ${state.busy ? 'disabled' : ''}>${esc(t(L, 'Khóa LED/Phẳng', 'Auto-Lock LED'))}</button>
               <button id="unlockSoftBtn" type="button" class="btn small" ${state.busy ? 'disabled' : ''}>${esc(t(L, 'Mở khóa mềm', 'Unlock Soft'))}</button>
             </div>
           </div>
-          <input id="meshSearch" class="search-input" type="search" value="${esc(state.meshQuery)}" placeholder="${esc(t(L, 'Tìm tên mesh...', 'Filter mesh name...'))}" />
+          <div class="search-wrap">
+            ${ICONS.search}
+            <input id="meshSearch" class="search-input" type="search" value="${esc(state.meshQuery)}" placeholder="${esc(t(L, 'Tìm tên mesh...', 'Filter mesh name...'))}" />
+          </div>
           <div id="meshList" class="mesh-list">${renderMeshRowsHtml()}</div>
         </div>
 
         <div class="panel">
           <div class="panel-head">
-            <h2>${esc(t(L, 'Cấu hình tối ưu & Xuất GLB', 'Optimization & GLB Export'))}</h2>
+            <div class="panel-title">
+              ${ICONS.sliders}
+              <h2>${esc(t(L, 'Cấu hình tối ưu & Xuất GLB', 'Optimization & GLB Export'))}</h2>
+            </div>
           </div>
           <div class="field-group">
-            <label>${esc(t(L, 'Tỷ lệ tam giác giữ lại', 'Target triangle ratio'))}: <b id="ratioValLbl">${state.ratioPct}%</b></label>
+            <div class="field-label-row">
+              <label for="ratioSlider">${esc(t(L, 'Tỷ lệ tam giác giữ lại', 'Target triangle ratio'))}</label>
+              <span id="ratioValLbl" class="ratio-readout tabular">${state.ratioPct}%</span>
+            </div>
             <input id="ratioSlider" class="range-input" type="range" min="10" max="95" step="5" value="${state.ratioPct}" ${state.busy ? 'disabled' : ''} />
             <div class="preset-row">
               ${[30, 50, 70, 85]
                 .map(
                   (p) =>
-                    `<button type="button" class="btn small ${state.ratioPct === p ? 'active' : ''}" data-ratio-preset="${p}" ${state.busy ? 'disabled' : ''}>${p}%</button>`
+                    `<button type="button" class="btn small tabular ${state.ratioPct === p ? 'active' : ''}" data-ratio-preset="${p}" ${state.busy ? 'disabled' : ''}>${p}%</button>`
                 )
                 .join('')}
             </div>
@@ -417,10 +711,25 @@ function render() {
             </select>
           </div>
 
-          <div class="callout">${esc(t(L, 'Đầu ra dùng EXT_meshopt_compression (ATTRIBUTES v0 + TRIANGLES v1), giới hạn 64 MiB/view & 256 MiB/GLB.', 'Output uses EXT_meshopt_compression (ATTRIBUTES v0 + TRIANGLES v1) within 64 MiB/view & 256 MiB/GLB caps.'))}</div>
+          <label class="toggle-card" for="mergeStaticCheck">
+            <input id="mergeStaticCheck" type="checkbox" ${state.mergeStatic ? 'checked' : ''} ${state.busy ? 'disabled' : ''} />
+            <div class="toggle-card-body">
+              <div class="toggle-card-head">
+                <span>${esc(t(L, 'Gộp mesh tĩnh cùng vật liệu (trừ LED/Anim)', 'Merge static meshes by material (keep LED/Anim)'))}</span>
+                ${
+                  a.recommendedMergeStatic
+                    ? `<span class="rec-badge">${esc(t(L, 'Khuyến nghị', 'Recommended'))}</span>`
+                    : ''
+                }
+              </div>
+              <div class="toggle-card-desc">${esc(t(L, 'Giảm mạnh số lượng mesh con & draw calls để giữ FPS cao trên Web; màn LED và mesh đã khóa vẫn giữ riêng.', 'Dramatically reduces sub-mesh draw calls for smooth Web FPS while keeping LED screens and locked meshes separate.'))}</div>
+            </div>
+          </label>
+
+          <div class="spec-note">${esc(t(L, 'Đầu ra dùng EXT_meshopt_compression (ATTRIBUTES v0 + TRIANGLES v1), giới hạn 64 MiB/view & 256 MiB/GLB.', 'Output uses EXT_meshopt_compression (ATTRIBUTES v0 + TRIANGLES v1) within 64 MiB/view & 256 MiB/GLB caps.'))}</div>
 
           <div class="actions-row">
-            <button id="optimizeBtn" type="button" class="btn primary" ${state.busy || state.updating ? 'disabled' : ''}>${esc(t(L, 'Tối ưu & Xuất .GLB...', 'Optimize & Export .GLB...'))}</button>
+            <button id="optimizeBtn" type="button" class="btn primary" ${state.busy || state.updating ? 'disabled' : ''}>${ICONS.exportGlb}<span>${esc(t(L, 'Tối ưu & Xuất .GLB...', 'Optimize & Export .GLB...'))}</span></button>
           </div>
         </div>
       </section>
@@ -433,8 +742,43 @@ function render() {
 }
 
 function wireEvents() {
+  const themeButtons = Array.from(
+    document.querySelectorAll<HTMLButtonElement>('[data-theme-choice]')
+  );
+  themeButtons.forEach((btn, idx) => {
+    btn.addEventListener('click', () => {
+      const choice = btn.dataset.themeChoice as ThemePreference | undefined;
+      if (choice === 'light' || choice === 'dark' || choice === 'system') {
+        setThemePreference(choice);
+      }
+    });
+    btn.addEventListener('keydown', (ev) => {
+      let nextIdx = -1;
+      if (ev.key === 'ArrowRight' || ev.key === 'ArrowDown') {
+        nextIdx = (idx + 1) % themeButtons.length;
+      } else if (ev.key === 'ArrowLeft' || ev.key === 'ArrowUp') {
+        nextIdx = (idx - 1 + themeButtons.length) % themeButtons.length;
+      } else if (ev.key === 'Home') {
+        nextIdx = 0;
+      } else if (ev.key === 'End') {
+        nextIdx = themeButtons.length - 1;
+      }
+      if (nextIdx >= 0) {
+        ev.preventDefault();
+        const target = themeButtons[nextIdx];
+        const choice = target?.dataset.themeChoice as ThemePreference | undefined;
+        if (target && (choice === 'light' || choice === 'dark' || choice === 'system')) {
+          setThemePreference(choice);
+          target.focus();
+        }
+      }
+    });
+  });
+
   document.getElementById('langToggle')?.addEventListener('click', () => {
     state.lang = state.lang === 'vi' ? 'en' : 'vi';
+    saveLangPreference(state.lang);
+    document.documentElement.lang = state.lang;
     render();
   });
   document.getElementById('updateBtn')?.addEventListener('click', () => {
@@ -482,6 +826,10 @@ function wireEvents() {
   slider?.addEventListener('input', () => {
     state.ratioPct = Number(slider.value) || 50;
     if (lbl) lbl.textContent = `${state.ratioPct}%`;
+    document.querySelectorAll<HTMLButtonElement>('[data-ratio-preset]').forEach((btn) => {
+      const preset = Number(btn.dataset.ratioPreset);
+      btn.classList.toggle('active', preset === state.ratioPct);
+    });
   });
   document.querySelectorAll<HTMLButtonElement>('[data-ratio-preset]').forEach((btn) => {
     btn.addEventListener('click', () => {
@@ -500,26 +848,53 @@ function wireEvents() {
     state.texMode = (texSelect.value as typeof state.texMode) || '2048';
   });
 
+  const mergeStaticCheck = document.getElementById('mergeStaticCheck') as HTMLInputElement | null;
+  mergeStaticCheck?.addEventListener('change', () => {
+    state.mergeStatic = mergeStaticCheck.checked;
+  });
+
   wireMeshCheckboxes();
 }
 
 function wireMeshCheckboxes() {
+  const meshByIndex = new Map<number, MeshAnalysisItem>();
+  if (state.analysis) {
+    for (const m of state.analysis.meshes) {
+      meshByIndex.set(m.index, m);
+    }
+  }
+
   document.querySelectorAll<HTMLInputElement>('[data-mesh-lock]').forEach((cb) => {
     cb.addEventListener('change', () => {
       const idx = Number(cb.dataset.meshLock);
       if (cb.checked) state.lockedMeshes.add(idx);
       else state.lockedMeshes.delete(idx);
+
+      const mesh = meshByIndex.get(idx);
+      const tag = document.querySelector<HTMLElement>(`[data-mesh-tag="${idx}"]`);
+      if (mesh && tag) {
+        tag.className = `tag tabular ${lockTagClass(mesh, cb.checked)}`;
+        tag.textContent = lockReasonLabel(mesh, cb.checked);
+      }
+
+      const badge = document.getElementById('lockedCountBadge');
+      if (badge) {
+        badge.textContent = lockedSummaryText();
+      }
     });
   });
 }
 
 async function boot() {
+  bindSystemThemeListeners(() => state.theme);
+  void syncNativeWindowTheme(state.theme, () => state.theme);
+
   try {
     state.caps = await invoke<Capabilities>('get_capabilities');
   } catch (err) {
     console.debug('get_capabilities unavailable, using fallback:', err);
     state.caps = {
-      version: '1.0.0',
+      version: '1.0.1',
       supportedExtensions: ['.glb', '.gltf', '.fbx', '.obj'],
       cpuThreads: 4,
       initialFile: null,

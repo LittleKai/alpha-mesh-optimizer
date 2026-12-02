@@ -194,6 +194,8 @@ pub struct JobConfig {
     pub strip_textures: bool,
     #[serde(default = "default_true")]
     pub use_auto_locks: bool,
+    #[serde(default)]
+    pub merge_static_by_material: bool,
     pub locked_meshes: HashSet<usize>,
     pub memory_limit_bytes: usize,
 }
@@ -211,6 +213,7 @@ impl Default for JobConfig {
             webp_quality: 0.80,
             strip_textures: false,
             use_auto_locks: true,
+            merge_static_by_material: false,
             locked_meshes: HashSet::new(),
             memory_limit_bytes: 2 * 1024 * 1024 * 1024,
         }
@@ -269,6 +272,9 @@ pub struct AnalysisReport {
     pub heavy: bool,
     pub exceeds_web_tri_cap: bool,
     pub has_animations: bool,
+    pub recommended_ratio_pct: u32,
+    pub recommended_target_error: f32,
+    pub recommended_merge_static: bool,
     pub hotspots: Vec<HotspotItem>,
     pub reasons: Vec<String>,
     pub warnings: Vec<String>,
@@ -298,10 +304,13 @@ pub struct OptimizationReport {
     pub before_tris: usize,
     pub after_tris: usize,
     pub tri_savings_pct: f64,
+    pub before_mesh_count: usize,
     pub mesh_count: usize,
     pub texture_count: usize,
     pub elapsed_ms: u64,
     pub exceeds_web_tri_cap: bool,
+    pub post_heavy: bool,
+    pub post_reasons: Vec<String>,
     pub warnings: Vec<String>,
     pub mesh_results: Vec<MeshOptResultItem>,
 }

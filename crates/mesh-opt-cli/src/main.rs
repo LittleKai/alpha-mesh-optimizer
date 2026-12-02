@@ -41,6 +41,8 @@ enum Commands {
         lock_meshes: Vec<usize>,
         #[arg(long, default_value_t = false)]
         unlock_auto: bool,
+        #[arg(long, default_value_t = false)]
+        merge_static: bool,
         #[arg(long, default_value_t = 2048)]
         mem_limit_mb: usize,
     },
@@ -78,6 +80,7 @@ fn main() -> ExitCode {
             strip_textures,
             lock_meshes,
             unlock_auto,
+            merge_static,
             mem_limit_mb,
         } => {
             let cfg = JobConfig {
@@ -87,6 +90,7 @@ fn main() -> ExitCode {
                 webp_quality,
                 strip_textures,
                 use_auto_locks: !unlock_auto,
+                merge_static_by_material: merge_static,
                 locked_meshes: lock_meshes.into_iter().collect::<HashSet<_>>(),
                 memory_limit_bytes: mem_limit_mb.saturating_mul(1024 * 1024),
             };
