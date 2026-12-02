@@ -1,6 +1,6 @@
 # PROJECT SUMMARY — ALPHA Mesh Optimizer
 
-**Last Updated:** 2026-12-02 · **Session:** 3 · **Setup baseline:** 2026-11-27 · **applied:** 2026-11-28 · **mode:** new
+**Last Updated:** 2026-12-02 · **Session:** 4 · **Setup baseline:** 2026-11-27 · **applied:** 2026-11-28 · **mode:** new
 
 > File này phản ánh **trạng thái hiện tại**. Không dùng làm changelog hay bug-fix log — lỗi im lặng ghi vào `.claude/IMPORTANT_FIXED_BUGS.md`; lỗi vặt không ghi đâu cả.
 
@@ -24,7 +24,7 @@
 | Weld, Simplify & Meshopt Encode | ✅ | `crates/mesh-opt-core/src/{weld,merge,meshopt_facade}.rs` | QEM có kiểm biên, `merge_static_by_material` (trừ LED/Anim/khóa), encode v0/v1 đa luồng |
 | WebP Textures & GLB Writer | ✅ | `crates/mesh-opt-core/src/{texture,glb_writer,pipeline}.rs` | Dedupe & resize texture WebP, ép cap `64 MiB/view` & `256 MiB/GLB`, báo cáo `post_heavy`/`post_reasons` |
 | CLI & Tauri Desktop UI | ✅ | `crates/mesh-opt-cli/src/main.rs`, `src-tauri/src/lib.rs`, `src/{main,theme}.ts` | Song ngữ VI/EN, theme Sáng/Tối/System, tùy chọn `--merge-static` + auto gợi ý chuẩn Web, `CancelToken` |
-| Build & Release B2 Skill | ✅ | `.agents/skills/build-and-release/scripts/{build,release,upload-b2}.ps1` | Build ZIP portable (`v1.0.1`), upload B2 `mesh-optimizer-app/` giữ 3 bản mới nhất |
+| Build & Release B2 Skill | ✅ | `.agents/skills/build-and-release/scripts/{build,release,upload-b2}.ps1` | Build ZIP portable (`v1.1.0`), upload B2 `mesh-optimizer-app/` giữ 3 bản mới nhất |
 | Self-update GUI | ✅ | `src-tauri/src/{updater.rs,update.ps1}` | `check_update` lúc boot, `install_update` tải + kiểm `size`/`sha256` qua PowerShell, thay file sau khi app thoát |
 
 ## 3. Giả định đang giữ
