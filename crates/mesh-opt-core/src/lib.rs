@@ -1,6 +1,7 @@
 pub mod analyze;
 pub mod glb_writer;
 pub mod ingest;
+pub mod ledstudio;
 pub mod merge;
 pub mod meshopt_facade;
 pub mod pipeline;

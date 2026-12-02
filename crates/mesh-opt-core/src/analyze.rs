@@ -399,6 +399,13 @@ pub fn analyze_scene(scene: &StageScene, file_name: &str, file_bytes: u64) -> An
         reasons,
         warnings: scene.warnings.clone(),
         meshes,
+        is_ledstudio: false,
+        ledstudio_container: None,
+        embedded_model_name: None,
+        embedded_model_bytes: None,
+        project_screen_count: 0,
+        custom_character_count: 0,
+        custom_character_bytes: 0,
     }
 }
 

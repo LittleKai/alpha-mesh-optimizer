@@ -63,6 +63,13 @@ interface AnalysisReport {
   reasons: string[];
   warnings: string[];
   meshes: MeshAnalysisItem[];
+  isLedstudio: boolean;
+  ledstudioContainer: string | null;
+  embeddedModelName: string | null;
+  embeddedModelBytes: number | null;
+  projectScreenCount: number;
+  customCharacterCount: number;
+  customCharacterBytes: number;
 }
 
 interface ProgressEvent {
@@ -89,6 +96,11 @@ interface OptimizationReport {
   postHeavy: boolean;
   postReasons: string[];
   warnings: string[];
+  isLedstudio: boolean;
+  outputKind: string;
+  charactersOptimized: number;
+  characterBytesBefore: number;
+  characterBytesAfter: number;
 }
 
 interface UpdateInfo {
@@ -168,6 +180,9 @@ const state = {
   targetError: 0.02,
   texMode: '2048' as '2048' | '1024' | 'keep' | 'strip',
   mergeStatic: false,
+  optimizeCharacters: false,
+  projectPassword: null as string | null,
+  passwordPrompt: null as { path: string; wrongPassword: boolean } | null,
   busy: false,
   isDragging: false,
   progressPct: 0,
@@ -207,16 +222,20 @@ async function installUpdate() {
   }
 }
 
-function defaultOutPath(inPath: string): string {
+function defaultOutPath(inPath: string, ext: 'glb' | 'ledstudio' = 'glb'): string {
   const clean = inPath.trim();
   const dot = clean.lastIndexOf('.');
   const slash = Math.max(clean.lastIndexOf('/'), clean.lastIndexOf('\\'));
   const stem = dot > slash ? clean.slice(0, dot) : clean;
-  return `${stem}-optimized.glb`;
+  return `${stem}-optimized.${ext}`;
 }
 
-async function analyzePath(filePath: string) {
+async function analyzePath(filePath: string, password?: string | null) {
   if (!filePath || state.busy || state.updating) return;
+  const effectivePassword = password === undefined ? null : password;
+  if (state.passwordPrompt && state.passwordPrompt.path !== filePath) {
+    state.passwordPrompt = null;
+  }
   state.busy = true;
   state.errorMsg = '';
   state.result = null;
@@ -232,9 +251,13 @@ async function analyzePath(filePath: string) {
     const report = await invoke<AnalysisReport>('analyze_stage', {
       path: filePath,
       memLimitMb: 2048,
+      password: effectivePassword,
     });
     state.inputPath = filePath;
     state.analysis = report;
+    state.passwordPrompt = null;
+    state.projectPassword = effectivePassword;
+    state.optimizeCharacters = false;
     state.ratioPct = report.recommendedRatioPct ?? 50;
     state.targetError = report.recommendedTargetError ?? 0.02;
     state.mergeStatic = Boolean(report.recommendedMergeStatic);
@@ -248,12 +271,28 @@ async function analyzePath(filePath: string) {
       }
     }
   } catch (err) {
-    state.errorMsg = String(err);
+    const msg = String(err);
+    if (msg.startsWith('PASSWORD_REQUIRED:') || msg.startsWith('WRONG_PASSWORD:')) {
+      state.passwordPrompt = {
+        path: filePath,
+        wrongPassword: msg.startsWith('WRONG_PASSWORD:'),
+      };
+      if (!state.analysis || filePath === state.inputPath) {
+        state.projectPassword = null;
+      }
+      state.errorMsg = '';
+    } else {
+      state.passwordPrompt = null;
+      state.errorMsg = msg;
+    }
   } finally {
     state.busy = false;
     state.progressPct = 0;
     state.progressMsg = '';
     render();
+    if (state.passwordPrompt) {
+      document.getElementById('projectPwdInput')?.focus();
+    }
   }
 }
 
@@ -261,9 +300,12 @@ async function browseInputFile() {
   if (state.busy || state.updating) return;
   const selected = await open({
     multiple: false,
-    title: t(state.lang, 'Chọn file sân khấu 3D', 'Select 3D Stage File'),
+    title: t(state.lang, 'Chọn file sân khấu 3D / .ledstudio', 'Select 3D Stage or .ledstudio File'),
     filters: [
-      { name: '3D Stage Models', extensions: ['glb', 'gltf', 'fbx', 'obj'] },
+      {
+        name: '3D Stage & LED Studio',
+        extensions: ['glb', 'gltf', 'fbx', 'obj', 'ledstudio'],
+      },
       { name: 'All Files', extensions: ['*'] },
     ],
   });
@@ -272,12 +314,18 @@ async function browseInputFile() {
   }
 }
 
-async function runOptimize() {
+async function runOptimize(mode: 'glb' | 'ledstudio' = 'glb') {
   if (!state.analysis || !state.inputPath || state.busy || state.updating) return;
+  const isLedOut = mode === 'ledstudio' && state.analysis.isLedstudio;
+  const outExt = isLedOut ? 'ledstudio' : 'glb';
   const outPath = await save({
-    title: t(state.lang, 'Lưu GLB đã tối ưu', 'Save Optimized GLB'),
-    defaultPath: defaultOutPath(state.inputPath),
-    filters: [{ name: 'glTF Binary (.glb)', extensions: ['glb'] }],
+    title: isLedOut
+      ? t(state.lang, 'Lưu dự án .ledstudio đã tối ưu', 'Save Optimized .ledstudio Project')
+      : t(state.lang, 'Lưu GLB đã tối ưu', 'Save Optimized GLB'),
+    defaultPath: defaultOutPath(state.inputPath, outExt),
+    filters: isLedOut
+      ? [{ name: 'ALPHA LED Studio (.ledstudio)', extensions: ['ledstudio'] }]
+      : [{ name: 'glTF Binary (.glb)', extensions: ['glb'] }],
   });
   if (!outPath) return;
 
@@ -295,11 +343,14 @@ async function runOptimize() {
   const onProgress = new Channel<ProgressEvent>();
   onProgress.onmessage = (ev) => {
     const pct = ev.total > 0 ? Math.min(99, Math.round((ev.done / ev.total) * 100)) : 50;
-    if (ev.phase === 'ingest') state.progressPct = 12;
-    else if (ev.phase === 'simplify') state.progressPct = 15 + Math.round(pct * 0.42);
-    else if (ev.phase === 'merge') state.progressPct = 58;
-    else if (ev.phase === 'textures') state.progressPct = 60 + Math.round(pct * 0.3);
-    else if (ev.phase === 'encode_glb') state.progressPct = 92;
+    if (ev.phase === 'unpack_ledstudio') state.progressPct = 8;
+    else if (ev.phase === 'ingest') state.progressPct = 14;
+    else if (ev.phase === 'simplify') state.progressPct = 18 + Math.round(pct * 0.38);
+    else if (ev.phase === 'merge') state.progressPct = 57;
+    else if (ev.phase === 'textures') state.progressPct = 60 + Math.round(pct * 0.24);
+    else if (ev.phase === 'encode_glb') state.progressPct = 86;
+    else if (ev.phase === 'characters') state.progressPct = 88 + Math.round(pct * 0.06);
+    else if (ev.phase === 'pack_ledstudio') state.progressPct = 96;
     else if (ev.phase === 'done') state.progressPct = 100;
     state.progressMsg = ev.message;
     updateProgressDomOnly();
@@ -322,17 +373,32 @@ async function runOptimize() {
         mergeStaticByMaterial: state.mergeStatic,
         lockedMeshes: Array.from(state.lockedMeshes),
         memoryLimitMb: 2048,
+        password: state.projectPassword,
+        optimizeCharacters: Boolean(isLedOut && state.optimizeCharacters),
       },
       onProgress,
     });
     state.result = report;
   } catch (err) {
-    state.errorMsg = String(err);
+    const msg = String(err);
+    if (msg.startsWith('PASSWORD_REQUIRED:') || msg.startsWith('WRONG_PASSWORD:')) {
+      state.passwordPrompt = {
+        path: state.inputPath,
+        wrongPassword: msg.startsWith('WRONG_PASSWORD:'),
+      };
+      state.projectPassword = null;
+      state.errorMsg = '';
+    } else {
+      state.errorMsg = msg;
+    }
   } finally {
     state.busy = false;
     state.progressPct = 0;
     state.progressMsg = '';
     render();
+    if (state.passwordPrompt) {
+      document.getElementById('projectPwdInput')?.focus();
+    }
   }
 }
 
@@ -358,6 +424,7 @@ function updateProgressDomOnly() {
 function lockReasonLabel(m: MeshAnalysisItem, checked: boolean): string {
   if (m.lockReason === 'animated') return t(state.lang, 'Khóa Anim/Skin', 'Locked Anim/Skin');
   if (m.lockReason === 'small') return t(state.lang, 'Khóa <24 tris', 'Locked <24 tris');
+  if (m.lockReason === 'project_led_ref') return t(state.lang, 'Khóa LED dự án', 'Project LED/Ref');
   if (m.lockReason === 'led_named_planar') return t(state.lang, 'Khóa LED', 'Locked LED');
   if (m.lockReason === 'planar_panel') return t(state.lang, 'Khóa Phẳng', 'Locked Planar');
   if (checked) return t(state.lang, 'Khóa thủ công', 'Manual Lock');
@@ -453,6 +520,7 @@ function renderDropzoneHtml(L: Lang, a: AnalysisReport | null): string {
             <span class="format-chip">.GLTF</span>
             <span class="format-chip">.FBX</span>
             <span class="format-chip">.OBJ</span>
+            <span class="format-chip">.LEDSTUDIO</span>
           </div>
           <div class="dropzone-note">${esc(t(L, 'File .skp (SketchUp): hãy Export sang .glb hoặc .fbx trước khi tối ưu.', '.skp (SketchUp): please Export to .glb or .fbx before optimizing.'))}</div>
         </div>
@@ -491,7 +559,17 @@ function renderDropzoneHtml(L: Lang, a: AnalysisReport | null): string {
           <div class="file-strip-title">
             <strong title="${esc(a.fileName)}">${esc(a.fileName)}</strong>
             <span class="size-pill tabular">${esc(formatBytes(a.fileBytes))}</span>
+            ${
+              a.isLedstudio
+                ? `<span class="rec-badge tabular">${esc(`LED Studio · ${a.ledstudioContainer ?? 'plain'} · ${a.projectScreenCount} LED`)}</span>`
+                : ''
+            }
           </div>
+          ${
+            a.isLedstudio && a.embeddedModelName
+              ? `<div class="file-submeta tabular">${esc(t(L, 'Model nhúng:', 'Embedded model:'))} <b>${esc(a.embeddedModelName)}</b> (${esc(formatBytes(a.embeddedModelBytes ?? 0))})</div>`
+              : ''
+          }
           <div class="file-strip-path mono" title="${esc(state.inputPath)}">${esc(state.inputPath)}</div>
         </div>
       </div>
@@ -540,6 +618,29 @@ function render() {
     ${renderDropzoneHtml(L, a)}
 
     ${
+      state.passwordPrompt
+        ? `<section class="password-card${state.passwordPrompt.wrongPassword ? ' is-error' : ''}" role="region" aria-label="${esc(t(L, 'Mở khóa tệp .ledstudio', 'Unlock .ledstudio file'))}">
+            <div>
+              <strong>${esc(t(L, 'Tệp .ledstudio được mã hóa AES-256-GCM', 'AES-256-GCM Encrypted .ledstudio Project'))}</strong>
+              <div id="projectPwdHint" role="${state.passwordPrompt.wrongPassword ? 'alert' : 'note'}" class="file-submeta${state.passwordPrompt.wrongPassword ? ' pwd-hint-err' : ''}">${
+                state.passwordPrompt.wrongPassword ? `${ICONS.errCircle}<span>` : '<span>'
+              }${esc(
+                state.passwordPrompt.wrongPassword
+                  ? t(L, 'Mật khẩu không đúng. Vui lòng thử lại.', 'Incorrect password. Please try again.')
+                  : t(L, 'Nhập mật khẩu để giải mã cục bộ và tối ưu dự án.', 'Enter password to decrypt locally and optimize this project.')
+              )}</span></div>
+            </div>
+            <div class="password-card-row">
+              <label for="projectPwdInput" class="sr-only">${esc(t(L, 'Mật khẩu mở tệp .ledstudio', '.ledstudio project password'))}</label>
+              <input id="projectPwdInput" class="field-select" type="password" autocomplete="current-password" aria-describedby="projectPwdHint" aria-invalid="${state.passwordPrompt.wrongPassword ? 'true' : 'false'}" placeholder="${esc(t(L, 'Nhập mật khẩu mở tệp...', 'Enter project password...'))}" ${state.busy ? 'disabled' : ''} />
+              <button id="unlockPwdBtn" type="button" class="btn primary small" ${state.busy ? 'disabled' : ''}>${esc(t(L, 'Mở khóa', 'Unlock'))}</button>
+              <button id="cancelPwdBtn" type="button" class="btn small" ${state.busy ? 'disabled' : ''}>${esc(t(L, 'Hủy', 'Cancel'))}</button>
+            </div>
+          </section>`
+        : ''
+    }
+
+    ${
       state.errorMsg
         ? `<div class="callout err" role="alert">${ICONS.errCircle}<div class="callout-body">${esc(state.errorMsg)}</div></div>`
         : ''
@@ -566,7 +667,11 @@ function render() {
             ${state.result.postHeavy ? ICONS.warnTriangle : ICONS.checkCircle}
             <div class="callout-body">
               <strong>
-                ${esc(t(L, 'Xuất GLB tối ưu thành công!', 'Optimized GLB exported successfully!'))}
+                ${esc(
+                  state.result.outputKind === 'ledstudio'
+                    ? t(L, 'Xuất .LEDSTUDIO tối ưu thành công!', 'Optimized .LEDSTUDIO exported successfully!')
+                    : t(L, 'Xuất GLB tối ưu thành công!', 'Optimized GLB exported successfully!')
+                )}
                 ${
                   !state.result.postHeavy
                     ? `<span class="web-ready-pill">${esc(t(L, 'Đạt chuẩn Web · Sẵn sàng import', 'Web-ready · Clean import'))}</span>`
@@ -579,9 +684,18 @@ function render() {
                 <span>· ${state.result.beforeTris.toLocaleString()} → <b>${state.result.afterTris.toLocaleString()}</b> tris</span>
                 <span class="delta-badge">${state.result.triSavingsPct >= 0 ? `-${state.result.triSavingsPct}%` : `+${Math.abs(state.result.triSavingsPct)}%`}</span>
                 <span>· ${state.result.beforeMeshCount.toLocaleString()} → <b>${state.result.meshCount.toLocaleString()}</b> mesh</span>
+                ${
+                  state.result.charactersOptimized > 0
+                    ? `<span>· ${state.result.charactersOptimized} ${esc(t(L, 'nhân vật:', 'character(s):'))} ${esc(formatBytes(state.result.characterBytesBefore))} → <b>${esc(formatBytes(state.result.characterBytesAfter))}</b></span>`
+                    : ''
+                }
                 <span>· ${state.result.elapsedMs.toLocaleString()} ms</span>
               </div>
-              <div class="result-path">${esc(t(L, 'Đầu ra:', 'Output:'))} <code>${esc(state.result.outputPath)}</code> — ${esc(t(L, 'Hãy mở ALPHA Creative LED Studio và Import file .glb này.', 'Import this .glb directly inside ALPHA Creative LED Studio.'))}</div>
+              <div class="result-path">${esc(t(L, 'Đầu ra:', 'Output:'))} <code>${esc(state.result.outputPath)}</code> — ${esc(
+                state.result.outputKind === 'ledstudio'
+                  ? t(L, 'Hãy mở file .ledstudio này trong ALPHA Creative LED Studio (đã giữ nguyên LED, đèn, timeline & media).', 'Open this .ledstudio directly in ALPHA Creative LED Studio (LED screens, lights, timeline & media preserved).')
+                  : t(L, 'Hãy mở ALPHA Creative LED Studio và Import file .glb này.', 'Import this .glb directly inside ALPHA Creative LED Studio.')
+              )}</div>
               ${
                 state.result.postHeavy && state.result.postReasons.length
                   ? `<div class="post-warn-box">
@@ -672,7 +786,11 @@ function render() {
           <div class="panel-head">
             <div class="panel-title">
               ${ICONS.sliders}
-              <h2>${esc(t(L, 'Cấu hình tối ưu & Xuất GLB', 'Optimization & GLB Export'))}</h2>
+              <h2>${esc(
+                a.isLedstudio
+                  ? t(L, 'Cấu hình tối ưu & Xuất .LEDSTUDIO', 'Optimization & .LEDSTUDIO Export')
+                  : t(L, 'Cấu hình tối ưu & Xuất GLB', 'Optimization & GLB Export')
+              )}</h2>
             </div>
           </div>
           <div class="field-group">
@@ -725,10 +843,29 @@ function render() {
             </div>
           </label>
 
+          ${
+            a.isLedstudio && a.customCharacterCount > 0
+              ? `<label class="toggle-card" for="optimizeCharsCheck">
+                  <input id="optimizeCharsCheck" type="checkbox" ${state.optimizeCharacters ? 'checked' : ''} ${state.busy ? 'disabled' : ''} />
+                  <div class="toggle-card-body">
+                    <div class="toggle-card-head">
+                      <span>${esc(t(L, `Tối ưu nhân vật tùy chỉnh (${a.customCharacterCount} · ${formatBytes(a.customCharacterBytes)})`, `Optimize custom characters (${a.customCharacterCount} · ${formatBytes(a.customCharacterBytes)})`))}</span>
+                    </div>
+                    <div class="toggle-card-desc">${esc(t(L, 'Nén texture WebP & buffer Meshopt, giữ nguyên 100% khung xương & animation (mặc định tắt).', 'Compresses WebP textures & Meshopt buffers while preserving 100% skeleton rig & animations (off by default).'))}</div>
+                  </div>
+                </label>`
+              : ''
+          }
+
           <div class="spec-note">${esc(t(L, 'Đầu ra dùng EXT_meshopt_compression (ATTRIBUTES v0 + TRIANGLES v1), giới hạn 64 MiB/view & 256 MiB/GLB.', 'Output uses EXT_meshopt_compression (ATTRIBUTES v0 + TRIANGLES v1) within 64 MiB/view & 256 MiB/GLB caps.'))}</div>
 
           <div class="actions-row">
-            <button id="optimizeBtn" type="button" class="btn primary" ${state.busy || state.updating ? 'disabled' : ''}>${ICONS.exportGlb}<span>${esc(t(L, 'Tối ưu & Xuất .GLB...', 'Optimize & Export .GLB...'))}</span></button>
+            ${
+              a.isLedstudio
+                ? `<button id="optimizeBtn" type="button" class="btn primary" ${state.busy || state.updating ? 'disabled' : ''}>${ICONS.exportGlb}<span>${esc(t(L, 'Tối ưu & Xuất .LEDSTUDIO...', 'Optimize & Export .LEDSTUDIO...'))}</span></button>
+                   <button id="optimizeGlbBtn" type="button" class="btn" ${state.busy || state.updating ? 'disabled' : ''}>${esc(t(L, 'Chỉ xuất .GLB...', 'Export .GLB Only...'))}</button>`
+                : `<button id="optimizeBtn" type="button" class="btn primary" ${state.busy || state.updating ? 'disabled' : ''}>${ICONS.exportGlb}<span>${esc(t(L, 'Tối ưu & Xuất .GLB...', 'Optimize & Export .GLB...'))}</span></button>`
+            }
           </div>
         </div>
       </section>
@@ -790,7 +927,33 @@ function wireEvents() {
     void cancelJob();
   });
   document.getElementById('optimizeBtn')?.addEventListener('click', () => {
-    void runOptimize();
+    void runOptimize(state.analysis?.isLedstudio ? 'ledstudio' : 'glb');
+  });
+  document.getElementById('optimizeGlbBtn')?.addEventListener('click', () => {
+    void runOptimize('glb');
+  });
+
+  const pwdInput = document.getElementById('projectPwdInput') as HTMLInputElement | null;
+  const submitPwd = () => {
+    if (!state.passwordPrompt || !pwdInput) return;
+    const val = pwdInput.value;
+    if (!val) {
+      pwdInput.focus();
+      return;
+    }
+    void analyzePath(state.passwordPrompt.path, val);
+  };
+  document.getElementById('unlockPwdBtn')?.addEventListener('click', submitPwd);
+  pwdInput?.addEventListener('keydown', (ev) => {
+    if (ev.key === 'Enter') {
+      ev.preventDefault();
+      submitPwd();
+    }
+  });
+  document.getElementById('cancelPwdBtn')?.addEventListener('click', () => {
+    state.passwordPrompt = null;
+    render();
+    document.getElementById('openBtn')?.focus();
   });
 
   const search = document.getElementById('meshSearch') as HTMLInputElement | null;
@@ -852,6 +1015,11 @@ function wireEvents() {
     state.mergeStatic = mergeStaticCheck.checked;
   });
 
+  const optimizeCharsCheck = document.getElementById('optimizeCharsCheck') as HTMLInputElement | null;
+  optimizeCharsCheck?.addEventListener('change', () => {
+    state.optimizeCharacters = optimizeCharsCheck.checked;
+  });
+
   wireMeshCheckboxes();
 }
 
@@ -894,7 +1062,7 @@ async function boot() {
     console.debug('get_capabilities unavailable, using fallback:', err);
     state.caps = {
       version: '1.0.1',
-      supportedExtensions: ['.glb', '.gltf', '.fbx', '.obj'],
+      supportedExtensions: ['.glb', '.gltf', '.fbx', '.obj', '.ledstudio'],
       cpuThreads: 4,
       initialFile: null,
     };

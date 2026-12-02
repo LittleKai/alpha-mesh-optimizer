@@ -313,6 +313,83 @@ pub fn encode_index_buffer_v1(indices: &[u32], vertex_count: usize) -> Result<Ve
         .map_err(|e| OptError::InvalidMeshopt(format!("encode_index_buffer failed: {e}")))
 }
 
+/// Encodes raw interleaved vertex attribute bytes with Meshopt v0 (`ATTRIBUTES`).
+pub fn encode_vertex_bytes_v0(
+    raw: &[u8],
+    count: usize,
+    byte_stride: usize,
+) -> Result<Vec<u8>, OptError> {
+    init_meshopt_once();
+    if count == 0 || byte_stride == 0 || byte_stride > 256 || !byte_stride.is_multiple_of(4) {
+        return Err(OptError::InvalidMeshopt(format!(
+            "Unsupported vertex count ({count}) or stride ({byte_stride}) for EXT_meshopt_compression."
+        )));
+    }
+    let expected = count.checked_mul(byte_stride).ok_or_else(|| {
+        OptError::InvalidMeshopt("Vertex byte length overflow.".to_string())
+    })?;
+    if raw.len() != expected {
+        return Err(OptError::InvalidMeshopt(format!(
+            "Vertex buffer byte length ({}) != count * byteStride ({expected}).",
+            raw.len()
+        )));
+    }
+    let bound = unsafe { ffi::meshopt_encodeVertexBufferBound(count, byte_stride) };
+    let mut encoded = vec![0u8; bound];
+    let size = unsafe {
+        ffi::meshopt_encodeVertexBufferLevel(
+            encoded.as_mut_ptr(),
+            encoded.len(),
+            raw.as_ptr().cast(),
+            count,
+            byte_stride,
+            2,
+            0,
+        )
+    };
+    if size == 0 {
+        return Err(OptError::InvalidMeshopt(
+            "meshopt_encodeVertexBufferLevel returned 0 bytes.".to_string(),
+        ));
+    }
+    encoded.truncate(size);
+    Ok(encoded)
+}
+
+/// Encodes raw little-endian u16/u32 triangle index bytes with Meshopt v1 (`TRIANGLES`).
+pub fn encode_index_bytes_v1(
+    raw: &[u8],
+    count: usize,
+    byte_stride: usize,
+    vertex_count: usize,
+) -> Result<Vec<u8>, OptError> {
+    if (byte_stride != 2 && byte_stride != 4) || count == 0 || !count.is_multiple_of(3) {
+        return Err(OptError::InvalidMeshopt(format!(
+            "Unsupported index count ({count}) or stride ({byte_stride}) for TRIANGLES mode."
+        )));
+    }
+    let expected = count.checked_mul(byte_stride).ok_or_else(|| {
+        OptError::InvalidMeshopt("Index byte length overflow.".to_string())
+    })?;
+    if raw.len() != expected {
+        return Err(OptError::InvalidMeshopt(format!(
+            "Index buffer byte length ({}) != count * byteStride ({expected}).",
+            raw.len()
+        )));
+    }
+    let mut indices = Vec::with_capacity(count);
+    if byte_stride == 2 {
+        for &chunk in raw.as_chunks::<2>().0 {
+            indices.push(u16::from_le_bytes(chunk) as u32);
+        }
+    } else {
+        for &chunk in raw.as_chunks::<4>().0 {
+            indices.push(u32::from_le_bytes(chunk));
+        }
+    }
+    encode_index_buffer_v1(&indices, vertex_count)
+}
+
 /// Decodes a `EXT_meshopt_compression` bufferView back to raw bytes with memory cap & filter support.
 pub fn decode_gltf_buffer(
     encoded: &[u8],

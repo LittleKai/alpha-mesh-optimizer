@@ -1,4 +1,4 @@
-use mesh_opt_core::pipeline::{analyze_file, optimize_file};
+use mesh_opt_core::pipeline::{analyze_file_with_password, optimize_file};
 use mesh_opt_core::types::{
     AnalysisReport, CancelToken, JobConfig, OptimizationReport, ProgressEvent,
 };
@@ -38,7 +38,7 @@ pub struct Capabilities {
     pub initial_file: Option<String>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OptimizeRequest {
     pub input_path: String,
@@ -52,6 +52,29 @@ pub struct OptimizeRequest {
     pub merge_static_by_material: bool,
     pub locked_meshes: Vec<usize>,
     pub memory_limit_mb: Option<usize>,
+    #[serde(default)]
+    pub password: Option<String>,
+    #[serde(default)]
+    pub optimize_characters: bool,
+}
+
+impl std::fmt::Debug for OptimizeRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OptimizeRequest")
+            .field("input_path", &self.input_path)
+            .field("output_path", &self.output_path)
+            .field("ratio", &self.ratio)
+            .field("target_error", &self.target_error)
+            .field("max_tex_size", &self.max_tex_size)
+            .field("webp_quality", &self.webp_quality)
+            .field("strip_textures", &self.strip_textures)
+            .field("merge_static_by_material", &self.merge_static_by_material)
+            .field("locked_meshes", &self.locked_meshes)
+            .field("memory_limit_mb", &self.memory_limit_mb)
+            .field("password", &self.password.as_ref().map(|_| "<redacted>"))
+            .field("optimize_characters", &self.optimize_characters)
+            .finish()
+    }
 }
 
 fn acquire_job_slot(
@@ -80,7 +103,7 @@ fn get_capabilities(state: State<'_, AppState>) -> Capabilities {
         .unwrap_or(4);
     Capabilities {
         version: mesh_opt_core::core_version(),
-        supported_extensions: vec![".glb", ".gltf", ".fbx", ".obj"],
+        supported_extensions: vec![".glb", ".gltf", ".fbx", ".obj", ".ledstudio"],
         cpu_threads,
         initial_file: state.initial_file.clone(),
     }
@@ -90,13 +113,15 @@ fn get_capabilities(state: State<'_, AppState>) -> Capabilities {
 async fn analyze_stage(
     path: String,
     mem_limit_mb: Option<usize>,
+    password: Option<String>,
     state: State<'_, AppState>,
 ) -> Result<AnalysisReport, String> {
     let (cancel, _job_guard) = acquire_job_slot(&state.active_cancel)?;
     let mem_bytes = mem_limit_mb.unwrap_or(2048).saturating_mul(1024 * 1024);
 
     let res = tauri::async_runtime::spawn_blocking(move || {
-        analyze_file(&PathBuf::from(path), mem_bytes, &cancel).map_err(|e| e.to_string())
+        analyze_file_with_password(&PathBuf::from(path), mem_bytes, password.as_deref(), &cancel)
+            .map_err(|e| e.to_string())
     })
     .await
     .map_err(|e| format!("Worker task panicked: {e}"))?;
@@ -126,6 +151,8 @@ async fn optimize_stage(
         merge_static_by_material: req.merge_static_by_material,
         locked_meshes: req.locked_meshes.into_iter().collect::<HashSet<_>>(),
         memory_limit_bytes: mem_bytes,
+        password: req.password,
+        optimize_characters: req.optimize_characters,
     };
 
     let in_path = PathBuf::from(req.input_path);

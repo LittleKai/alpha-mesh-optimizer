@@ -1,6 +1,6 @@
 # PROJECT SUMMARY — ALPHA Mesh Optimizer
 
-**Last Updated:** 2026-12-02 · **Session:** 6 · **Setup baseline:** 2026-11-27 · **applied:** 2026-11-28 · **mode:** new
+**Last Updated:** 2026-12-03 · **Session:** 7 · **Setup baseline:** 2026-11-27 · **applied:** 2026-11-28 · **mode:** upgrade
 
 > File này phản ánh **trạng thái hiện tại**. Không dùng làm changelog hay bug-fix log — lỗi im lặng ghi vào `.claude/IMPORTANT_FIXED_BUGS.md`; lỗi vặt không ghi đâu cả.
 
@@ -19,11 +19,11 @@
 
 | Hạng mục | Trạng thái | File liên quan | Ghi chú |
 |---|---|---|---|
-| Core Ingest (GLB/glTF/FBX/OBJ) | ✅ | `crates/mesh-opt-core/src/ingest/{glb_reader,ufbx_reader}.rs` | Đọc `EXT_meshopt_compression`, `ufbx` streaming + `memory_limit_bytes`, reject `.skp` có hướng dẫn |
-| Analyze & LED Protection | ✅ | `crates/mesh-opt-core/src/analyze.rs` | Đếm tris/area/hotspots theo m², tự khóa anim/skin, `<24` tris, LED/panel phẳng; gợi ý tỷ lệ + gộp mesh chuẩn Web |
-| Weld, Simplify & Meshopt Encode | ✅ | `crates/mesh-opt-core/src/{weld,merge,meshopt_facade}.rs` | QEM có kiểm biên, `merge_static_by_material` (trừ LED/Anim/khóa), encode v0/v1 đa luồng |
-| WebP Textures & GLB Writer | ✅ | `crates/mesh-opt-core/src/{texture,glb_writer,pipeline}.rs` | Dedupe & resize texture WebP, ép cap `64 MiB/view` & `256 MiB/GLB`, báo cáo `post_heavy`/`post_reasons` |
-| CLI & Tauri Desktop UI | ✅ | `crates/mesh-opt-cli/src/main.rs`, `src-tauri/src/lib.rs`, `src/{main,theme}.ts` | Song ngữ VI/EN, theme Sáng/Tối/System, tùy chọn `--merge-static` + auto gợi ý chuẩn Web, `CancelToken` |
+| Core Ingest (GLB/glTF/FBX/OBJ/.ledstudio) | ✅ | `crates/mesh-opt-core/src/{ingest/*,ledstudio.rs}` | Đọc `EXT_meshopt_compression`, `ufbx` streaming + `memory_limit_bytes`, giải mã/đóng gói `.ledstudio` (`plain`/`gzip`/`LUMIPAK1`/`LUMIENC1`), reject `.skp`/`.dae` |
+| Analyze & LED Protection | ✅ | `crates/mesh-opt-core/src/{analyze,ledstudio}.rs` | Đếm tris/area/hotspots theo m², khóa anim/skin, `<24` tris, LED/panel phẳng + `project_led_ref` từ `.ledstudio`; gợi ý tỷ lệ + gộp mesh |
+| Weld, Simplify & Meshopt Encode | ✅ | `crates/mesh-opt-core/src/{weld,merge,meshopt_facade,ledstudio}.rs` | QEM có kiểm biên, `merge_static_by_material`, encode v0/v1 đa luồng; tối ưu nhân vật rigged (`customCharacters18`, tùy chọn mặc định tắt) |
+| WebP Textures & GLB/.ledstudio Writer | ✅ | `crates/mesh-opt-core/src/{texture,glb_writer,pipeline,ledstudio}.rs` | Dedupe & resize texture WebP, ép cap `64 MiB/view` & `256 MiB/GLB`, tái đóng gói `.ledstudio` giữ nguyên show/media hoặc xuất `.glb` lẻ |
+| CLI & Tauri Desktop UI | ✅ | `crates/mesh-opt-cli/src/main.rs`, `src-tauri/src/lib.rs`, `src/{main,theme}.ts` | Song ngữ VI/EN, theme Sáng/Tối/System, mở khóa AES-256 `.ledstudio`, `--optimize-characters`, `--merge-static`, `CancelToken` |
 | Build & Release B2 Skill | ✅ | `.agents/skills/build-and-release/scripts/{build,release,upload-b2}.ps1` | Build ZIP portable (`v1.1.2`), upload B2 `mesh-optimizer-app/` giữ 3 bản mới nhất |
 | Self-update GUI | ✅ | `src-tauri/src/{updater.rs,update.ps1}` | `check_update` lúc boot, `install_update` tải + kiểm `size`/`sha256` qua PowerShell, thay file sau khi app thoát |
 
@@ -42,7 +42,7 @@
 
 ```text
 Cargo.toml · package.json · vite.config.ts    Workspace Rust, Vite TS UI
-crates/mesh-opt-core/src/                     Core Rust: ingest, analyze, weld, simplify, texture, glb_writer, pipeline
+crates/mesh-opt-core/src/                     Core Rust: ingest, ledstudio, analyze, weld, simplify, texture, glb_writer, pipeline
 crates/mesh-opt-core/vendor/ufbx/             C ufbx + ufbx_bridge.{h,c}
 crates/mesh-opt-cli/src/main.rs               Headless CLI (analyze, optimize)
 src-tauri/                                    Tauri v2 shell, commands IPC, icons, capabilities

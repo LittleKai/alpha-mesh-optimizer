@@ -1,5 +1,5 @@
 use clap::{Parser, Subcommand};
-use mesh_opt_core::pipeline::{analyze_file, optimize_file};
+use mesh_opt_core::pipeline::{analyze_file_with_password, optimize_file};
 use mesh_opt_core::types::{CancelToken, JobConfig};
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -14,13 +14,15 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
-    /// Analyze stage file and emit JSON spatial/density report
+    /// Analyze stage file (.glb/.gltf/.fbx/.obj/.ledstudio) and emit JSON spatial/density report
     Analyze {
         input: PathBuf,
         #[arg(long, default_value_t = 2048)]
         mem_limit_mb: usize,
+        #[arg(long)]
+        password: Option<String>,
     },
-    /// Optimize stage file and write EXT_meshopt_compression GLB
+    /// Optimize stage file and write EXT_meshopt_compression GLB or repacked .ledstudio
     Optimize {
         input: PathBuf,
         #[arg(short, long)]
@@ -43,9 +45,19 @@ enum Commands {
         unlock_auto: bool,
         #[arg(long, default_value_t = false)]
         merge_static: bool,
+        #[arg(long, default_value_t = false)]
+        optimize_characters: bool,
+        #[arg(long)]
+        password: Option<String>,
         #[arg(long, default_value_t = 2048)]
         mem_limit_mb: usize,
     },
+}
+
+fn resolve_password(cli_pw: Option<String>) -> Option<String> {
+    cli_pw
+        .filter(|s| !s.is_empty())
+        .or_else(|| std::env::var("LEDSTUDIO_PASSWORD").ok().filter(|s| !s.is_empty()))
 }
 
 fn main() -> ExitCode {
@@ -56,9 +68,11 @@ fn main() -> ExitCode {
         Commands::Analyze {
             input,
             mem_limit_mb,
+            password,
         } => {
             let mem_bytes = mem_limit_mb.saturating_mul(1024 * 1024);
-            match analyze_file(&input, mem_bytes, &cancel) {
+            let resolved_pw = resolve_password(password);
+            match analyze_file_with_password(&input, mem_bytes, resolved_pw.as_deref(), &cancel) {
                 Ok(report) => {
                     println!("{}", serde_json::to_string_pretty(&report).unwrap());
                     ExitCode::SUCCESS
@@ -81,8 +95,11 @@ fn main() -> ExitCode {
             lock_meshes,
             unlock_auto,
             merge_static,
+            optimize_characters,
+            password,
             mem_limit_mb,
         } => {
+            let resolved_pw = resolve_password(password);
             let cfg = JobConfig {
                 ratio,
                 target_error: error,
@@ -93,6 +110,8 @@ fn main() -> ExitCode {
                 merge_static_by_material: merge_static,
                 locked_meshes: lock_meshes.into_iter().collect::<HashSet<_>>(),
                 memory_limit_bytes: mem_limit_mb.saturating_mul(1024 * 1024),
+                password: resolved_pw,
+                optimize_characters,
             };
             match optimize_file(&input, &output, &cfg, &cancel, |_| {}) {
                 Ok(report) => {

@@ -17,7 +17,13 @@ use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
-fn ensure_distinct_paths(in_path: &Path, out_path: &Path) -> Result<(), OptError> {
+pub(crate) fn is_ledstudio_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|s| s.eq_ignore_ascii_case("ledstudio"))
+}
+
+pub(crate) fn ensure_distinct_paths(in_path: &Path, out_path: &Path) -> Result<(), OptError> {
     let in_canon = in_path.canonicalize().map_err(OptError::Io)?;
     if let Ok(out_canon) = out_path.canonicalize() {
         if in_canon == out_canon {
@@ -47,6 +53,18 @@ pub fn analyze_file(
     memory_limit_bytes: usize,
     cancel: &CancelToken,
 ) -> Result<AnalysisReport, OptError> {
+    analyze_file_with_password(path, memory_limit_bytes, None, cancel)
+}
+
+pub fn analyze_file_with_password(
+    path: &Path,
+    memory_limit_bytes: usize,
+    password: Option<&str>,
+    cancel: &CancelToken,
+) -> Result<AnalysisReport, OptError> {
+    if is_ledstudio_path(path) {
+        return crate::ledstudio::analyze_ledstudio_file(path, memory_limit_bytes, password, cancel);
+    }
     let file_bytes = fs::metadata(path)?.len();
     let file_name = path
         .file_name()
@@ -59,35 +77,36 @@ pub fn analyze_file(
     Ok(report)
 }
 
-pub fn optimize_file<F>(
-    in_path: &Path,
-    out_path: &Path,
+pub(crate) struct OptimizedSceneOutput {
+    pub glb_bytes: Vec<u8>,
+    pub before_tris: usize,
+    pub after_tris: usize,
+    pub before_mesh_count: usize,
+    pub mesh_count: usize,
+    pub texture_count: usize,
+    pub exceeds_web_tri_cap: bool,
+    pub post_heavy: bool,
+    pub post_reasons: Vec<String>,
+    pub warnings: Vec<String>,
+    pub mesh_results: Vec<MeshOptResultItem>,
+}
+
+pub(crate) fn optimize_loaded_scene<F>(
+    mut scene: StageScene,
+    display_name: &str,
+    input_bytes_for_analysis: u64,
+    extra_auto_locks: &HashSet<usize>,
     config: &JobConfig,
     cancel: &CancelToken,
-    mut on_progress: F,
-) -> Result<OptimizationReport, OptError>
+    on_progress: &mut F,
+) -> Result<OptimizedSceneOutput, OptError>
 where
     F: FnMut(ProgressEvent) + Send,
 {
-    let started = Instant::now();
-    ensure_distinct_paths(in_path, out_path)?;
     init_meshopt_once();
-
-    let input_bytes = fs::metadata(in_path)?.len();
-    on_progress(ProgressEvent {
-        phase: "ingest".to_string(),
-        done: 0,
-        total: 1,
-        message: "Loading 3D stage scene...".to_string(),
-    });
-    let mut scene = load_stage_scene(in_path, config.memory_limit_bytes, cancel)?;
     cancel.check()?;
 
-    let in_name = in_path
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("model");
-    let pre_analysis = analyze_scene(&scene, in_name, input_bytes);
+    let pre_analysis = analyze_scene(&scene, display_name, input_bytes_for_analysis);
 
     let mut animated_mesh_flags = vec![false; scene.meshes.len()];
     for nd in &scene.nodes {
@@ -103,7 +122,7 @@ where
     let mut locked_set: HashSet<usize> = config.locked_meshes.clone();
     for (idx, m) in scene.meshes.iter().enumerate() {
         let (hard, auto, _) = classify_mesh_lock(m, animated_mesh_flags[idx]);
-        if hard || (config.use_auto_locks && auto) {
+        if hard || (config.use_auto_locks && (auto || extra_auto_locks.contains(&idx))) {
             locked_set.insert(idx);
         }
     }
@@ -279,8 +298,7 @@ where
         message: "Packing EXT_meshopt_compression GLB...".to_string(),
     });
     let glb_bytes = encode_scene_glb(&scene, &encoded_textures)?;
-    let output_bytes = glb_bytes.len() as u64;
-    write_glb_atomic(out_path, &glb_bytes)?;
+    let glb_len = glb_bytes.len() as u64;
 
     if config.strip_textures {
         scene.textures.clear();
@@ -296,27 +314,9 @@ where
         }
     }
 
-    let post_analysis = analyze_scene(
-        &scene,
-        out_path
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("optimized.glb"),
-        output_bytes,
-    );
+    let post_analysis = analyze_scene(&scene, "optimized.glb", glb_len);
     let before_tris = pre_analysis.total_tris;
     let after_tris = post_analysis.total_tris;
-
-    let byte_savings_pct = if input_bytes > 0 {
-        ((1.0 - (output_bytes as f64 / input_bytes as f64)) * 1000.0).round() / 10.0
-    } else {
-        0.0
-    };
-    let tri_savings_pct = if before_tris > 0 {
-        ((1.0 - (after_tris as f64 / before_tris as f64)) * 1000.0).round() / 10.0
-    } else {
-        0.0
-    };
 
     let mut warnings = scene.warnings;
     let exceeds_web_tri_cap = after_tris > WEB_IMPORT_MAX_TRIS;
@@ -325,6 +325,84 @@ where
             "Output still has {after_tris} triangles (> {WEB_IMPORT_MAX_TRIS} web import cap in ALPHA LED Studio). Try a lower ratio."
         ));
     }
+
+    Ok(OptimizedSceneOutput {
+        glb_bytes,
+        before_tris,
+        after_tris,
+        before_mesh_count: pre_analysis.mesh_count,
+        mesh_count: post_analysis.mesh_count,
+        texture_count: encoded_textures.iter().filter(|t| t.is_some()).count(),
+        exceeds_web_tri_cap,
+        post_heavy: post_analysis.heavy,
+        post_reasons: post_analysis.reasons,
+        warnings,
+        mesh_results,
+    })
+}
+
+pub fn optimize_file<F>(
+    in_path: &Path,
+    out_path: &Path,
+    config: &JobConfig,
+    cancel: &CancelToken,
+    mut on_progress: F,
+) -> Result<OptimizationReport, OptError>
+where
+    F: FnMut(ProgressEvent) + Send,
+{
+    ensure_distinct_paths(in_path, out_path)?;
+    if is_ledstudio_path(in_path) {
+        return crate::ledstudio::optimize_ledstudio_file(
+            in_path,
+            out_path,
+            config,
+            cancel,
+            &mut on_progress,
+        );
+    }
+
+    let started = Instant::now();
+    init_meshopt_once();
+
+    let input_bytes = fs::metadata(in_path)?.len();
+    on_progress(ProgressEvent {
+        phase: "ingest".to_string(),
+        done: 0,
+        total: 1,
+        message: "Loading 3D stage scene...".to_string(),
+    });
+    let scene = load_stage_scene(in_path, config.memory_limit_bytes, cancel)?;
+    cancel.check()?;
+
+    let in_name = in_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("model");
+    let empty_locks = HashSet::new();
+    let out = optimize_loaded_scene(
+        scene,
+        in_name,
+        input_bytes,
+        &empty_locks,
+        config,
+        cancel,
+        &mut on_progress,
+    )?;
+
+    let output_bytes = out.glb_bytes.len() as u64;
+    write_glb_atomic(out_path, &out.glb_bytes)?;
+
+    let byte_savings_pct = if input_bytes > 0 {
+        ((1.0 - (output_bytes as f64 / input_bytes as f64)) * 1000.0).round() / 10.0
+    } else {
+        0.0
+    };
+    let tri_savings_pct = if out.before_tris > 0 {
+        ((1.0 - (out.after_tris as f64 / out.before_tris as f64)) * 1000.0).round() / 10.0
+    } else {
+        0.0
+    };
 
     on_progress(ProgressEvent {
         phase: "done".to_string(),
@@ -339,18 +417,23 @@ where
         input_bytes,
         output_bytes,
         byte_savings_pct,
-        before_tris,
-        after_tris,
+        before_tris: out.before_tris,
+        after_tris: out.after_tris,
         tri_savings_pct,
-        before_mesh_count: pre_analysis.mesh_count,
-        mesh_count: post_analysis.mesh_count,
-        texture_count: encoded_textures.iter().filter(|t| t.is_some()).count(),
+        before_mesh_count: out.before_mesh_count,
+        mesh_count: out.mesh_count,
+        texture_count: out.texture_count,
         elapsed_ms: started.elapsed().as_millis() as u64,
-        exceeds_web_tri_cap,
-        post_heavy: post_analysis.heavy,
-        post_reasons: post_analysis.reasons,
-        warnings,
-        mesh_results,
+        exceeds_web_tri_cap: out.exceeds_web_tri_cap,
+        post_heavy: out.post_heavy,
+        post_reasons: out.post_reasons,
+        warnings: out.warnings,
+        mesh_results: out.mesh_results,
+        is_ledstudio: false,
+        output_kind: "glb".to_string(),
+        characters_optimized: 0,
+        character_bytes_before: 0,
+        character_bytes_after: 0,
     })
 }
 

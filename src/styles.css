@@ -1190,14 +1190,74 @@ select {
   gap: 8px;
   align-items: center;
   justify-content: flex-end;
+  flex-wrap: wrap;
   margin-top: auto;
   padding-top: 4px;
 }
 
 .actions-row .btn.primary {
-  width: 100%;
+  flex: 1 1 220px;
   padding: 10px 16px;
   font-size: 15px;
+}
+
+.password-card {
+  background: var(--bg-surface);
+  border: 1px solid var(--warn-border);
+  border-radius: var(--radius-lg);
+  padding: 14px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.password-card.is-error {
+  border-color: var(--err-border);
+}
+
+.password-card-row {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  flex-wrap: wrap;
+}
+
+.password-card-row .field-select {
+  flex: 1 1 220px;
+  background-image: none;
+  padding-right: 11px;
+  cursor: text;
+}
+
+.file-submeta {
+  font-size: 12.5px;
+  color: var(--text-secondary);
+}
+
+.pwd-hint-err {
+  color: var(--err);
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-weight: 500;
+}
+
+.pwd-hint-err svg {
+  width: 14px;
+  height: 14px;
+  flex-shrink: 0;
+}
+
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
 }
 
 .hidden {

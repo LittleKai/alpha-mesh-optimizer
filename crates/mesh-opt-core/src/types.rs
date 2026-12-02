@@ -44,6 +44,12 @@ pub enum OptError {
     Cancelled,
     #[error("Ingest failed: {0}")]
     Ingest(String),
+    #[error("PASSWORD_REQUIRED: This .ledstudio file is encrypted with AES-256-GCM. Enter the password to unlock it.")]
+    PasswordRequired,
+    #[error("WRONG_PASSWORD: Incorrect password or corrupted .ledstudio file.")]
+    WrongPassword,
+    #[error("LED Studio project error: {0}")]
+    LedStudio(String),
     #[error("IO error: {0}")]
     Io(#[from] std::io::Error),
 }
@@ -182,7 +188,7 @@ pub struct StageScene {
     pub warnings: Vec<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct JobConfig {
     pub ratio: f32,
@@ -198,6 +204,28 @@ pub struct JobConfig {
     pub merge_static_by_material: bool,
     pub locked_meshes: HashSet<usize>,
     pub memory_limit_bytes: usize,
+    #[serde(default, skip_serializing)]
+    pub password: Option<String>,
+    #[serde(default)]
+    pub optimize_characters: bool,
+}
+
+impl std::fmt::Debug for JobConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("JobConfig")
+            .field("ratio", &self.ratio)
+            .field("target_error", &self.target_error)
+            .field("max_tex_size", &self.max_tex_size)
+            .field("webp_quality", &self.webp_quality)
+            .field("strip_textures", &self.strip_textures)
+            .field("use_auto_locks", &self.use_auto_locks)
+            .field("merge_static_by_material", &self.merge_static_by_material)
+            .field("locked_meshes", &self.locked_meshes)
+            .field("memory_limit_bytes", &self.memory_limit_bytes)
+            .field("password", &self.password.as_ref().map(|_| "<redacted>"))
+            .field("optimize_characters", &self.optimize_characters)
+            .finish()
+    }
 }
 
 fn default_true() -> bool {
@@ -216,6 +244,8 @@ impl Default for JobConfig {
             merge_static_by_material: false,
             locked_meshes: HashSet::new(),
             memory_limit_bytes: 2 * 1024 * 1024 * 1024,
+            password: None,
+            optimize_characters: false,
         }
     }
 }
@@ -279,6 +309,20 @@ pub struct AnalysisReport {
     pub reasons: Vec<String>,
     pub warnings: Vec<String>,
     pub meshes: Vec<MeshAnalysisItem>,
+    #[serde(default)]
+    pub is_ledstudio: bool,
+    #[serde(default)]
+    pub ledstudio_container: Option<String>,
+    #[serde(default)]
+    pub embedded_model_name: Option<String>,
+    #[serde(default)]
+    pub embedded_model_bytes: Option<u64>,
+    #[serde(default)]
+    pub project_screen_count: usize,
+    #[serde(default)]
+    pub custom_character_count: usize,
+    #[serde(default)]
+    pub custom_character_bytes: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -313,6 +357,16 @@ pub struct OptimizationReport {
     pub post_reasons: Vec<String>,
     pub warnings: Vec<String>,
     pub mesh_results: Vec<MeshOptResultItem>,
+    #[serde(default)]
+    pub is_ledstudio: bool,
+    #[serde(default)]
+    pub output_kind: String,
+    #[serde(default)]
+    pub characters_optimized: usize,
+    #[serde(default)]
+    pub character_bytes_before: u64,
+    #[serde(default)]
+    pub character_bytes_after: u64,
 }
 
 pub fn fnv1a_64(bytes: &[u8]) -> u64 {

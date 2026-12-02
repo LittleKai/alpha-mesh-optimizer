@@ -430,7 +430,7 @@ pub fn encode_scene_glb(
     )
 }
 
-pub fn write_glb_atomic(out_path: &Path, bytes: &[u8]) -> Result<(), OptError> {
+pub fn write_bytes_atomic(out_path: &Path, bytes: &[u8]) -> Result<(), OptError> {
     if let Some(parent) = out_path.parent() {
         if !parent.as_os_str().is_empty() {
             fs::create_dir_all(parent)?;
@@ -441,7 +441,7 @@ pub fn write_glb_atomic(out_path: &Path, bytes: &[u8]) -> Result<(), OptError> {
         .map(|d| d.as_nanos())
         .unwrap_or(0);
     let tmp_name = format!(
-        ".{}.{}.{}.glb.tmp",
+        ".{}.{}.{}.tmp",
         out_path
             .file_stem()
             .and_then(|s| s.to_str())
@@ -481,6 +481,10 @@ pub fn write_glb_atomic(out_path: &Path, bytes: &[u8]) -> Result<(), OptError> {
     }
 
     Ok(())
+}
+
+pub fn write_glb_atomic(out_path: &Path, bytes: &[u8]) -> Result<(), OptError> {
+    write_bytes_atomic(out_path, bytes)
 }
 
 pub fn is_valid_stage_mesh_ref(mesh: &StageMesh) -> bool {

@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
+import { webcrypto } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import vm from 'node:vm';
@@ -17,11 +18,20 @@ function toWinPath(p) {
   return p;
 }
 
-function runCli(args) {
+function runCli(args, extraEnv = undefined) {
+  const opts = {
+    encoding: 'utf8',
+    ...(extraEnv ? { env: { ...process.env, ...extraEnv } } : {}),
+  };
   if (process.platform === 'linux') {
-    return execFileSync('win-exec', [toWinPath(CLI_EXE), ...args], { encoding: 'utf8' });
+    if (extraEnv) {
+      const envKeys = Object.keys(extraEnv);
+      const prev = process.env.WSLENV || '';
+      opts.env.WSLENV = [prev, ...envKeys].filter(Boolean).join(':');
+    }
+    return execFileSync('win-exec', [toWinPath(CLI_EXE), ...args], opts);
   }
-  return execFileSync(CLI_EXE, args, { encoding: 'utf8' });
+  return execFileSync(CLI_EXE, args, opts);
 }
 
 function makePngBytes(w, h) {
@@ -274,14 +284,16 @@ function parseGlbJson(u8) {
 async function bootStudioImporter() {
   const decoderCode = fs.readFileSync(path.join(STUDIO_ROOT, 'js/data/meshopt-decoder.js'), 'utf8');
   const coreCode = fs.readFileSync(path.join(STUDIO_ROOT, 'js/core/01-math-webgl.js'), 'utf8');
+  const cryptoCode = fs.readFileSync(path.join(STUDIO_ROOT, 'js/modules/lumi-crypto.js'), 'utf8');
   const decodedBlobs = [];
   const ctx = {
-    window: {},
+    window: { STUDIO: {} },
     self: {},
     WebAssembly,
     Uint8Array, Int8Array, Uint16Array, Int16Array, Uint32Array, Float32Array,
-    DataView, ArrayBuffer, TextDecoder, Promise, Error, Number, Math, Map, Object, Array, JSON, Set, String, Boolean,
-    Blob,
+    DataView, ArrayBuffer, TextDecoder, TextEncoder, Promise, Error, Number, Math, Map, Object, Array, JSON, Set, String, Boolean,
+    Blob, Response, CompressionStream, DecompressionStream,
+    crypto: webcrypto,
     URL: {
       createObjectURL: (blob) => `blob://mock/${decodedBlobs.push(blob) - 1}`,
       revokeObjectURL: () => {},
@@ -308,7 +320,115 @@ async function bootStudioImporter() {
   assert.ok(ctx.window.MeshoptDecoder?.supported, 'Real MeshoptDecoder must initialize');
   await ctx.window.MeshoptDecoder.ready;
   vm.runInContext(coreCode.slice(0, coreCode.indexOf('class StageEngine')) + '\nthis.Importer = Importer;', ctx);
-  return { Importer: ctx.Importer, decodedBlobs };
+  vm.runInContext(cryptoCode, ctx);
+  assert.ok(ctx.window.STUDIO.lumiCrypto, 'Real lumiCrypto must initialize');
+  return { Importer: ctx.Importer, lumiCrypto: ctx.window.STUDIO.lumiCrypto, decodedBlobs };
+}
+
+function buildRiggedCharacterFixtureGlb() {
+  const vcount = 128;
+  const pos = new Float32Array(vcount * 3);
+  const nrm = new Float32Array(vcount * 3);
+  const uv = new Float32Array(vcount * 2);
+  const joints = new Uint8Array(vcount * 4);
+  const weights = new Float32Array(vcount * 4);
+  for (let i = 0; i < vcount; i++) {
+    pos[i * 3] = (i % 8) * 0.1;
+    pos[i * 3 + 1] = Math.floor(i / 8) * 0.1;
+    nrm[i * 3 + 2] = 1;
+    uv[i * 2] = (i % 8) / 8;
+    uv[i * 2 + 1] = Math.floor(i / 8) / 16;
+    joints[i * 4] = 0;
+    joints[i * 4 + 1] = 1;
+    weights[i * 4] = 0.7;
+    weights[i * 4 + 1] = 0.3;
+  }
+  const idx = new Uint16Array(120 * 3);
+  for (let t = 0; t < 120; t++) {
+    idx[t * 3] = t;
+    idx[t * 3 + 1] = (t + 1) % vcount;
+    idx[t * 3 + 2] = (t + 2) % vcount;
+  }
+  const ibm = new Float32Array([
+    1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1,
+    1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, -0.5, 0, 1,
+  ]);
+  const animIn = new Float32Array([0, 1]);
+  const animOut = new Float32Array([0, 0, 0, 0, 0.2, 0]);
+  const png = makePngBytes(128, 128);
+
+  const chunks = [];
+  let off = 0;
+  const push = (buf) => {
+    const u8 = Buffer.from(buf.buffer || buf, buf.byteOffset || 0, buf.byteLength);
+    const pad = (4 - (u8.length & 3)) & 3;
+    const res = { offset: off, byteLength: u8.length };
+    chunks.push(u8);
+    if (pad) chunks.push(Buffer.alloc(pad));
+    off += u8.length + pad;
+    return res;
+  };
+  const bvs = [pos, nrm, uv, joints, weights, idx, ibm, animIn, animOut, png].map(push);
+  const gltf = {
+    asset: { version: '2.0' },
+    scene: 0,
+    scenes: [{ nodes: [0, 1] }],
+    nodes: [
+      { name: 'DancerBody', mesh: 0, skin: 0 },
+      { name: 'RootBone', children: [2] },
+      { name: 'SpineBone', translation: [0, 0.5, 0] },
+    ],
+    skins: [{ joints: [1, 2], inverseBindMatrices: 6 }],
+    animations: [{
+      name: 'Idle',
+      samplers: [{ input: 7, output: 8, interpolation: 'LINEAR' }],
+      channels: [{ sampler: 0, target: { node: 2, path: 'translation' } }],
+    }],
+    meshes: [{
+      name: 'DancerMesh',
+      primitives: [{
+        attributes: { POSITION: 0, NORMAL: 1, TEXCOORD_0: 2, JOINTS_0: 3, WEIGHTS_0: 4 },
+        indices: 5,
+        material: 0,
+      }],
+    }],
+    materials: [{ name: 'DancerMat', pbrMetallicRoughness: { baseColorTexture: { index: 0 } } }],
+    textures: [{ source: 0 }],
+    images: [{ bufferView: 9, mimeType: 'image/png' }],
+    accessors: [
+      { bufferView: 0, componentType: 5126, count: vcount, type: 'VEC3', min: [0, 0, 0], max: [1, 2, 0] },
+      { bufferView: 1, componentType: 5126, count: vcount, type: 'VEC3' },
+      { bufferView: 2, componentType: 5126, count: vcount, type: 'VEC2' },
+      { bufferView: 3, componentType: 5121, count: vcount, type: 'VEC4' },
+      { bufferView: 4, componentType: 5126, count: vcount, type: 'VEC4' },
+      { bufferView: 5, componentType: 5123, count: idx.length, type: 'SCALAR' },
+      { bufferView: 6, componentType: 5126, count: 2, type: 'MAT4' },
+      { bufferView: 7, componentType: 5126, count: 2, type: 'SCALAR', min: [0], max: [1] },
+      { bufferView: 8, componentType: 5126, count: 2, type: 'VEC3' },
+    ],
+    bufferViews: bvs.map((r) => ({ buffer: 0, byteOffset: r.offset, byteLength: r.byteLength })),
+    buffers: [{ byteLength: off }],
+  };
+  const jsonRaw = Buffer.from(JSON.stringify(gltf), 'utf8');
+  const jsonPad = (4 - (jsonRaw.length & 3)) & 3;
+  const jsonLen = jsonRaw.length + jsonPad;
+  const totalLen = 12 + 8 + jsonLen + 8 + off;
+  const hdr = Buffer.alloc(20);
+  hdr.writeUInt32LE(0x46546c67, 0);
+  hdr.writeUInt32LE(2, 4);
+  hdr.writeUInt32LE(totalLen, 8);
+  hdr.writeUInt32LE(jsonLen, 12);
+  hdr.writeUInt32LE(0x4e4f534a, 16);
+  const binHdr = Buffer.alloc(8);
+  binHdr.writeUInt32LE(off, 0);
+  binHdr.writeUInt32LE(0x004e4942, 4);
+  return Buffer.concat([hdr, jsonRaw, Buffer.alloc(jsonPad, 0x20), binHdr, ...chunks]);
+}
+
+function decodeDataUrl(dataUrl) {
+  const comma = dataUrl.indexOf(',');
+  assert.ok(comma > 0 && dataUrl.slice(0, comma).includes(';base64'));
+  return Buffer.from(dataUrl.slice(comma + 1), 'base64');
 }
 
 async function main() {
@@ -339,7 +459,7 @@ async function main() {
     );
     assert.ok(objReport.afterTris < objReport.beforeTris, 'OBJ should reduce triangles');
 
-    const { Importer } = await bootStudioImporter();
+    const { Importer, lumiCrypto } = await bootStudioImporter();
 
     // 1. Verify GLB roundtrip (and 2nd-pass re-optimized GLB) through real Importer.gltf
     for (const [label, candidatePath] of [['1st-pass GLB', glbOut], ['2nd-pass GLB', glbReOpt]]) {
@@ -381,6 +501,169 @@ async function main() {
     assert.ok(importedObj.meshes[0].p.length / 9 < 1280);
     assert.equal(importedObj.meshes[0].material?.image?._bytes.subarray(8, 12).toString('ascii'), 'WEBP');
 
+    // 3. Verify real sankhaux.ledstudio roundtrip if present
+    const realProjectSrc = path.join(STUDIO_ROOT, 'sankhaux.ledstudio');
+    let realProjectOutBytes = 0;
+    if (fs.existsSync(realProjectSrc)) {
+      const realOut = path.join(tmpDir, 'sankhaux-optimized.ledstudio');
+      const realRep = JSON.parse(
+        runCli(['optimize', toWinPath(realProjectSrc), '-o', toWinPath(realOut), '--ratio', '0.5', '--error', '0.02'])
+      );
+      assert.equal(realRep.isLedstudio, true);
+      assert.equal(realRep.outputKind, 'ledstudio');
+      assert.equal(realRep.charactersOptimized, 0);
+      const decOrig = await lumiCrypto.decodeToText(fs.readFileSync(realProjectSrc), { expectedKind: lumiCrypto.KIND_PROJECT });
+      const decReal = await lumiCrypto.decodeToText(fs.readFileSync(realOut), { expectedKind: lumiCrypto.KIND_PROJECT });
+      const origJson = JSON.parse(decOrig.text);
+      const optJson = JSON.parse(decReal.text);
+      assert.equal(optJson.screens.length, origJson.screens.length);
+      assert.deepEqual(optJson.screens.map((s) => s.name), origJson.screens.map((s) => s.name));
+      const embeddedGlb = decodeDataUrl(optJson.model.files[0].data);
+      const importedReal = await Importer.gltf(
+        {
+          name: optJson.model.name,
+          arrayBuffer: async () => embeddedGlb.buffer.slice(embeddedGlb.byteOffset, embeddedGlb.byteOffset + embeddedGlb.byteLength),
+        },
+        new Map()
+      );
+      assert.equal(importedReal.warnings.length, 0);
+      assert.ok(importedReal.meshes.length > 0);
+      realProjectOutBytes = fs.statSync(realOut).size;
+    }
+
+    // 4. Verify LUMIPAK1 .ledstudio with rigged character (default OFF vs --optimize-characters)
+    const riggedCharBytes = buildRiggedCharacterFixtureGlb();
+    const synthProject = {
+      format: 'ALPHA_LED_STUDIO/0.2',
+      schemaVersion: 2,
+      appVersion: '15.1.0',
+      projectName: 'SynthRoundtrip',
+      model: {
+        name: 'input.glb',
+        demo: false,
+        blank: false,
+        files: [{
+          name: 'input.glb',
+          path: 'input.glb',
+          data: 'data:model/gltf-binary;base64,' + fs.readFileSync(glbIn).toString('base64'),
+        }],
+      },
+      media: [],
+      screens: [{ id: 's1', name: 'Main_LED_Wall', w: 1920, h: 1080, mesh: { name: 'Main_LED_Wall', p: '0', uv: '0' } }],
+      master: { width: 3840, height: 1080 },
+      lights: [],
+      live: {
+        customCharacters18: {
+          dancer_custom_1: {
+            name: 'Dancer 1',
+            height: 1.7,
+            data: 'data:model/gltf-binary;base64,' + riggedCharBytes.toString('base64'),
+          },
+        },
+      },
+    };
+    const pakBytes = await lumiCrypto.encodeProtectedText(JSON.stringify(synthProject), {
+      kind: lumiCrypto.KIND_PROJECT,
+      compress: true,
+    });
+    const pakInPath = path.join(tmpDir, 'synth-pak.ledstudio');
+    const pakOutDefault = path.join(tmpDir, 'synth-pak-default.ledstudio');
+    const pakOutChars = path.join(tmpDir, 'synth-pak-chars.ledstudio');
+    fs.writeFileSync(pakInPath, pakBytes);
+
+    const pakRepDefault = JSON.parse(
+      runCli(['optimize', toWinPath(pakInPath), '-o', toWinPath(pakOutDefault), '--ratio', '0.5'])
+    );
+    assert.equal(pakRepDefault.charactersOptimized, 0);
+    const decDefault = await lumiCrypto.decodeToText(fs.readFileSync(pakOutDefault), { expectedKind: lumiCrypto.KIND_PROJECT });
+    assert.equal(decDefault.format, 'lumi-pak');
+    const jsonDefault = JSON.parse(decDefault.text);
+    assert.equal(
+      jsonDefault.live.customCharacters18.dancer_custom_1.data,
+      synthProject.live.customCharacters18.dancer_custom_1.data,
+      'Default optimize must leave custom characters untouched'
+    );
+    const pakStageGlb = decodeDataUrl(jsonDefault.model.files[0].data);
+    const importedPakStage = await Importer.gltf(
+      {
+        name: jsonDefault.model.name,
+        arrayBuffer: async () => pakStageGlb.buffer.slice(pakStageGlb.byteOffset, pakStageGlb.byteOffset + pakStageGlb.byteLength),
+      },
+      new Map()
+    );
+    assert.equal(importedPakStage.warnings.length, 0);
+    assert.equal(importedPakStage.meshes.length, 3);
+    assert.equal(importedPakStage.meshes[2].p.length / 9, 32, 'LUMIPAK1 repacked stage must preserve Main_LED_Wall at 32 tris');
+
+    const pakRepChars = JSON.parse(
+      runCli(['optimize', toWinPath(pakInPath), '-o', toWinPath(pakOutChars), '--ratio', '0.5', '--optimize-characters'])
+    );
+    assert.equal(pakRepChars.charactersOptimized, 1);
+    assert.ok(pakRepChars.characterBytesAfter < pakRepChars.characterBytesBefore);
+    const decChars = await lumiCrypto.decodeToText(fs.readFileSync(pakOutChars), { expectedKind: lumiCrypto.KIND_PROJECT });
+    const jsonChars = JSON.parse(decChars.text);
+    const optCharGlb = decodeDataUrl(jsonChars.live.customCharacters18.dancer_custom_1.data);
+    const importedChar = await Importer.gltf(
+      {
+        name: 'dancer_custom_1.glb',
+        arrayBuffer: async () => optCharGlb.buffer.slice(optCharGlb.byteOffset, optCharGlb.byteOffset + optCharGlb.byteLength),
+      },
+      new Map(),
+      { forceSceneAnimMeshes: true }
+    );
+    assert.equal(importedChar.warnings.length, 0);
+    assert.ok(importedChar.meshes.length > 0 && importedChar.meshes.every((m) => Boolean(m._gltfAnim)), 'Optimized rigged character must preserve _gltfAnim');
+
+    // 5. Verify LUMIENC1 (AES-256-GCM) cross-runtime Web Crypto <-> Rust roundtrip
+    const encPw = 'AlphaStage#2026';
+    const encBytes = await lumiCrypto.encodeProtectedText(JSON.stringify(synthProject), {
+      kind: lumiCrypto.KIND_PROJECT,
+      compress: true,
+      password: encPw,
+      iterations: 10000,
+    });
+    const encInPath = path.join(tmpDir, 'synth-enc.ledstudio');
+    const encOutPath = path.join(tmpDir, 'synth-enc-opt.ledstudio');
+    fs.writeFileSync(encInPath, encBytes);
+
+    assert.throws(
+      () => runCli(['analyze', toWinPath(encInPath)]),
+      /PASSWORD_REQUIRED:/,
+      'Missing password must fail with PASSWORD_REQUIRED:'
+    );
+    assert.throws(
+      () => runCli(['analyze', toWinPath(encInPath)], { LEDSTUDIO_PASSWORD: 'wrong-password' }),
+      /WRONG_PASSWORD:/,
+      'Wrong password must fail with WRONG_PASSWORD:'
+    );
+
+    const encRep = JSON.parse(
+      runCli(
+        ['optimize', toWinPath(encInPath), '-o', toWinPath(encOutPath), '--ratio', '0.5'],
+        { LEDSTUDIO_PASSWORD: encPw }
+      )
+    );
+    assert.equal(encRep.outputKind, 'ledstudio');
+    const decEnc = await lumiCrypto.decodeToText(fs.readFileSync(encOutPath), {
+      expectedKind: lumiCrypto.KIND_PROJECT,
+      password: encPw,
+    });
+    assert.equal(decEnc.format, 'lumi-enc');
+    assert.equal(decEnc.encrypted, true);
+    const jsonEnc = JSON.parse(decEnc.text);
+    assert.equal(jsonEnc.screens.length, 1);
+    const encStageGlb = decodeDataUrl(jsonEnc.model.files[0].data);
+    const importedEncStage = await Importer.gltf(
+      {
+        name: jsonEnc.model.name,
+        arrayBuffer: async () => encStageGlb.buffer.slice(encStageGlb.byteOffset, encStageGlb.byteOffset + encStageGlb.byteLength),
+      },
+      new Map()
+    );
+    assert.equal(importedEncStage.warnings.length, 0);
+    assert.equal(importedEncStage.meshes.length, 3);
+    assert.equal(importedEncStage.meshes[2].p.length / 9, 32, 'LUMIENC1 repacked stage must preserve Main_LED_Wall at 32 tris');
+
     console.log('CROSS-RUNTIME ROUNDTRIP OK:', {
       glbBeforeTris: glbReport.beforeTris,
       glbAfterTris: glbReport.afterTris,
@@ -389,6 +672,9 @@ async function main() {
       objBeforeTris: objReport.beforeTris,
       objAfterTris: objReport.afterTris,
       objBytesOut: objBytes.byteLength,
+      realProjectOutBytes,
+      charBytesBefore: pakRepChars.characterBytesBefore,
+      charBytesAfter: pakRepChars.characterBytesAfter,
     });
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
