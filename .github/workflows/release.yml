@@ -1,0 +1,417 @@
+name: Release (Windows + macOS Universal)
+
+on:
+  push:
+    tags:
+      - 'v*.*.*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Semantic version to release (e.g. 1.3.0; optional when run on a v* tag)'
+        required: false
+        type: string
+      skip_b2:
+        description: 'Skip Backblaze B2 upload and version.json update'
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  verify-version:
+    name: Verify Release Version Parity
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.resolve.outputs.version }}
+      tag: ${{ steps.resolve.outputs.tag }}
+      is_prerelease: ${{ steps.resolve.outputs.is_prerelease }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Validate semver and manifest parity
+        id: resolve
+        env:
+          GITHUB_REF_TYPE: ${{ github.ref_type }}
+          GITHUB_REF_NAME: ${{ github.ref_name }}
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          node -e '
+            const fs = require("fs");
+            const rawInput = (process.env.INPUT_VERSION || "").trim();
+            const refType = process.env.GITHUB_REF_TYPE || "";
+            const refName = (process.env.GITHUB_REF_NAME || "").trim();
+            let raw = rawInput;
+            if (!raw && refType === "tag") raw = refName;
+            if (!raw) {
+              console.error("Missing version: trigger via tag vX.Y.Z or provide workflow_dispatch version input.");
+              process.exit(1);
+            }
+            const semver = raw.startsWith("v") ? raw.slice(1) : raw;
+            if (!/^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$/.test(semver)) {
+              console.error(`Invalid semver: ${semver}`);
+              process.exit(1);
+            }
+            if (refType === "tag" && refName !== `v${semver}`) {
+              console.error(`Tag ${refName} does not match requested version v${semver}`);
+              process.exit(1);
+            }
+
+            const cargoToml = fs.readFileSync("Cargo.toml", "utf8");
+            const cargoMatch = cargoToml.match(/\[workspace\.package\][\s\S]*?^version\s*=\s*"([^"]+)"/m);
+            const cargoVer = cargoMatch ? cargoMatch[1] : "";
+            const pkgVer = JSON.parse(fs.readFileSync("package.json", "utf8")).version;
+            const tauriVer = JSON.parse(fs.readFileSync("src-tauri/tauri.conf.json", "utf8")).version;
+
+            const mismatches = [
+              ["Cargo.toml", cargoVer],
+              ["package.json", pkgVer],
+              ["src-tauri/tauri.conf.json", tauriVer],
+            ].filter(([, v]) => v !== semver);
+
+            if (mismatches.length > 0) {
+              console.error(`Version parity check failed (expected ${semver}):`, mismatches);
+              process.exit(1);
+            }
+
+            const isPrerelease = semver.includes("-") ? "true" : "false";
+            const out = process.env.GITHUB_OUTPUT;
+            fs.appendFileSync(out, `version=${semver}\n`);
+            fs.appendFileSync(out, `tag=v${semver}\n`);
+            fs.appendFileSync(out, `is_prerelease=${isPrerelease}\n`);
+            console.log(`Verified version parity for v${semver} (prerelease=${isPrerelease})`);
+          '
+
+  build-windows:
+    name: Build Windows x64
+    needs: verify-version
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: powershell
+    env:
+      RELEASE_VERSION: ${{ needs.verify-version.outputs.version }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install dependencies and verify checks
+        run: |
+          npm ci
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          npm run build
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cargo test --workspace --locked
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cargo clippy --workspace --all-targets --locked -- -D warnings
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+
+      - name: Build Windows portable package
+        run: |
+          powershell -NoProfile -ExecutionPolicy Bypass -File .agents/skills/build-and-release/scripts/build.ps1 -Version "$env:RELEASE_VERSION" -SkipVersionUpdate -SkipChecks
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+
+      - name: Smoke verify Windows CLI and ZIP contents
+        run: |
+          .\target\release\mesh-opt-cli.exe --help | Out-Null
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $zipPath = "build/release/alpha-mesh-optimizer-windows-v$env:RELEASE_VERSION.zip"
+          if (-not (Test-Path $zipPath)) { throw "Missing $zipPath" }
+          $zip = [System.IO.Compression.ZipFile]::OpenRead((Resolve-Path $zipPath).Path)
+          try {
+            $names = @($zip.Entries | ForEach-Object { $_.Name })
+            foreach ($req in @("alpha-mesh-optimizer.exe", "mesh-opt-cli.exe", "README-QUICKSTART.txt")) {
+              if ($names -notcontains $req) { throw "Missing $req in $zipPath" }
+            }
+            Write-Host "Verified ZIP contents: $($names -join ', ')"
+          } finally {
+            $zip.Dispose()
+          }
+
+      - name: Upload Windows artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-windows
+          path: build/release/alpha-mesh-optimizer-windows-v*.zip
+          if-no-files-found: error
+
+  build-macos:
+    name: Build macOS Universal
+    needs: verify-version
+    runs-on: macos-latest
+    env:
+      RELEASE_VERSION: ${{ needs.verify-version.outputs.version }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Setup Rust stable (arm64 + x86_64)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+          components: clippy
+
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install dependencies and verify checks
+        run: |
+          npm ci
+          npm run build
+          cargo test --workspace --locked
+          cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Build universal CLI binary
+        run: |
+          cargo build --release --locked -p mesh-opt-cli --target aarch64-apple-darwin
+          cargo build --release --locked -p mesh-opt-cli --target x86_64-apple-darwin
+          mkdir -p target/release build/release
+          lipo -create \
+            target/aarch64-apple-darwin/release/mesh-opt-cli \
+            target/x86_64-apple-darwin/release/mesh-opt-cli \
+            -output target/release/mesh-opt-cli
+          chmod +x target/release/mesh-opt-cli
+          lipo -verify_arch arm64 x86_64 target/release/mesh-opt-cli
+          ./target/release/mesh-opt-cli --help >/dev/null
+          arch -x86_64 ./target/release/mesh-opt-cli --help >/dev/null
+
+      - name: Build universal macOS .dmg bundle
+        run: |
+          attempt=1
+          until npx tauri build --target universal-apple-darwin --bundles dmg; do
+            if [ "$attempt" -ge 2 ]; then
+              echo "npx tauri build failed after retry"
+              exit 1
+            fi
+            attempt=$((attempt + 1))
+            echo "Retrying universal macOS DMG build after transient failure..."
+            sleep 5
+          done
+
+      - name: Package macOS DMG and CLI tarball
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          dmgs=(target/universal-apple-darwin/release/bundle/dmg/*.dmg)
+          if [ "${#dmgs[@]}" -ne 1 ]; then
+            echo "Expected exactly 1 universal DMG, found ${#dmgs[@]}"
+            exit 1
+          fi
+          cp "${dmgs[0]}" "build/release/alpha-mesh-optimizer-macos-v${RELEASE_VERSION}.dmg"
+
+          app_bin="target/universal-apple-darwin/release/bundle/macos/ALPHA Mesh Optimizer.app/Contents/MacOS/alpha-mesh-optimizer"
+          if [ ! -f "$app_bin" ]; then
+            echo "Missing app binary at $app_bin"
+            exit 1
+          fi
+          lipo -verify_arch arm64 x86_64 "$app_bin"
+
+          stage="build/macos-cli-stage"
+          rm -rf "$stage"
+          mkdir -p "$stage"
+          cp target/release/mesh-opt-cli "$stage/mesh-opt-cli"
+          if [ -f THIRD_PARTY_NOTICES.md ]; then
+            cp THIRD_PARTY_NOTICES.md "$stage/THIRD_PARTY_NOTICES.md"
+          fi
+          node -e '
+            const fs = require("fs");
+            const ver = process.env.RELEASE_VERSION;
+            const txt = [
+              `ALPHA Mesh Optimizer v${ver} — macOS Universal Package (Apple Silicon + Intel)`,
+              "=========================================================================",
+              "",
+              "1. Desktop App (.dmg):",
+              "   Open the .dmg and drag \"ALPHA Mesh Optimizer.app\" to Applications.",
+              "   If macOS Gatekeeper warns on an unsigned build, run once in Terminal:",
+              "     xattr -cr \"/Applications/ALPHA Mesh Optimizer.app\"",
+              "",
+              "2. Batch CLI (universal arm64 + x86_64):",
+              "   ./mesh-opt-cli optimize <input.fbx|.glb|.gltf|.obj> -o <output.glb> --ratio 0.5 --max-tex 2048",
+              "   ./mesh-opt-cli optimize <project.ledstudio> -o <project-optimized.ledstudio> --ratio 0.5 [--optimize-characters]",
+              "   (For encrypted .ledstudio files, set LEDSTUDIO_PASSWORD in environment or pass --password)",
+              "",
+              "3. Download & Documentation:",
+              "   https://giaiphapsangtao.com/studio/mesh-optimizer",
+              ""
+            ].join("\n");
+            fs.writeFileSync("build/macos-cli-stage/README-QUICKSTART-macOS.txt", txt, "utf8");
+          '
+
+          tarball="build/release/alpha-mesh-optimizer-macos-cli-v${RELEASE_VERSION}.tar.gz"
+          COPYFILE_DISABLE=1 tar -czf "$tarball" -C "$stage" .
+          rm -rf "$stage"
+
+          tar_list="$(tar -tzf "$tarball")"
+          echo "$tar_list"
+          echo "$tar_list" | grep -q "mesh-opt-cli"
+          if echo "$tar_list" | grep -qE '(^|/)\._'; then
+            echo "Unexpected AppleDouble file in $tarball"
+            exit 1
+          fi
+
+      - name: Upload macOS artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-macos
+          path: build/release/*
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub Release & Backblaze B2
+    needs: [verify-version, build-windows, build-macos]
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    defaults:
+      run:
+        shell: powershell
+    env:
+      RELEASE_VERSION: ${{ needs.verify-version.outputs.version }}
+      RELEASE_TAG: ${{ needs.verify-version.outputs.tag }}
+      IS_PRERELEASE: ${{ needs.verify-version.outputs.is_prerelease }}
+      SKIP_B2: ${{ inputs.skip_b2 }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          merge-multiple: true
+          path: build/release
+
+      - name: Verify expected release artifacts
+        run: |
+          $expected = @(
+            "build/release/alpha-mesh-optimizer-windows-v$env:RELEASE_VERSION.zip",
+            "build/release/alpha-mesh-optimizer-macos-v$env:RELEASE_VERSION.dmg",
+            "build/release/alpha-mesh-optimizer-macos-cli-v$env:RELEASE_VERSION.tar.gz"
+          )
+          foreach ($f in $expected) {
+            if (-not (Test-Path $f)) { throw "Missing artifact: $f" }
+            $item = Get-Item $f
+            if ($item.Length -le 0) { throw "Empty artifact: $f" }
+            $hash = (Get-FileHash -LiteralPath $item.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+            Write-Host "$($item.Name)  size=$($item.Length)  sha256=$hash"
+          }
+
+      - name: Create or update GitHub Release
+        id: gh_release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_SHA: ${{ github.sha }}
+        run: |
+          $files = @(
+            "build/release/alpha-mesh-optimizer-windows-v$env:RELEASE_VERSION.zip",
+            "build/release/alpha-mesh-optimizer-macos-v$env:RELEASE_VERSION.dmg",
+            "build/release/alpha-mesh-optimizer-macos-cli-v$env:RELEASE_VERSION.tar.gz"
+          )
+          $exists = $true
+          & gh release view "$env:RELEASE_TAG" *> $null
+          if ($LASTEXITCODE -ne 0) { $exists = $false }
+
+          if (-not $exists) {
+            $ghArgs = @(
+              "release", "create", "$env:RELEASE_TAG",
+              "--target", "$env:GITHUB_SHA",
+              "--title", "ALPHA Mesh Optimizer $env:RELEASE_TAG",
+              "--generate-notes"
+            )
+            if ($env:IS_PRERELEASE -eq "true") {
+              $ghArgs += "--prerelease"
+            }
+            & gh @ghArgs
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          }
+
+          & gh release upload "$env:RELEASE_TAG" @files --clobber
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+
+          $metaJson = (& gh release view "$env:RELEASE_TAG" --json url,body) -join "`n"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $meta = $metaJson | ConvertFrom-Json
+          Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value "url=$($meta.url)"
+          $notesFile = Join-Path $env:RUNNER_TEMP "release-notes.txt"
+          [System.IO.File]::WriteAllText($notesFile, ($meta.body + ""), (New-Object System.Text.UTF8Encoding($false)))
+          Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value "notes_file=$notesFile"
+
+      - name: Upload to Backblaze B2 and verify CDN
+        if: ${{ inputs.skip_b2 != true && needs.verify-version.outputs.is_prerelease != 'true' }}
+        env:
+          B2_ACCESS_KEY_ID: ${{ secrets.B2_ACCESS_KEY_ID }}
+          B2_SECRET_ACCESS_KEY: ${{ secrets.B2_SECRET_ACCESS_KEY }}
+          RELEASE_URL: ${{ steps.gh_release.outputs.url }}
+          NOTES_FILE: ${{ steps.gh_release.outputs.notes_file }}
+        run: |
+          if (-not $env:B2_ACCESS_KEY_ID -or -not $env:B2_SECRET_ACCESS_KEY) {
+            throw "Missing B2_ACCESS_KEY_ID or B2_SECRET_ACCESS_KEY repository secret."
+          }
+          $notes = ""
+          if ($env:NOTES_FILE -and (Test-Path $env:NOTES_FILE)) {
+            $notes = [System.IO.File]::ReadAllText($env:NOTES_FILE, (New-Object System.Text.UTF8Encoding($false)))
+          }
+          powershell -NoProfile -ExecutionPolicy Bypass -File .agents/skills/build-and-release/scripts/upload-b2.ps1 `
+            -Version "$env:RELEASE_VERSION" `
+            -ReleaseNotes "$notes" `
+            -HtmlUrl "$env:RELEASE_URL" `
+            -KeepVersions 3
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+
+          [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+          $epoch = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+          $manifest = Invoke-RestMethod -Uri "https://download.giaiphapsangtao.com/file/alpha-studio/mesh-optimizer-app/version.json?t=$epoch" -TimeoutSec 30
+          if ($manifest.version -ne $env:RELEASE_VERSION) {
+            throw "CDN version.json mismatch: expected $env:RELEASE_VERSION, got $($manifest.version)"
+          }
+
+          $expectedNames = @(
+            "alpha-mesh-optimizer-windows-v$env:RELEASE_VERSION.zip",
+            "alpha-mesh-optimizer-macos-v$env:RELEASE_VERSION.dmg",
+            "alpha-mesh-optimizer-macos-cli-v$env:RELEASE_VERSION.tar.gz"
+          )
+          foreach ($name in $expectedNames) {
+            $asset = $manifest.assets | Where-Object { $_.name -eq $name } | Select-Object -First 1
+            if (-not $asset) { throw "CDN version.json missing asset $name" }
+            $localSize = (Get-Item "build/release/$name").Length
+            if ([int64]$asset.size -ne $localSize) {
+              throw "CDN size mismatch for ${name}: manifest=$($asset.size), local=$localSize"
+            }
+            $head = Invoke-WebRequest -UseBasicParsing -Method Head -Uri $asset.browser_download_url -TimeoutSec 30
+            if ($head.StatusCode -ne 200) {
+              throw "CDN HEAD failed for $($asset.browser_download_url): status=$($head.StatusCode)"
+            }
+            Write-Host "CDN OK: $name ($localSize bytes)"
+          }

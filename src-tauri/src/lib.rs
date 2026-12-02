@@ -190,13 +190,28 @@ async fn check_update() -> Result<updater::UpdateInfo, String> {
 
 #[tauri::command]
 async fn install_update(app: tauri::AppHandle, state: State<'_, AppState>) -> Result<(), String> {
-    // Hold the job slot so no optimization starts while the update is staged.
-    let (_cancel, _job_guard) = acquire_job_slot(&state.active_cancel)?;
-    tauri::async_runtime::spawn_blocking(updater::download_and_stage)
-        .await
-        .map_err(|e| format!("Worker task panicked: {e}"))??;
-    app.exit(0);
-    Ok(())
+    #[cfg(windows)]
+    {
+        // Hold the job slot so no optimization starts while the update is staged.
+        let (_cancel, _job_guard) = acquire_job_slot(&state.active_cancel)?;
+        tauri::async_runtime::spawn_blocking(updater::download_and_stage)
+            .await
+            .map_err(|e| format!("Worker task panicked: {e}"))??;
+        app.exit(0);
+        Ok(())
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = (&app, &state);
+        tauri::async_runtime::spawn_blocking(updater::open_release_page)
+            .await
+            .map_err(|e| format!("Worker task panicked: {e}"))?
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        let _ = (&app, &state);
+        Err("Update install is only supported on Windows and macOS.".into())
+    }
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]

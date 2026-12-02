@@ -108,6 +108,7 @@ interface UpdateInfo {
   latest: string;
   notes: string;
   available: boolean;
+  canSelfUpdate?: boolean;
 }
 
 const LANG_STORAGE_KEY = 'alpha-mesh-opt:lang';
@@ -210,11 +211,16 @@ function setThemePreference(pref: ThemePreference) {
 
 async function installUpdate() {
   if (state.busy || state.updating) return;
-  state.updating = true;
+  const selfUpdate = state.update?.canSelfUpdate !== false;
+  state.updating = selfUpdate;
   state.errorMsg = '';
   render();
   try {
-    await invoke('install_update'); // app exits and restarts on success
+    await invoke('install_update'); // Windows exits and restarts; macOS opens download page
+    if (!selfUpdate) {
+      state.updating = false;
+      render();
+    }
   } catch (err) {
     state.errorMsg = String(err);
     state.updating = false;
@@ -603,9 +609,11 @@ function render() {
         ${
           state.update
             ? `<button id="updateBtn" type="button" class="btn primary small" title="${esc(state.update.notes)}" ${state.busy || state.updating ? 'disabled' : ''}>${ICONS.download}<span>${esc(
-                state.updating
-                  ? t(L, 'Đang tải bản cập nhật...', 'Downloading update...')
-                  : t(L, `Cập nhật v${state.update.latest}`, `Update to v${state.update.latest}`)
+                state.update.canSelfUpdate === false
+                  ? t(L, `Tải bản v${state.update.latest}`, `Download v${state.update.latest}`)
+                  : state.updating
+                    ? t(L, 'Đang tải bản cập nhật...', 'Downloading update...')
+                    : t(L, `Cập nhật v${state.update.latest}`, `Update to v${state.update.latest}`)
               )}</span></button>`
             : ''
         }

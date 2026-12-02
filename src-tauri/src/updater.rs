@@ -6,6 +6,7 @@
 //! local path ever leaves the machine.
 
 use serde::{Deserialize, Serialize};
+#[cfg(windows)]
 use std::path::PathBuf;
 use std::process::Command;
 
@@ -13,7 +14,11 @@ const MANIFEST_URL: &str =
     "https://download.giaiphapsangtao.com/file/alpha-studio/mesh-optimizer-app/version.json";
 const RELEASE_PREFIX: &str =
     "https://download.giaiphapsangtao.com/file/alpha-studio/mesh-optimizer-app/releases/";
+#[cfg(target_os = "macos")]
+const RELEASE_PAGE_URL: &str = "https://giaiphapsangtao.com/studio/mesh-optimizer";
+#[cfg(windows)]
 const GUI_EXE: &str = "alpha-mesh-optimizer.exe";
+#[cfg(windows)]
 const SCRIPT: &str = include_str!("update.ps1");
 
 #[derive(Deserialize)]
@@ -40,16 +45,26 @@ pub struct UpdateInfo {
     pub latest: String,
     pub notes: String,
     pub available: bool,
+    pub can_self_update: bool,
     #[serde(skip)]
+    #[cfg_attr(not(windows), allow(dead_code))]
     url: String,
     #[serde(skip)]
+    #[cfg_attr(not(windows), allow(dead_code))]
     size: u64,
     #[serde(skip)]
+    #[cfg_attr(not(windows), allow(dead_code))]
     sha256: String,
 }
 
 /// Validates the manifest against the pinned CDN prefix and compares versions.
-fn pick_update(manifest_json: &str, current: &str) -> Result<UpdateInfo, String> {
+fn pick_update_for(
+    manifest_json: &str,
+    current: &str,
+    platform: &str,
+    ext: &str,
+    can_self_update: bool,
+) -> Result<UpdateInfo, String> {
     let m: Manifest = serde_json::from_str(manifest_json.trim_start_matches('\u{feff}'))
         .map_err(|e| format!("Invalid update manifest: {e}"))?;
     let latest = semver::Version::parse(&m.version).map_err(|e| format!("Invalid version: {e}"))?;
@@ -59,6 +74,7 @@ fn pick_update(manifest_json: &str, current: &str) -> Result<UpdateInfo, String>
         latest: latest.to_string(),
         notes: m.body,
         available: false,
+        can_self_update,
         url: String::new(),
         size: 0,
         sha256: String::new(),
@@ -66,7 +82,7 @@ fn pick_update(manifest_json: &str, current: &str) -> Result<UpdateInfo, String>
     if latest <= cur {
         return Ok(info);
     }
-    let name = format!("alpha-mesh-optimizer-windows-v{latest}.zip");
+    let name = format!("alpha-mesh-optimizer-{platform}-v{latest}.{ext}");
     let asset = m
         .assets
         .into_iter()
@@ -85,43 +101,100 @@ fn pick_update(manifest_json: &str, current: &str) -> Result<UpdateInfo, String>
     Ok(info)
 }
 
+#[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
+fn pick_update(manifest_json: &str, current: &str) -> Result<UpdateInfo, String> {
+    #[cfg(windows)]
+    {
+        pick_update_for(manifest_json, current, "windows", "zip", true)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        pick_update_for(manifest_json, current, "macos", "dmg", false)
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        let _ = (manifest_json, current);
+        Err("Update check is only supported on Windows and macOS.".into())
+    }
+}
+
+#[cfg(windows)]
 fn powershell() -> Command {
+    use std::os::windows::process::CommandExt;
     let root = std::env::var_os("SystemRoot").map_or_else(|| PathBuf::from(r"C:\Windows"), PathBuf::from);
     let mut cmd = Command::new(root.join(r"System32\WindowsPowerShell\v1.0\powershell.exe"));
     cmd.args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass"]);
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-    }
+    cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
     cmd
 }
 
+#[cfg(any(windows, target_os = "macos"))]
 fn stderr_text(out: &std::process::Output) -> String {
     String::from_utf8_lossy(&out.stderr).trim().to_string()
 }
 
 pub fn check() -> Result<UpdateInfo, String> {
-    let out = powershell()
-        .args([
-            "-Command",
-            "[Console]::OutputEncoding = New-Object Text.UTF8Encoding $false; \
-             [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; \
-             $w = New-Object Net.WebClient; $w.Encoding = [Text.Encoding]::UTF8; \
-             $w.DownloadString($env:AMO_URL)",
-        ])
-        .env("AMO_URL", format!("{MANIFEST_URL}?t={}", unix_millis()))
-        .output()
-        .map_err(|e| format!("Cannot start PowerShell: {e}"))?;
-    if !out.status.success() {
-        return Err(format!("Update check failed: {}", stderr_text(&out)));
+    #[cfg(windows)]
+    {
+        let out = powershell()
+            .args([
+                "-Command",
+                "[Console]::OutputEncoding = New-Object Text.UTF8Encoding $false; \
+                 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; \
+                 $w = New-Object Net.WebClient; $w.Encoding = [Text.Encoding]::UTF8; \
+                 $w.DownloadString($env:AMO_URL)",
+            ])
+            .env("AMO_URL", format!("{MANIFEST_URL}?t={}", unix_millis()))
+            .output()
+            .map_err(|e| format!("Cannot start PowerShell: {e}"))?;
+        if !out.status.success() {
+            return Err(format!("Update check failed: {}", stderr_text(&out)));
+        }
+        pick_update(&String::from_utf8_lossy(&out.stdout), env!("CARGO_PKG_VERSION"))
     }
-    pick_update(&String::from_utf8_lossy(&out.stdout), env!("CARGO_PKG_VERSION"))
+    #[cfg(target_os = "macos")]
+    {
+        let out = Command::new("/usr/bin/curl")
+            .args([
+                "-fsSL",
+                "--max-time",
+                "15",
+                "--proto",
+                "=https",
+                "--proto-redir",
+                "=https",
+                "--tlsv1.2",
+                &format!("{MANIFEST_URL}?t={}", unix_millis()),
+            ])
+            .output()
+            .map_err(|e| format!("Cannot start curl: {e}"))?;
+        if !out.status.success() {
+            return Err(format!("Update check failed: {}", stderr_text(&out)));
+        }
+        pick_update(&String::from_utf8_lossy(&out.stdout), env!("CARGO_PKG_VERSION"))
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        Err("Update check is only supported on Windows and macOS.".into())
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub fn open_release_page() -> Result<(), String> {
+    let status = Command::new("/usr/bin/open")
+        .arg(RELEASE_PAGE_URL)
+        .status()
+        .map_err(|e| format!("Cannot open release page: {e}"))?;
+    if !status.success() {
+        return Err(format!("open exited with status {status}"));
+    }
+    Ok(())
 }
 
 /// Downloads, verifies (size + SHA-256) and extracts the new release while the
 /// app keeps running, then spawns the detached apply step. Caller must exit
 /// the app right after `Ok` so the apply step can overwrite the exe.
+#[cfg(windows)]
 pub fn download_and_stage() -> Result<(), String> {
     if cfg!(debug_assertions) {
         return Err("Self-update is disabled in dev builds.".into());
@@ -163,6 +236,7 @@ pub fn download_and_stage() -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(any(windows, target_os = "macos"))]
 fn unix_millis() -> u128 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -174,33 +248,78 @@ fn unix_millis() -> u128 {
 mod tests {
     use super::*;
 
-    fn manifest(version: &str, url: &str, sha: &str) -> String {
+    fn manifest(name: &str, version: &str, url: &str, sha: &str) -> String {
         format!(
-            r#"{{"version":"{version}","body":"notes","assets":[{{"name":"alpha-mesh-optimizer-windows-v{version}.zip","browser_download_url":"{url}","size":10,"sha256":"{sha}"}}]}}"#
+            r#"{{"version":"{version}","body":"notes","assets":[{{"name":"{name}","browser_download_url":"{url}","size":10,"sha256":"{sha}"}}]}}"#
         )
     }
     const SHA: &str = "aa00000000000000000000000000000000000000000000000000000000000000";
 
     #[test]
     fn newer_official_release_is_available() {
-        let url = format!("{RELEASE_PREFIX}alpha-mesh-optimizer-windows-v1.1.0.zip");
-        let info = pick_update(&manifest("1.1.0", &url, SHA), "1.0.0").unwrap();
+        let name = "alpha-mesh-optimizer-windows-v1.1.0.zip";
+        let url = format!("{RELEASE_PREFIX}{name}");
+        let info = pick_update_for(&manifest(name, "1.1.0", &url, SHA), "1.0.0", "windows", "zip", true)
+            .unwrap();
         assert!(info.available);
+        assert!(info.can_self_update);
+        assert_eq!((info.url.as_str(), info.size), (url.as_str(), 10));
+    }
+
+    #[test]
+    fn macos_dmg_release_is_available_without_self_update() {
+        let name = "alpha-mesh-optimizer-macos-v1.3.0.dmg";
+        let url = format!("{RELEASE_PREFIX}{name}");
+        let info = pick_update_for(&manifest(name, "1.3.0", &url, SHA), "1.2.0", "macos", "dmg", false)
+            .unwrap();
+        assert!(info.available);
+        assert!(!info.can_self_update);
         assert_eq!((info.url.as_str(), info.size), (url.as_str(), 10));
     }
 
     #[test]
     fn same_or_older_version_is_not_available() {
-        let url = format!("{RELEASE_PREFIX}alpha-mesh-optimizer-windows-v1.0.0.zip");
-        assert!(!pick_update(&manifest("1.0.0", &url, ""), "1.0.0").unwrap().available);
-        assert!(!pick_update(&manifest("0.9.0", &url, ""), "1.0.0").unwrap().available);
+        let name = "alpha-mesh-optimizer-windows-v1.0.0.zip";
+        let url = format!("{RELEASE_PREFIX}{name}");
+        assert!(
+            !pick_update_for(&manifest(name, "1.0.0", &url, ""), "1.0.0", "windows", "zip", true)
+                .unwrap()
+                .available
+        );
+        assert!(
+            !pick_update_for(&manifest(name, "0.9.0", &url, ""), "1.0.0", "windows", "zip", true)
+                .unwrap()
+                .available
+        );
     }
 
     #[test]
     fn rejects_foreign_url_and_missing_hash() {
+        let name = "alpha-mesh-optimizer-windows-v1.1.0.zip";
         let evil = "https://evil.example/alpha-mesh-optimizer-windows-v1.1.0.zip";
-        assert!(pick_update(&manifest("1.1.0", evil, SHA), "1.0.0").is_err());
-        let url = format!("{RELEASE_PREFIX}alpha-mesh-optimizer-windows-v1.1.0.zip");
-        assert!(pick_update(&manifest("1.1.0", &url, ""), "1.0.0").is_err());
+        assert!(
+            pick_update_for(&manifest(name, "1.1.0", evil, SHA), "1.0.0", "windows", "zip", true)
+                .is_err()
+        );
+        let url = format!("{RELEASE_PREFIX}{name}");
+        assert!(
+            pick_update_for(&manifest(name, "1.1.0", &url, ""), "1.0.0", "windows", "zip", true)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn macos_rejects_foreign_url_and_missing_hash() {
+        let name = "alpha-mesh-optimizer-macos-v1.3.0.dmg";
+        let evil = "https://evil.example/alpha-mesh-optimizer-macos-v1.3.0.dmg";
+        assert!(
+            pick_update_for(&manifest(name, "1.3.0", evil, SHA), "1.2.0", "macos", "dmg", false)
+                .is_err()
+        );
+        let url = format!("{RELEASE_PREFIX}{name}");
+        assert!(
+            pick_update_for(&manifest(name, "1.3.0", &url, ""), "1.2.0", "macos", "dmg", false)
+                .is_err()
+        );
     }
 }

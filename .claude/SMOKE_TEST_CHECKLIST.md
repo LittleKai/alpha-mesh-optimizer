@@ -13,9 +13,9 @@ Chạy trên **artifact đã build** (`alpha-mesh-optimizer.exe`, `mesh-opt-cli.
 - [ ] **4. Analyze model > 80 MB & khóa bảo vệ LED** — mở file `.fbx` / `.glb` nặng, xác nhận danh sách hotspot, auto-lock LED/Planar/Anim hoạt động và nút tìm/khóa/mở khóa phản hồi đúng
 - [ ] **5. Tối ưu & tương thích LumiStage WebGL2** — xuất `.glb` từ preset `50%` + `WebP <= 2048px`, kiểm tra file dưới `256 MiB`, mở thử vào LumiStage (`Import GLB`) dựng đủ mesh và đúng UV màn LED
 - [ ] **6. Hủy tác vụ & hoàn tác sạch** — bấm `Hủy` giữa quá trình tối ưu: worker giải phóng lock, UI trở về trạng thái chọn file, không để lại file `.glb` dở dang đè lên input gốc
-- [ ] **7. Tự cập nhật** — sau khi phát hành bản mới, mở bản cũ (ZIP release, không phải dev build): nút `Cập nhật v<mới>` hiện ở topbar; bấm thì app đóng, thay file và mở lại đúng version mới
+- [ ] **7. Tự cập nhật & đa nền tảng** — Windows (ZIP release): bấm `Cập nhật v<mới>` đóng app, thay file và mở lại đúng version mới. macOS Universal (`.dmg`): `lipo -verify_arch arm64 x86_64`, `mesh-opt-cli --help` & `arch -x86_64` chạy được, bấm `Tải bản v<mới>` mở `giaiphapsangtao.com/studio/mesh-optimizer` mà không thoát app, kéo vào Applications + `xattr -cr "/Applications/ALPHA Mesh Optimizer.app"` mở sạch.
 
 ## Sau khi test
 - [ ] Không có panic Rust hoặc lỗi uncaught JS trên GUI / CLI stderr
-- [ ] Nếu phát hành lên B2 CDN, kiểm tra `version.json` và link `.zip` trả `HTTP/2 200` khớp `size`
+- [ ] Nếu phát hành lên B2 CDN, kiểm tra `version.json` và link `.zip` / `.dmg` / `.tar.gz` trả `HTTP/2 200` khớp `size`
 - [ ] Vấn đề còn tồn đọng cập nhật vào `.claude/PROJECT_SUMMARY.md` (§7); bẫy im lặng mới ghi ở dạng nguyên tắc vào `.claude/IMPORTANT_FIXED_BUGS.md`

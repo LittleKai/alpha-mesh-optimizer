@@ -1,6 +1,6 @@
 # PROJECT SUMMARY — ALPHA Mesh Optimizer
 
-**Last Updated:** 2026-12-03 · **Session:** 7 · **Setup baseline:** 2026-11-27 · **applied:** 2026-11-28 · **mode:** upgrade
+**Last Updated:** 2026-12-03 · **Session:** 8 · **Setup baseline:** 2026-11-27 · **applied:** 2026-11-28 · **mode:** upgrade
 
 > File này phản ánh **trạng thái hiện tại**. Không dùng làm changelog hay bug-fix log — lỗi im lặng ghi vào `.claude/IMPORTANT_FIXED_BUGS.md`; lỗi vặt không ghi đâu cả.
 
@@ -10,8 +10,8 @@
 
 ## 1. Tổng quan
 
-- **Loại:** Windows Desktop App (Tauri v2) + Native Headless CLI (`mesh-opt-cli.exe`).
-- **Artifact bàn giao:** `target/release/alpha-mesh-optimizer.exe`, `target/release/mesh-opt-cli.exe`, gói `build/release/alpha-mesh-optimizer-windows-v<version>.zip` và `mesh-optimizer-app/version.json` trên B2 CDN.
+- **Loại:** Desktop App (Tauri v2, Windows x64 + macOS Universal) + Native Headless CLI (`mesh-opt-cli`).
+- **Artifact bàn giao:** Windows portable ZIP (`alpha-mesh-optimizer-windows-v<ver>.zip`), macOS Universal `.dmg` + CLI tarball (`alpha-mesh-optimizer-macos-v<ver>.dmg`, `alpha-mesh-optimizer-macos-cli-v<ver>.tar.gz`), và `mesh-optimizer-app/version.json` trên B2 CDN.
 - **Bằng chứng "xong":** `cargo test --workspace`, `cargo clippy --workspace --all-targets -- -D warnings`, `npm run build` pass + roundtrip `scripts/verify-led-studio-roundtrip.mjs` + kiểm tra artifact `.exe`/`.zip` hoặc HTTP 200 CDN khi release.
 - **Tech stack:** Rust (`mesh-opt-core`, `mesh-opt-cli`, Tauri v2), C bridge (`ufbx`), TypeScript + Vite (`src/`), PowerShell (`build-and-release`) · **Package manager:** `cargo` + `npm` · **Phân phối:** Backblaze B2 (`mesh-optimizer-app/`).
 
@@ -19,13 +19,13 @@
 
 | Hạng mục | Trạng thái | File liên quan | Ghi chú |
 |---|---|---|---|
-| Core Ingest (GLB/glTF/FBX/OBJ/.ledstudio) | ✅ | `crates/mesh-opt-core/src/{ingest/*,ledstudio.rs}` | Đọc `EXT_meshopt_compression`, `ufbx` streaming + `memory_limit_bytes`, giải mã/đóng gói `.ledstudio` (`plain`/`gzip`/`LUMIPAK1`/`LUMIENC1`), reject `.skp`/`.dae` |
-| Analyze & LED Protection | ✅ | `crates/mesh-opt-core/src/{analyze,ledstudio}.rs` | Đếm tris/area/hotspots theo m², khóa anim/skin, `<24` tris, LED/panel phẳng + `project_led_ref` từ `.ledstudio`; gợi ý tỷ lệ + gộp mesh |
-| Weld, Simplify & Meshopt Encode | ✅ | `crates/mesh-opt-core/src/{weld,merge,meshopt_facade,ledstudio}.rs` | QEM có kiểm biên, `merge_static_by_material`, encode v0/v1 đa luồng; tối ưu nhân vật rigged (`customCharacters18`, tùy chọn mặc định tắt) |
-| WebP Textures & GLB/.ledstudio Writer | ✅ | `crates/mesh-opt-core/src/{texture,glb_writer,pipeline,ledstudio}.rs` | Dedupe & resize texture WebP, ép cap `64 MiB/view` & `256 MiB/GLB`, tái đóng gói `.ledstudio` giữ nguyên show/media hoặc xuất `.glb` lẻ |
-| CLI & Tauri Desktop UI | ✅ | `crates/mesh-opt-cli/src/main.rs`, `src-tauri/src/lib.rs`, `src/{main,theme}.ts` | Song ngữ VI/EN, theme Sáng/Tối/System, mở khóa AES-256 `.ledstudio`, `--optimize-characters`, `--merge-static`, `CancelToken` |
-| Build & Release B2 Skill | ✅ | `.agents/skills/build-and-release/scripts/{build,release,upload-b2}.ps1` | Build ZIP portable (`v1.2.0`), upload B2 `mesh-optimizer-app/` giữ 3 bản mới nhất |
-| Self-update GUI | ✅ | `src-tauri/src/{updater.rs,update.ps1}` | `check_update` lúc boot, `install_update` tải + kiểm `size`/`sha256` qua PowerShell, thay file sau khi app thoát |
+| Core Ingest (GLB/glTF/FBX/OBJ/.ledstudio) | ✅ | `crates/mesh-opt-core/src/{ingest/*,ledstudio.rs}` | `EXT_meshopt_compression`, `ufbx` streaming + `memory_limit_bytes`, `.ledstudio` (`plain`/`gzip`/`LUMIPAK1`/`LUMIENC1`), reject `.skp`/`.dae` |
+| Analyze & LED Protection | ✅ | `crates/mesh-opt-core/src/{analyze,ledstudio}.rs` | Tris/m² hotspots, khóa anim/skin, `<24` tris, LED/panel phẳng + `project_led_ref`; gợi ý tỷ lệ + gộp mesh |
+| Weld, Simplify & Meshopt Encode | ✅ | `crates/mesh-opt-core/src/{weld,merge,meshopt_facade,ledstudio}.rs` | QEM kiểm biên, `merge_static_by_material`, encode v0/v1 đa luồng; tối ưu `customCharacters18` (mặc định tắt) |
+| WebP Textures & GLB/.ledstudio Writer | ✅ | `crates/mesh-opt-core/src/{texture,glb_writer,pipeline,ledstudio}.rs` | Dedupe WebP, cap `64 MiB/view` & `256 MiB/GLB`, tái đóng gói `.ledstudio` giữ show/media hoặc xuất `.glb` |
+| CLI & Tauri Desktop UI | ✅ | `crates/mesh-opt-cli/src/main.rs`, `src-tauri/src/lib.rs`, `src/{main,theme}.ts` | VI/EN, Light/Dark/System, AES-256 `.ledstudio`, `--optimize-characters`, `--merge-static`, `CancelToken` |
+| Build & Release B2 Skill + CI | ✅ | `.github/workflows/{ci,release}.yml`, `upload-b2.ps1` | CI (`windows-latest` + `macos-latest`); tag `v*.*.*` build Win ZIP + macOS Universal `.dmg`/CLI, GitHub Release & B2 (keep 3) |
+| Update Checker & Self-update | ✅ | `src-tauri/src/{updater.rs,update.ps1,lib.rs}` | `check_update` (`powershell` Win / `curl` macOS); `install_update` tự cập nhật `sha256` (Win) hoặc mở trang tải (macOS) |
 
 ## 3. Giả định đang giữ
 
@@ -86,4 +86,5 @@ flowchart LR
 - Chưa có mục mở.
 
 ### 🟢 Thấp
-- [ ] Bộ cài NSIS/MSI: mới phát hành Portable ZIP vì máy build chưa cấu hình `makensis`/`candle`.
+- [ ] Bộ cài NSIS/MSI: mới phát hành Portable ZIP trên Windows vì máy build chưa cấu hình `makensis`/`candle`.
+- [ ] Ký Apple Developer + notarization cho macOS `.dmg` (hiện dùng ad-hoc `signingIdentity: "-"` kèm hướng dẫn `xattr -cr`).

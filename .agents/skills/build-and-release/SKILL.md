@@ -5,13 +5,14 @@ description: Use when building, packaging, or releasing ALPHA Mesh Optimizer (Ta
 
 # Build & Release Skill — ALPHA Mesh Optimizer
 
-Build, verify, package, and publish **ALPHA Mesh Optimizer** (`tools/alpha-mesh-optimizer`) for Windows (`alpha-mesh-optimizer.exe` GUI + `mesh-opt-cli.exe` batch CLI).
+Build, verify, package, and publish **ALPHA Mesh Optimizer** (`tools/alpha-mesh-optimizer`) for Windows (`alpha-mesh-optimizer.exe` GUI + `mesh-opt-cli.exe` batch CLI) locally, or for **Windows x64 + macOS Universal** via GitHub Actions.
 
 ## Build Targets
 
 | Target | Output Artifact | Channel |
 |---|---|---|
-| `windows` *(default)* | `build/release/alpha-mesh-optimizer-windows-v<version>.zip` (`alpha-mesh-optimizer.exe` + `mesh-opt-cli.exe` + `THIRD_PARTY_NOTICES.md` + `README-QUICKSTART.txt`) | Backblaze B2 (`mesh-optimizer-app/releases/`) + optional GitHub Release |
+| `windows` *(default)* | `build/release/alpha-mesh-optimizer-windows-v<version>.zip` (`alpha-mesh-optimizer.exe` + `mesh-opt-cli.exe` + `THIRD_PARTY_NOTICES.md` + `README-QUICKSTART.txt`) | Backblaze B2 (`mesh-optimizer-app/releases/`) + GitHub Release |
+| `macos` *(GitHub Actions `macos-latest`)* | `alpha-mesh-optimizer-macos-v<version>.dmg` + `alpha-mesh-optimizer-macos-cli-v<version>.tar.gz` (Universal `arm64` + `x86_64`) | Backblaze B2 (`mesh-optimizer-app/releases/`) + GitHub Release |
 | `installer` | Same Windows ZIP + NSIS `.exe` / WiX `.msi` setup if installer toolchain (`makensis` / `candle`) is installed | Backblaze B2 + optional GitHub Release |
 | `cli` | Release check + `target/release/mesh-opt-cli.exe` verification only | Local target verification |
 
@@ -69,6 +70,16 @@ powershell -NoProfile -ExecutionPolicy Bypass `
   -ReleaseNotes "Hotfix release" `
   -KeepVersions 3
 ```
+
+## Automated Multi-OS Release (GitHub Actions: Windows + macOS Universal)
+
+- Workflows: `.github/workflows/ci.yml` (`push` / PR on `windows-latest` + `macos-latest`) and `.github/workflows/release.yml` (tag `v*.*.*` or `workflow_dispatch`).
+- Required repository secrets on `LittleKai/alpha-mesh-optimizer`: `B2_ACCESS_KEY_ID`, `B2_SECRET_ACCESS_KEY`.
+- **Flow:**
+  1. Bump `Cargo.toml`, `Cargo.lock`, `package.json`, and `src-tauri/tauri.conf.json` to `X.Y.Z` (e.g. run `build.ps1 -Version "X.Y.Z" -Targets "cli"` or update manifests + `cargo check`), commit, and push `main`.
+  2. Create and push tag `vX.Y.Z` (`git tag vX.Y.Z && git push origin vX.Y.Z`).
+  3. `release.yml` verifies manifest version parity -> builds Windows x64 ZIP + macOS Universal `.dmg` & CLI `.tar.gz` -> publishes GitHub Release -> runs `upload-b2.ps1` on `windows-latest` (skipped automatically for prerelease tags containing `-` or `skip_b2=true`).
+- **macOS Gatekeeper note:** Builds without Apple Developer ID use ad-hoc signing (`signingIdentity: "-"`). macOS users run `xattr -cr "/Applications/ALPHA Mesh Optimizer.app"` once in Terminal if Gatekeeper warns.
 
 ## Storage & Retention on Backblaze B2
 

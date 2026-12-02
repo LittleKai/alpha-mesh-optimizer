@@ -110,7 +110,10 @@ if (-not (Test-Path $ReleaseDir)) {
     exit 1
 }
 
-$Files = Get-ChildItem $ReleaseDir -File
+$AllowedExt = @(".zip", ".dmg", ".gz", ".exe", ".msi")
+$Files = @(Get-ChildItem $ReleaseDir -File | Where-Object {
+    -not $_.Name.StartsWith(".") -and ($AllowedExt -contains $_.Extension.ToLowerInvariant())
+})
 if ($Files.Count -eq 0) {
     Write-Err "No release artifacts found in $ReleaseDir"
     exit 1
@@ -190,8 +193,10 @@ $AssetsList = @()
 
 foreach ($f in $Files) {
     $RemoteKey = "$AppPrefix/releases/$($f.Name)"
-    $MimeType = switch ($f.Extension.ToLower()) {
+    $MimeType = switch ($f.Extension.ToLowerInvariant()) {
         ".zip" { "application/zip" }
+        ".dmg" { "application/x-apple-diskimage" }
+        ".gz"  { "application/gzip" }
         ".exe" { "application/vnd.microsoft.portable-executable" }
         ".msi" { "application/x-msi" }
         default { "application/octet-stream" }
@@ -243,7 +248,7 @@ try {
     if ($AllFiles -and $AllFiles.Count -gt 0) {
         $VersionGroups = @{}
         foreach ($bf in $AllFiles) {
-            if ($bf.fileName -match '-v(\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?)\.') {
+            if ($bf.fileName -match '-v(\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+?)?)\.(?:tar\.gz|zip|dmg|exe|msi)$') {
                 $ver = $Matches[1]
                 if (-not $VersionGroups.ContainsKey($ver)) { $VersionGroups[$ver] = @() }
                 $VersionGroups[$ver] += $bf
