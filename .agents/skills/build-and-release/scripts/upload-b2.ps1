@@ -29,6 +29,8 @@ param(
 
     [string]$ReleaseNotes = "",
 
+    [string]$ReleaseNotesFile = "",
+
     [string]$HtmlUrl = "",
 
     [int]$KeepVersions = 3
@@ -213,6 +215,10 @@ foreach ($f in $Files) {
         content_type         = $MimeType
         sha256               = $Sha256
     }
+}
+
+if (-not $ReleaseNotes -and $ReleaseNotesFile -and (Test-Path -LiteralPath $ReleaseNotesFile)) {
+    $ReleaseNotes = [System.IO.File]::ReadAllText($ReleaseNotesFile, (New-Object System.Text.UTF8Encoding($false)))
 }
 
 $PublishedAt = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")

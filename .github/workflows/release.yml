@@ -203,9 +203,13 @@ jobs:
             target/x86_64-apple-darwin/release/mesh-opt-cli \
             -output target/release/mesh-opt-cli
           chmod +x target/release/mesh-opt-cli
-          lipo -verify_arch arm64 x86_64 target/release/mesh-opt-cli
+          lipo target/release/mesh-opt-cli -verify_arch arm64 x86_64
           ./target/release/mesh-opt-cli --help >/dev/null
-          arch -x86_64 ./target/release/mesh-opt-cli --help >/dev/null
+          if arch -x86_64 /usr/bin/true 2>/dev/null; then
+            arch -x86_64 ./target/release/mesh-opt-cli --help >/dev/null
+          else
+            echo "Rosetta unavailable on runner; arm64+x86_64 Mach-O slices already verified by lipo"
+          fi
 
       - name: Build universal macOS .dmg bundle
         run: |
@@ -231,12 +235,12 @@ jobs:
           fi
           cp "${dmgs[0]}" "build/release/alpha-mesh-optimizer-macos-v${RELEASE_VERSION}.dmg"
 
-          app_bin="target/universal-apple-darwin/release/bundle/macos/ALPHA Mesh Optimizer.app/Contents/MacOS/alpha-mesh-optimizer"
-          if [ ! -f "$app_bin" ]; then
-            echo "Missing app binary at $app_bin"
+          app_bins=(target/universal-apple-darwin/release/bundle/macos/*.app/Contents/MacOS/*)
+          if [ "${#app_bins[@]}" -lt 1 ]; then
+            echo "Missing bundled macOS app binary"
             exit 1
           fi
-          lipo -verify_arch arm64 x86_64 "$app_bin"
+          lipo "${app_bins[0]}" -verify_arch arm64 x86_64
 
           stage="build/macos-cli-stage"
           rm -rf "$stage"
@@ -339,9 +343,11 @@ jobs:
             "build/release/alpha-mesh-optimizer-macos-v$env:RELEASE_VERSION.dmg",
             "build/release/alpha-mesh-optimizer-macos-cli-v$env:RELEASE_VERSION.tar.gz"
           )
-          $exists = $true
-          & gh release view "$env:RELEASE_TAG" *> $null
-          if ($LASTEXITCODE -ne 0) { $exists = $false }
+          $prevEap = $ErrorActionPreference
+          $ErrorActionPreference = "Continue"
+          & gh release view "$env:RELEASE_TAG" 2>$null | Out-Null
+          $exists = ($LASTEXITCODE -eq 0)
+          $ErrorActionPreference = $prevEap
 
           if (-not $exists) {
             $ghArgs = @(
@@ -379,13 +385,9 @@ jobs:
           if (-not $env:B2_ACCESS_KEY_ID -or -not $env:B2_SECRET_ACCESS_KEY) {
             throw "Missing B2_ACCESS_KEY_ID or B2_SECRET_ACCESS_KEY repository secret."
           }
-          $notes = ""
-          if ($env:NOTES_FILE -and (Test-Path $env:NOTES_FILE)) {
-            $notes = [System.IO.File]::ReadAllText($env:NOTES_FILE, (New-Object System.Text.UTF8Encoding($false)))
-          }
           powershell -NoProfile -ExecutionPolicy Bypass -File .agents/skills/build-and-release/scripts/upload-b2.ps1 `
             -Version "$env:RELEASE_VERSION" `
-            -ReleaseNotes "$notes" `
+            -ReleaseNotesFile "$env:NOTES_FILE" `
             -HtmlUrl "$env:RELEASE_URL" `
             -KeepVersions 3
           if ($LASTEXITCODE) { exit $LASTEXITCODE }

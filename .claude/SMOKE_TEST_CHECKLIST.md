@@ -13,7 +13,7 @@ Chạy trên **artifact đã build** (`alpha-mesh-optimizer.exe`, `mesh-opt-cli.
 - [ ] **4. Analyze model > 80 MB & khóa bảo vệ LED** — mở file `.fbx` / `.glb` nặng, xác nhận danh sách hotspot, auto-lock LED/Planar/Anim hoạt động và nút tìm/khóa/mở khóa phản hồi đúng
 - [ ] **5. Tối ưu & tương thích LumiStage WebGL2** — xuất `.glb` từ preset `50%` + `WebP <= 2048px`, kiểm tra file dưới `256 MiB`, mở thử vào LumiStage (`Import GLB`) dựng đủ mesh và đúng UV màn LED
 - [ ] **6. Hủy tác vụ & hoàn tác sạch** — bấm `Hủy` giữa quá trình tối ưu: worker giải phóng lock, UI trở về trạng thái chọn file, không để lại file `.glb` dở dang đè lên input gốc
-- [ ] **7. Tự cập nhật & đa nền tảng** — Windows (ZIP release): bấm `Cập nhật v<mới>` đóng app, thay file và mở lại đúng version mới. macOS Universal (`.dmg`): `lipo -verify_arch arm64 x86_64`, `mesh-opt-cli --help` & `arch -x86_64` chạy được, bấm `Tải bản v<mới>` mở `giaiphapsangtao.com/studio/mesh-optimizer` mà không thoát app, kéo vào Applications + `xattr -cr "/Applications/ALPHA Mesh Optimizer.app"` mở sạch.
+- [ ] **7. Tự cập nhật & đa nền tảng** — Windows (ZIP release): bấm `Cập nhật v<mới>` đóng app, thay file và mở lại đúng version mới. macOS Universal (`.dmg`): `lipo <binary> -verify_arch arm64 x86_64`, `mesh-opt-cli --help` & `arch -x86_64` chạy được, bấm `Tải bản v<mới>` mở `giaiphapsangtao.com/studio/mesh-optimizer` mà không thoát app, kéo vào Applications + `xattr -cr "/Applications/ALPHA Mesh Optimizer.app"` mở sạch.
 
 ## Sau khi test
 - [ ] Không có panic Rust hoặc lỗi uncaught JS trên GUI / CLI stderr
