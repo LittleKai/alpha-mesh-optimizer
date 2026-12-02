@@ -211,12 +211,15 @@ ALPHA Mesh Optimizer v$SemVer — Portable Windows Package
 
 1. GUI Desktop App:
    Run 'alpha-mesh-optimizer.exe' (requires Windows 10/11 64-bit + Microsoft Edge WebView2 Runtime).
-   Drag & drop '.glb', '.gltf', '.fbx', or '.obj' files (80 MB - 2+ GB) to analyze & optimize
-   with LED Screen UV protection and export compressed '.glb' (EXT_meshopt_compression + WebP)
+   Drag & drop '.glb', '.gltf', '.fbx', '.obj', or '.ledstudio' project files (plain, gzip, LUMIPAK1,
+   or AES-256-GCM LUMIENC1 with local unlock) to analyze & optimize with LED Screen UV + project_led_ref
+   protection and export compressed '.glb' (EXT_meshopt_compression + WebP) or repacked '.ledstudio'
    compatible with ALPHA Creative LED Studio (LumiStage).
 
 2. Batch CLI:
    mesh-opt-cli.exe optimize <input.fbx|.glb|.gltf|.obj> -o <output.glb> --ratio 0.5 --max-tex 2048
+   mesh-opt-cli.exe optimize <project.ledstudio> -o <project-optimized.ledstudio> --ratio 0.5 [--optimize-characters]
+   (For encrypted .ledstudio files, set LEDSTUDIO_PASSWORD in environment or pass --password)
 
 3. Download & Documentation:
    https://giaiphapsangtao.com/studio/mesh-optimizer

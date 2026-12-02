@@ -24,7 +24,7 @@
 | Weld, Simplify & Meshopt Encode | ✅ | `crates/mesh-opt-core/src/{weld,merge,meshopt_facade,ledstudio}.rs` | QEM có kiểm biên, `merge_static_by_material`, encode v0/v1 đa luồng; tối ưu nhân vật rigged (`customCharacters18`, tùy chọn mặc định tắt) |
 | WebP Textures & GLB/.ledstudio Writer | ✅ | `crates/mesh-opt-core/src/{texture,glb_writer,pipeline,ledstudio}.rs` | Dedupe & resize texture WebP, ép cap `64 MiB/view` & `256 MiB/GLB`, tái đóng gói `.ledstudio` giữ nguyên show/media hoặc xuất `.glb` lẻ |
 | CLI & Tauri Desktop UI | ✅ | `crates/mesh-opt-cli/src/main.rs`, `src-tauri/src/lib.rs`, `src/{main,theme}.ts` | Song ngữ VI/EN, theme Sáng/Tối/System, mở khóa AES-256 `.ledstudio`, `--optimize-characters`, `--merge-static`, `CancelToken` |
-| Build & Release B2 Skill | ✅ | `.agents/skills/build-and-release/scripts/{build,release,upload-b2}.ps1` | Build ZIP portable (`v1.1.2`), upload B2 `mesh-optimizer-app/` giữ 3 bản mới nhất |
+| Build & Release B2 Skill | ✅ | `.agents/skills/build-and-release/scripts/{build,release,upload-b2}.ps1` | Build ZIP portable (`v1.2.0`), upload B2 `mesh-optimizer-app/` giữ 3 bản mới nhất |
 | Self-update GUI | ✅ | `src-tauri/src/{updater.rs,update.ps1}` | `check_update` lúc boot, `install_update` tải + kiểm `size`/`sha256` qua PowerShell, thay file sau khi app thoát |
 
 ## 3. Giả định đang giữ
