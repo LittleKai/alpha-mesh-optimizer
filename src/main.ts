@@ -139,7 +139,6 @@ function esc(value: unknown): string {
 }
 
 const ICONS = {
-  brandCube: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 2.5L20 7v10l-8 4.5L4 17V7l8-4.5Z"/><path d="M12 2.5v19M4 7l8 4.5L20 7M4 17l8-5.5L20 17"/><circle cx="12" cy="2.5" r="1.2" fill="currentColor"/><circle cx="20" cy="7" r="1.2" fill="currentColor"/><circle cx="20" cy="17" r="1.2" fill="currentColor"/><circle cx="12" cy="21.5" r="1.2" fill="currentColor"/><circle cx="4" cy="17" r="1.2" fill="currentColor"/><circle cx="4" cy="7" r="1.2" fill="currentColor"/></svg>`,
   sun: `<svg class="icon icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2.5M12 19.5V22M4.93 4.93l1.77 1.77M17.3 17.3l1.77 1.77M2 12h2.5M19.5 12H22M4.93 19.07l1.77-1.77M17.3 6.7l1.77-1.77"/></svg>`,
   moon: `<svg class="icon icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20.4 14.5A8.5 8.5 0 0 1 9.5 3.6a8.5 8.5 0 1 0 10.9 10.9Z"/></svg>`,
   monitor: `<svg class="icon icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8M12 16v4"/></svg>`,
@@ -513,7 +512,7 @@ function render() {
   app.innerHTML = `
     <header class="topbar">
       <div class="brand">
-        <div class="brand-mark">${ICONS.brandCube}</div>
+        <div class="brand-mark"><img src="./mesh-optimizer-logo.webp" alt="ALPHA Mesh Optimizer" width="38" height="38" /></div>
         <div>
           <div class="brand-title-row">
             <h1>ALPHA Mesh Optimizer</h1>
