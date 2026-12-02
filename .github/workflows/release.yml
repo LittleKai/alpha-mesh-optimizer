@@ -235,12 +235,12 @@ jobs:
           fi
           cp "${dmgs[0]}" "build/release/alpha-mesh-optimizer-macos-v${RELEASE_VERSION}.dmg"
 
-          app_bins=(target/universal-apple-darwin/release/bundle/macos/*.app/Contents/MacOS/*)
-          if [ "${#app_bins[@]}" -lt 1 ]; then
-            echo "Missing bundled macOS app binary"
+          app_bin="target/universal-apple-darwin/release/alpha-mesh-optimizer"
+          if [ ! -f "$app_bin" ]; then
+            echo "Missing universal app binary at $app_bin"
             exit 1
           fi
-          lipo "${app_bins[0]}" -verify_arch arm64 x86_64
+          lipo "$app_bin" -verify_arch arm64 x86_64
 
           stage="build/macos-cli-stage"
           rm -rf "$stage"
