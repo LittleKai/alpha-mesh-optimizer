@@ -248,7 +248,7 @@ jobs:
       - name: Build universal macOS .dmg bundle
         run: |
           attempt=1
-          until npx tauri build --target universal-apple-darwin --bundles dmg --config src-tauri/tauri.macos-ffmpeg.conf.json; do
+          until npx tauri build --target universal-apple-darwin --bundles app,dmg --config src-tauri/tauri.macos-ffmpeg.conf.json; do
             if [ "$attempt" -ge 2 ]; then
               echo "npx tauri build failed after retry"
               exit 1
@@ -279,6 +279,7 @@ jobs:
           app_res="target/universal-apple-darwin/release/bundle/macos/ALPHA Mesh Optimizer.app/Contents/Resources/binaries"
           lipo "$app_res/ffmpeg" -verify_arch arm64 x86_64
           lipo "$app_res/ffprobe" -verify_arch arm64 x86_64
+          test -f "$app_res/LICENSE.txt"
           "$app_res/ffmpeg" -hide_banner -version >/dev/null
           "$app_res/ffprobe" -hide_banner -version >/dev/null
 
