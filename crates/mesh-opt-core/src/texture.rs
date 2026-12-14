@@ -4,7 +4,8 @@ use crate::types::{
 };
 use fast_image_resize::images::Image as FirImage;
 use fast_image_resize::{FilterType, PixelType, ResizeAlg, ResizeOptions, Resizer};
-use image::{ImageFormat, ImageReader};
+use image::codecs::jpeg::JpegEncoder;
+use image::{ColorType, ImageEncoder, ImageFormat, ImageReader};
 use std::collections::HashMap;
 use std::io::Cursor;
 
@@ -28,6 +29,31 @@ pub fn process_textures<F>(
     max_tex_size: u32,
     webp_quality: f32,
     strip_textures: bool,
+    cancel: &CancelToken,
+    on_progress: F,
+) -> Result<Vec<Option<EncodedTexture>>, OptError>
+where
+    F: FnMut(usize, usize),
+{
+    process_textures_with_format(
+        textures,
+        max_tex_size,
+        webp_quality,
+        strip_textures,
+        true,
+        cancel,
+        on_progress,
+    )
+}
+
+/// Processes textures either as `EXT_texture_webp` (`use_webp = true`) or standard glTF 2.0 core
+/// `image/jpeg` (opaque) / `image/png` (alpha) (`use_webp = false`) for universal DCC compatibility.
+pub fn process_textures_with_format<F>(
+    textures: &[TexturePayload],
+    max_tex_size: u32,
+    webp_quality: f32,
+    strip_textures: bool,
+    use_webp: bool,
     cancel: &CancelToken,
     mut on_progress: F,
 ) -> Result<Vec<Option<EncodedTexture>>, OptError>
@@ -61,13 +87,13 @@ where
             .map_err(|e| OptError::TextureSafety(format!("Texture '{}' header error: {e}", tex.name)))?;
         validate_dimensions(orig_w, orig_h)?;
 
-        // Keep original bytes untouched when Keep mode is active and format is glTF-native/WebP
+        // Keep original bytes untouched when Keep mode is active and format matches target profile
         if max_tex_size == 0 {
             if let Some(fmt) = detected_fmt {
                 let (mime, is_webp) = match fmt {
                     ImageFormat::Png => (Some("image/png"), false),
                     ImageFormat::Jpeg => (Some("image/jpeg"), false),
-                    ImageFormat::WebP => (Some("image/webp"), true),
+                    ImageFormat::WebP if use_webp => (Some("image/webp"), true),
                     _ => (None, false),
                 };
                 if let Some(mime_str) = mime {
@@ -114,13 +140,49 @@ where
                 (src_w, src_h, rgba.into_raw())
             };
 
-        let webp_mem = webp::Encoder::from_rgba(&final_rgba, dst_w, dst_h).encode(quality_pct);
-        let encoded = EncodedTexture {
-            bytes: webp_mem.to_vec(),
-            mime_type: "image/webp".to_string(),
-            is_webp: true,
-            width: dst_w,
-            height: dst_h,
+        let encoded = if use_webp {
+            let webp_mem = webp::Encoder::from_rgba(&final_rgba, dst_w, dst_h).encode(quality_pct);
+            EncodedTexture {
+                bytes: webp_mem.to_vec(),
+                mime_type: "image/webp".to_string(),
+                is_webp: true,
+                width: dst_w,
+                height: dst_h,
+            }
+        } else {
+            let has_alpha = final_rgba.as_chunks::<4>().0.iter().any(|px| px[3] < 255);
+            if has_alpha {
+                let mut png_bytes = Vec::new();
+                let img = image::RgbaImage::from_raw(dst_w, dst_h, final_rgba).ok_or_else(|| {
+                    OptError::TextureSafety("Failed to construct RGBA buffer for PNG encode.".to_string())
+                })?;
+                img.write_to(&mut Cursor::new(&mut png_bytes), ImageFormat::Png)
+                    .map_err(|e| OptError::TextureSafety(format!("PNG encode error: {e}")))?;
+                EncodedTexture {
+                    bytes: png_bytes,
+                    mime_type: "image/png".to_string(),
+                    is_webp: false,
+                    width: dst_w,
+                    height: dst_h,
+                }
+            } else {
+                let mut rgb = Vec::with_capacity((dst_w as usize) * (dst_h as usize) * 3);
+                for px in final_rgba.as_chunks::<4>().0 {
+                    rgb.extend_from_slice(&px[0..3]);
+                }
+                let mut jpg_bytes = Vec::new();
+                let jpeg_q = (quality_pct as u8).clamp(40, 95);
+                JpegEncoder::new_with_quality(&mut jpg_bytes, jpeg_q)
+                    .write_image(&rgb, dst_w, dst_h, ColorType::Rgb8.into())
+                    .map_err(|e| OptError::TextureSafety(format!("JPEG encode error: {e}")))?;
+                EncodedTexture {
+                    bytes: jpg_bytes,
+                    mime_type: "image/jpeg".to_string(),
+                    is_webp: false,
+                    width: dst_w,
+                    height: dst_h,
+                }
+            }
         };
         cache.insert(tex.content_hash, encoded.clone());
         out.push(Some(encoded));

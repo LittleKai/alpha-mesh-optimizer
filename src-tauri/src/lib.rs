@@ -93,6 +93,8 @@ pub struct OptimizeRequest {
     pub merge_static_by_material: bool,
     #[serde(default = "default_true_ipc")]
     pub fit_web_budget: bool,
+    #[serde(default)]
+    pub export_compat: mesh_opt_core::types::ExportCompatMode,
     pub locked_meshes: Vec<usize>,
     pub memory_limit_mb: Option<usize>,
     #[serde(default)]
@@ -117,6 +119,7 @@ impl std::fmt::Debug for OptimizeRequest {
             .field("strip_textures", &self.strip_textures)
             .field("merge_static_by_material", &self.merge_static_by_material)
             .field("fit_web_budget", &self.fit_web_budget)
+            .field("export_compat", &self.export_compat)
             .field("locked_meshes", &self.locked_meshes)
             .field("memory_limit_mb", &self.memory_limit_mb)
             .field("password", &self.password.as_ref().map(|_| "<redacted>"))
@@ -212,6 +215,7 @@ async fn optimize_stage(
         use_auto_locks: false, // UI passes explicit final lock set
         merge_static_by_material: req.merge_static_by_material,
         fit_web_budget: req.fit_web_budget,
+        export_compat: req.export_compat,
         locked_meshes: req.locked_meshes.into_iter().collect::<HashSet<_>>(),
         memory_limit_bytes: mem_bytes,
         password: req.password,

@@ -9,6 +9,10 @@ pub const MAX_MESHOPT_TOTAL_BYTES: usize = 268_435_456; // 256 MiB
 pub const WEB_IMPORT_MAX_TRIS: usize = 1_500_000;
 pub const WEB_STAGE_MAX_TRIS: usize = 250_000;
 pub const WEB_STAGE_TARGET_TRIS: usize = 235_000;
+/// Safe ceiling below LumiStage Web's stamped safety limit (`600,000` tris) used when a scene's
+/// irreducible structural geometry floors (e.g. thousands of multi-bar chairs) exceed 250k tris.
+pub const WEB_STAGE_STAMPED_SAFE_TRIS: usize = 575_000;
+pub const WEB_STAGE_STAMPED_TARGET_TRIS: usize = 540_000;
 pub const WEB_STAGE_MAX_MESHES: usize = 250;
 pub const WEB_STAGE_MAX_BYTES: u64 = 30 * 1024 * 1024;
 pub const WEB_STAGE_MAX_TEX_VRAM_BYTES: u64 = 128 * 1024 * 1024;
@@ -200,6 +204,18 @@ pub struct StageScene {
     pub warnings: Vec<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ExportCompatMode {
+    /// Emit Pure glTF 2.0 (Blender + 3D Viewer + Web) when <= 30 MB; auto-switch to Meshopt+WebP if > 30 MB.
+    #[default]
+    Auto,
+    /// Always emit Pure glTF 2.0 (no EXT_meshopt_compression, JPEG/PNG textures) for universal DCC + Web compatibility.
+    Universal,
+    /// Always emit EXT_meshopt_compression + EXT_texture_webp for minimum Web/CDN file size.
+    Meshopt,
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct JobConfig {
@@ -216,6 +232,8 @@ pub struct JobConfig {
     pub merge_static_by_material: bool,
     #[serde(default)]
     pub fit_web_budget: bool,
+    #[serde(default)]
+    pub export_compat: ExportCompatMode,
     pub locked_meshes: HashSet<usize>,
     pub memory_limit_bytes: usize,
     #[serde(default, skip_serializing)]
@@ -239,6 +257,7 @@ impl std::fmt::Debug for JobConfig {
             .field("use_auto_locks", &self.use_auto_locks)
             .field("merge_static_by_material", &self.merge_static_by_material)
             .field("fit_web_budget", &self.fit_web_budget)
+            .field("export_compat", &self.export_compat)
             .field("locked_meshes", &self.locked_meshes)
             .field("memory_limit_bytes", &self.memory_limit_bytes)
             .field("password", &self.password.as_ref().map(|_| "<redacted>"))
@@ -264,6 +283,7 @@ impl Default for JobConfig {
             use_auto_locks: true,
             merge_static_by_material: false,
             fit_web_budget: false,
+            export_compat: ExportCompatMode::Auto,
             locked_meshes: HashSet::new(),
             memory_limit_bytes: 2 * 1024 * 1024 * 1024,
             password: None,
@@ -413,6 +433,8 @@ pub struct OptimizationReport {
     pub decoded_meshopt_bytes: usize,
     #[serde(default)]
     pub passes_run: u32,
+    #[serde(default)]
+    pub used_meshopt: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

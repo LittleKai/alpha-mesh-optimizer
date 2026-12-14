@@ -180,6 +180,7 @@ interface OptimizationReport {
   webBlockingReasons: string[];
   decodedMeshoptBytes: number;
   passesRun: number;
+  usedMeshopt?: boolean;
 }
 
 interface UpdateInfo {
@@ -265,6 +266,7 @@ const state = {
   ratioPct: 50,
   targetError: 0.02,
   texMode: '2048' as '2048' | '1024' | 'keep' | 'strip',
+  exportCompat: 'auto' as 'auto' | 'universal' | 'meshopt',
   mergeStatic: false,
   fitWebBudget: true,
   optimizeCharacters: false,
@@ -645,6 +647,7 @@ async function runOptimize(mode: 'glb' | 'ledstudio' = 'glb') {
         stripTextures,
         mergeStaticByMaterial: state.mergeStatic,
         fitWebBudget: state.fitWebBudget,
+        exportCompat: state.exportCompat,
         lockedMeshes: Array.from(state.lockedMeshes),
         memoryLimitMb: 2048,
         password: state.projectPassword,
@@ -1309,6 +1312,11 @@ function render() {
                     ? `<span>· ${state.result.passesRun} ${esc(t(L, 'vòng hội tụ', 'fit passes'))}</span>`
                     : ''
                 }
+                ${
+                  state.result.outputKind !== 'ledstudio'
+                    ? `<span>· ${esc(state.result.usedMeshopt ? t(L, 'Meshopt Web', 'Meshopt Web') : t(L, 'glTF 2.0 chuẩn (Blender + Web)', 'Pure glTF 2.0 (Blender + Web)'))}</span>`
+                    : ''
+                }
                 <span>· ${state.result.elapsedMs.toLocaleString()} ms</span>
               </div>
               <div class="result-path">${esc(t(L, 'Đầu ra:', 'Output:'))} <code>${esc(state.result.outputPath)}</code> — ${esc(
@@ -1444,10 +1452,19 @@ function render() {
           </div>
 
           <div class="field-group">
-            <label for="texSelect">${esc(t(L, 'Xử lý Texture (EXT_texture_webp)', 'Texture Policy (EXT_texture_webp)'))}</label>
+            <label for="compatSelect">${esc(t(L, 'Tương thích đầu ra GLB', 'GLB Export Compatibility'))}</label>
+            <select id="compatSelect" class="field-select" ${state.busy ? 'disabled' : ''}>
+              <option value="auto" ${state.exportCompat === 'auto' ? 'selected' : ''}>${esc(t(L, 'Tự động — Blender & Web (<= 30 MB chuẩn, > 30 MB nén Meshopt)', 'Auto — Blender & Web (Pure glTF <= 30 MB, Meshopt if > 30 MB)'))}</option>
+              <option value="universal" ${state.exportCompat === 'universal' ? 'selected' : ''}>${esc(t(L, 'Phổ thông — Blender / 3D Viewer / Web (glTF 2.0 chuẩn)', 'Universal — Blender / 3D Viewer / Web (Pure glTF 2.0)'))}</option>
+              <option value="meshopt" ${state.exportCompat === 'meshopt' ? 'selected' : ''}>${esc(t(L, 'Siêu nén Web — LumiStage (EXT_meshopt_compression + WebP)', 'Web Compact — LumiStage (EXT_meshopt_compression + WebP)'))}</option>
+            </select>
+          </div>
+
+          <div class="field-group">
+            <label for="texSelect">${esc(t(L, 'Xử lý Texture', 'Texture Policy'))}</label>
             <select id="texSelect" class="field-select" ${state.busy ? 'disabled' : ''}>
-              <option value="2048" ${state.texMode === '2048' ? 'selected' : ''}>${esc(t(L, 'Nén WebP <= 2048px (Khuyến nghị)', 'Encode WebP <= 2048px (Recommended)'))}</option>
-              <option value="1024" ${state.texMode === '1024' ? 'selected' : ''}>${esc(t(L, 'Nén WebP <= 1024px (Siêu nhẹ)', 'Encode WebP <= 1024px (Ultra light)'))}</option>
+              <option value="2048" ${state.texMode === '2048' ? 'selected' : ''}>${esc(t(L, 'Nén <= 2048px (Khuyến nghị)', 'Compress <= 2048px (Recommended)'))}</option>
+              <option value="1024" ${state.texMode === '1024' ? 'selected' : ''}>${esc(t(L, 'Nén <= 1024px (Siêu nhẹ)', 'Compress <= 1024px (Ultra light)'))}</option>
               <option value="keep" ${state.texMode === 'keep' ? 'selected' : ''}>${esc(t(L, 'Giữ nguyên độ phân giải & định dạng gốc', 'Keep original textures'))}</option>
               <option value="strip" ${state.texMode === 'strip' ? 'selected' : ''}>${esc(t(L, 'Loại bỏ toàn bộ texture', 'Strip all textures'))}</option>
             </select>
@@ -1686,6 +1703,11 @@ function wireEvents() {
   const errSelect = document.getElementById('errSelect') as HTMLSelectElement | null;
   errSelect?.addEventListener('change', () => {
     state.targetError = Number(errSelect.value) || 0.02;
+  });
+
+  const compatSelect = document.getElementById('compatSelect') as HTMLSelectElement | null;
+  compatSelect?.addEventListener('change', () => {
+    state.exportCompat = (compatSelect.value as typeof state.exportCompat) || 'auto';
   });
 
   const texSelect = document.getElementById('texSelect') as HTMLSelectElement | null;

@@ -1,7 +1,23 @@
 use crate::types::OptError;
 use meshopt::ffi;
+use std::collections::HashMap;
 use std::mem;
 use std::sync::Once;
+
+/// Matches `meshopt_SimplifyLockBorder` (`1 << 0`) in meshoptimizer v1.0+.
+pub const SIMPLIFY_LOCK_BORDER: u32 = 1 << 0;
+/// Matches `meshopt_SimplifyErrorAbsolute` (`1 << 2`): interpret `target_error` in linear object/world units.
+pub const SIMPLIFY_ERROR_ABSOLUTE: u32 = 1 << 2;
+/// Matches `meshopt_SimplifyPrune` (`1 << 3`): allow pruning microscopic disconnected components (micro-hardware only).
+pub const SIMPLIFY_PRUNE: u32 = 1 << 3;
+/// Matches `meshopt_SimplifyPermissive` (`1 << 5`): allow collapses across flat-shaded normal seams.
+pub const SIMPLIFY_PERMISSIVE: u32 = 1 << 5;
+/// Matches `meshopt_SimplifyVertex_Lock` (`1 << 0`): lock vertex against collapse.
+pub const SIMPLIFY_VERTEX_LOCK: u8 = 1 << 0;
+/// Matches `meshopt_SimplifyVertex_Protect` (`1 << 1`): keep UV seam protected under `SIMPLIFY_PERMISSIVE`.
+pub const SIMPLIFY_VERTEX_PROTECT: u8 = 1 << 1;
+
+const MAX_SLOPPY_TARGET_ERROR: f32 = 0.10;
 
 static MESHOPT_INIT: Once = Once::new();
 
@@ -147,6 +163,280 @@ pub fn optimize_cache_and_fetch(
     Ok((out_pos, out_nrm, out_uv, opt_indices))
 }
 
+/// Computes AABB extents `[dx, dy, dz]` of a vertex position slice.
+pub fn compute_aabb_extents(positions: &[[f32; 3]]) -> [f32; 3] {
+    let mut mn = [f32::INFINITY; 3];
+    let mut mx = [f32::NEG_INFINITY; 3];
+    for p in positions {
+        for k in 0..3 {
+            if p[k].is_finite() {
+                mn[k] = mn[k].min(p[k]);
+                mx[k] = mx[k].max(p[k]);
+            }
+        }
+    }
+    if !mn[0].is_finite() {
+        return [0.0; 3];
+    }
+    [
+        (mx[0] - mn[0]).max(0.0),
+        (mx[1] - mn[1]).max(0.0),
+        (mx[2] - mn[2]).max(0.0),
+    ]
+}
+
+/// Computes AABB extents `[dx, dy, dz]` strictly over in-bounds vertices referenced by `indices`
+/// (falling back to `compute_aabb_extents(positions)` only when `indices` is empty) so unreferenced
+/// vertices in shared glTF `POSITION` accessors never skew extent guards or world-scale error caps.
+pub fn compute_indexed_aabb_extents(positions: &[[f32; 3]], indices: &[u32]) -> [f32; 3] {
+    if indices.is_empty() {
+        return compute_aabb_extents(positions);
+    }
+    let v_len = positions.len();
+    let mut mn = [f32::INFINITY; 3];
+    let mut mx = [f32::NEG_INFINITY; 3];
+    for &idx in indices {
+        let i = idx as usize;
+        if i >= v_len {
+            continue;
+        }
+        let p = positions[i];
+        for k in 0..3 {
+            if p[k].is_finite() {
+                mn[k] = mn[k].min(p[k]);
+                mx[k] = mx[k].max(p[k]);
+            }
+        }
+    }
+    [
+        if mn[0].is_finite() && mx[0].is_finite() { (mx[0] - mn[0]).max(0.0) } else { 0.0 },
+        if mn[1].is_finite() && mx[1].is_finite() { (mx[1] - mn[1]).max(0.0) } else { 0.0 },
+        if mn[2].is_finite() && mx[2].is_finite() { (mx[2] - mn[2]).max(0.0) } else { 0.0 },
+    ]
+}
+
+/// Computes total triangle surface area in local coordinate units squared.
+pub fn compute_surface_area(positions: &[[f32; 3]], indices: &[u32]) -> f64 {
+    let v_len = positions.len();
+    let mut area = 0.0f64;
+    for &[i0, i1, i2] in indices.as_chunks::<3>().0 {
+        let (a, b, c) = (i0 as usize, i1 as usize, i2 as usize);
+        if a >= v_len || b >= v_len || c >= v_len {
+            continue;
+        }
+        let pa = positions[a];
+        let pb = positions[b];
+        let pc = positions[c];
+        let ux = (pb[0] - pa[0]) as f64;
+        let uy = (pb[1] - pa[1]) as f64;
+        let uz = (pb[2] - pa[2]) as f64;
+        let vx = (pc[0] - pa[0]) as f64;
+        let vy = (pc[1] - pa[1]) as f64;
+        let vz = (pc[2] - pa[2]) as f64;
+        let cx = uy * vz - uz * vy;
+        let cy = uz * vx - ux * vz;
+        let cz = ux * vy - uy * vx;
+        let tri_area = 0.5 * (cx * cx + cy * cy + cz * cz).sqrt();
+        if tri_area.is_finite() {
+            area += tri_area;
+        }
+    }
+    area
+}
+
+/// Counts `(total_components, structural_components)` in a mesh by welding co-located vertices
+/// at `1e-4` local tolerance and unioning triangle edges. A component counts as structural when
+/// it has at least `min_component_tris` triangles and world surface area `>= min_component_area_m2`
+/// (separating 3D volumetric bars/tubes from single-triangle soup and tiny fasteners).
+pub fn count_structural_components(
+    positions: &[[f32; 3]],
+    indices: &[u32],
+    world_scale_m: f32,
+    min_component_tris: usize,
+    min_component_area_m2: f64,
+) -> (usize, usize) {
+    let v_len = positions.len();
+    if v_len == 0 || indices.len() < 3 {
+        return (0, 0);
+    }
+    let scale = if world_scale_m.is_finite() && world_scale_m > 0.0 {
+        world_scale_m as f64
+    } else {
+        1.0
+    };
+    let area_scale = scale * scale;
+    let inv_tol = 1e4f64;
+
+    let mut pos_map: HashMap<(i64, i64, i64), usize> = HashMap::with_capacity(v_len);
+    let mut v_remap = vec![0usize; v_len];
+    let mut next_id = 0usize;
+    for (i, p) in positions.iter().enumerate() {
+        let key = (
+            (p[0] as f64 * inv_tol).round() as i64,
+            (p[1] as f64 * inv_tol).round() as i64,
+            (p[2] as f64 * inv_tol).round() as i64,
+        );
+        let id = *pos_map.entry(key).or_insert_with(|| {
+            let cur = next_id;
+            next_id += 1;
+            cur
+        });
+        v_remap[i] = id;
+    }
+
+    let mut parent: Vec<usize> = (0..next_id).collect();
+    fn find(parent: &mut [usize], mut x: usize) -> usize {
+        while parent[x] != x {
+            parent[x] = parent[parent[x]];
+            x = parent[x];
+        }
+        x
+    }
+    fn union(parent: &mut [usize], a: usize, b: usize) {
+        let ra = find(parent, a);
+        let rb = find(parent, b);
+        if ra != rb {
+            parent[ra] = rb;
+        }
+    }
+
+    for &[i0, i1, i2] in indices.as_chunks::<3>().0 {
+        let (a, b, c) = (i0 as usize, i1 as usize, i2 as usize);
+        if a >= v_len || b >= v_len || c >= v_len {
+            continue;
+        }
+        union(&mut parent, v_remap[a], v_remap[b]);
+        union(&mut parent, v_remap[b], v_remap[c]);
+    }
+
+    let mut comp_stats: HashMap<usize, (usize, f64)> = HashMap::new();
+    for &[i0, i1, i2] in indices.as_chunks::<3>().0 {
+        let (a, b, c) = (i0 as usize, i1 as usize, i2 as usize);
+        if a >= v_len || b >= v_len || c >= v_len {
+            continue;
+        }
+        let root = find(&mut parent, v_remap[a]);
+        let pa = positions[a];
+        let pb = positions[b];
+        let pc = positions[c];
+        let ux = (pb[0] - pa[0]) as f64;
+        let uy = (pb[1] - pa[1]) as f64;
+        let uz = (pb[2] - pa[2]) as f64;
+        let vx = (pc[0] - pa[0]) as f64;
+        let vy = (pc[1] - pa[1]) as f64;
+        let vz = (pc[2] - pa[2]) as f64;
+        let cx = uy * vz - uz * vy;
+        let cy = uz * vx - ux * vz;
+        let cz = ux * vy - uy * vx;
+        let tri_area = 0.5 * (cx * cx + cy * cy + cz * cz).sqrt();
+        let entry = comp_stats.entry(root).or_insert((0, 0.0));
+        entry.0 += 1;
+        if tri_area.is_finite() {
+            entry.1 += tri_area * area_scale;
+        }
+    }
+
+    let total = comp_stats.len();
+    let structural = comp_stats
+        .values()
+        .filter(|&&(tris, area_m2)| tris >= min_component_tris && area_m2 >= min_component_area_m2)
+        .count();
+    (total, structural)
+}
+
+/// Guards against cumulative shape collapse against an explicit reference `(ref_extents, ref_area)`
+/// (typically the original un-decimated mesh) so multi-pass simplification cannot silently erode
+/// surface area below `min_area_ratio`.
+pub fn preserves_ref_bounds_and_area(
+    ref_extents: [f32; 3],
+    ref_area: f64,
+    after_pos: &[[f32; 3]],
+    after_idx: &[u32],
+    min_extent_ratio: f32,
+    min_area_ratio: f64,
+) -> bool {
+    let ae = compute_indexed_aabb_extents(after_pos, after_idx);
+    let bmax = ref_extents[0].max(ref_extents[1]).max(ref_extents[2]);
+    if bmax.is_finite() && bmax > 1e-6 {
+        for k in 0..3 {
+            if ref_extents[k] > bmax * 0.10 && ae[k] < ref_extents[k] * min_extent_ratio {
+                return false;
+            }
+        }
+    }
+    if min_area_ratio > 0.0 && ref_area.is_finite() && ref_area > 1e-9 {
+        let aa = compute_surface_area(after_pos, after_idx);
+        if !aa.is_finite() || aa < ref_area * min_area_ratio {
+            return false;
+        }
+    }
+    true
+}
+
+/// Guards against catastrophic shape collapse or interior object deletion during simplification:
+/// verifies every non-trivial AABB axis (`> 10%` of max extent) retains `>= min_extent_ratio`
+/// and total surface area retains `>= min_area_ratio`.
+pub fn preserves_geometry_bounds_and_area(
+    before_pos: &[[f32; 3]],
+    before_idx: &[u32],
+    after_pos: &[[f32; 3]],
+    after_idx: &[u32],
+    min_extent_ratio: f32,
+    min_area_ratio: f64,
+) -> bool {
+    let be = compute_indexed_aabb_extents(before_pos, before_idx);
+    let ba = if min_area_ratio > 0.0 {
+        compute_surface_area(before_pos, before_idx)
+    } else {
+        0.0
+    };
+    preserves_ref_bounds_and_area(be, ba, after_pos, after_idx, min_extent_ratio, min_area_ratio)
+}
+
+/// Builds a per-vertex `vertex_lock` array marking only UV-seam vertices with
+/// `SIMPLIFY_VERTEX_PROTECT` (`1 << 1`), matching `gltfpack::simplifyProtect` so
+/// `SIMPLIFY_PERMISSIVE` can collapse flat-shaded normal corners while preserving texture seams.
+pub fn build_uv_seam_protect_locks(positions: &[[f32; 3]], uvs: &[[f32; 2]]) -> Vec<u8> {
+    let n = positions.len();
+    let mut locks = vec![0u8; n];
+    if n == 0 || uvs.len() != n {
+        return locks;
+    }
+
+    #[inline]
+    fn canon_bits(v: f32) -> u32 {
+        if v == 0.0 { 0.0f32.to_bits() } else { v.to_bits() }
+    }
+
+    let mut pos_uv: HashMap<[u32; 3], ([f32; 2], bool)> = HashMap::with_capacity(n);
+    for i in 0..n {
+        let p = positions[i];
+        let key = [canon_bits(p[0]), canon_bits(p[1]), canon_bits(p[2])];
+        let uv = uvs[i];
+        match pos_uv.get_mut(&key) {
+            None => {
+                pos_uv.insert(key, (uv, false));
+            }
+            Some((first_uv, is_seam)) => {
+                if !*is_seam
+                    && ((uv[0] - first_uv[0]).abs() > 1e-4 || (uv[1] - first_uv[1]).abs() > 1e-4)
+                {
+                    *is_seam = true;
+                }
+            }
+        }
+    }
+
+    for i in 0..n {
+        let p = positions[i];
+        let key = [canon_bits(p[0]), canon_bits(p[1]), canon_bits(p[2])];
+        if pos_uv.get(&key).is_some_and(|(_, is_seam)| *is_seam) {
+            locks[i] = SIMPLIFY_VERTEX_PROTECT;
+        }
+    }
+    locks
+}
+
 /// Checked QEM simplification wrapper (Defect #3 fix: strict bounds assertions + 0xFFFFFFFF remap sentinel).
 #[allow(clippy::too_many_arguments)]
 pub fn simplify_with_attributes_checked(
@@ -158,6 +448,37 @@ pub fn simplify_with_attributes_checked(
     target_index_count: usize,
     target_error: f32,
     lock_border: bool,
+) -> Result<Option<CompactOptimizedMesh>, OptError> {
+    let options = if lock_border { SIMPLIFY_LOCK_BORDER } else { 0 };
+    simplify_with_options_checked(
+        positions,
+        normals,
+        uvs,
+        indices,
+        vertex_lock,
+        target_index_count,
+        target_error,
+        options,
+        true,
+        None,
+    )
+}
+
+/// Checked QEM simplification with explicit `meshopt_Simplify*` bitmask, optional UV protection
+/// (set `protect_uv_seams = true` only for textured materials so box-mapped untextured hardware
+/// does not stall `SIMPLIFY_PERMISSIVE`), and optional `(min_extent_ratio, min_area_ratio)` guard.
+#[allow(clippy::too_many_arguments)]
+pub fn simplify_with_options_checked(
+    positions: &[[f32; 3]],
+    normals: &[[f32; 3]],
+    uvs: &[[f32; 2]],
+    indices: &[u32],
+    vertex_lock: Option<&[u8]>,
+    target_index_count: usize,
+    target_error: f32,
+    options: u32,
+    protect_uv_seams: bool,
+    bounds_guard: Option<(f32, f64)>,
 ) -> Result<Option<CompactOptimizedMesh>, OptError> {
     let v_count = positions.len();
     if v_count == 0 || indices.is_empty() || !indices.len().is_multiple_of(3) {
@@ -184,9 +505,17 @@ pub fn simplify_with_attributes_checked(
         ));
     }
 
-    // Interleaved attributes [nx, ny, nz, u, v] matching v25-mesh-optimizer.js
+    // Interleaved attributes [nx, ny, nz, u, v]:
+    // - Zero UV weight when untextured so arbitrary box-projected UVs do not block QEM.
+    // - In unlocked permissive convergence passes (SIMPLIFY_PERMISSIVE without SIMPLIFY_LOCK_BORDER),
+    //   zero normal weight so 90-degree flat-shaded creases on tiny hardware (bolts/hinges/cushions)
+    //   do not stall QEM at high triangle counts (matching glTF-Transform position-only QEM).
     const ATTR_FLOATS: usize = 5;
-    let weights: [f32; ATTR_FLOATS] = [0.5, 0.5, 0.5, 1.0, 1.0];
+    let is_unlocked_permissive =
+        (options & SIMPLIFY_PERMISSIVE) != 0 && (options & SIMPLIFY_LOCK_BORDER) == 0;
+    let nrm_weight = if is_unlocked_permissive { 0.0 } else { 0.5 };
+    let uv_weight = if protect_uv_seams { 1.0 } else { 0.0 };
+    let weights: [f32; ATTR_FLOATS] = [nrm_weight, nrm_weight, nrm_weight, uv_weight, uv_weight];
     let mut attrs = Vec::with_capacity(v_count * ATTR_FLOATS);
     for i in 0..v_count {
         attrs.push(normals[i][0]);
@@ -196,7 +525,19 @@ pub fn simplify_with_attributes_checked(
         attrs.push(uvs[i][1]);
     }
 
-    let options: u32 = if lock_border { 1 } else { 0 }; // meshopt_SimplifyLockBorder = 1
+    let merged_locks: Option<Vec<u8>> = if (options & SIMPLIFY_PERMISSIVE) != 0 && protect_uv_seams {
+        let mut auto = build_uv_seam_protect_locks(positions, uvs);
+        if let Some(caller) = vertex_lock {
+            for (a, &c) in auto.iter_mut().zip(caller.iter()) {
+                *a |= c;
+            }
+        }
+        Some(auto)
+    } else {
+        None
+    };
+    let effective_locks: Option<&[u8]> = merged_locks.as_deref().or(vertex_lock);
+
     let mut sim_indices = vec![0u32; indices.len()];
     let mut actual_error: f32 = 0.0;
 
@@ -212,7 +553,7 @@ pub fn simplify_with_attributes_checked(
             ATTR_FLOATS * mem::size_of::<f32>(),
             weights.as_ptr(),
             ATTR_FLOATS,
-            vertex_lock.map_or(std::ptr::null(), |l| l.as_ptr()),
+            effective_locks.map_or(std::ptr::null(), |l| l.as_ptr()),
             target_index_count,
             target_error,
             options,
@@ -269,6 +610,14 @@ pub fn simplify_with_attributes_checked(
     let (opt_pos, opt_nrm, opt_uv, opt_idx) =
         optimize_cache_and_fetch(&compact_pos, &compact_nrm, &compact_uv, &sim_indices)?;
 
+    if let Some((min_ext, min_area)) = bounds_guard {
+        if !preserves_geometry_bounds_and_area(
+            positions, indices, &opt_pos, &opt_idx, min_ext, min_area,
+        ) {
+            return Ok(None);
+        }
+    }
+
     Ok(Some(CompactOptimizedMesh {
         positions: opt_pos,
         normals: opt_nrm,
@@ -278,8 +627,10 @@ pub fn simplify_with_attributes_checked(
     }))
 }
 
-/// Checked sloppy QEM fallback (`meshopt_simplifySloppy`) used only as a final budget-convergence
-/// pass on non-LED static geometry when attribute/border-preserving QEM stalls above Web caps.
+/// Checked sloppy QEM fallback (`meshopt_simplifySloppy`) used only as a bounded local fallback
+/// on small non-LED, non-architectural prototypes when permissive QEM stalls above Web caps.
+/// Clamps `target_error <= 0.10` (matching `gltfpack`) so grid resolution stays >= 10x10x10 and
+/// guards against AABB / surface-area collapse.
 pub fn simplify_sloppy_checked(
     positions: &[[f32; 3]],
     normals: &[[f32; 3]],
@@ -287,6 +638,27 @@ pub fn simplify_sloppy_checked(
     indices: &[u32],
     target_index_count: usize,
     target_error: f32,
+) -> Result<Option<CompactOptimizedMesh>, OptError> {
+    simplify_sloppy_with_guard_checked(
+        positions,
+        normals,
+        uvs,
+        indices,
+        target_index_count,
+        target_error,
+        (0.65, 0.45),
+    )
+}
+
+/// Checked sloppy fallback with explicit `(min_extent_ratio, min_area_ratio)` preservation guard.
+pub fn simplify_sloppy_with_guard_checked(
+    positions: &[[f32; 3]],
+    normals: &[[f32; 3]],
+    uvs: &[[f32; 2]],
+    indices: &[u32],
+    target_index_count: usize,
+    target_error: f32,
+    bounds_guard: (f32, f64),
 ) -> Result<Option<CompactOptimizedMesh>, OptError> {
     let v_count = positions.len();
     if v_count == 0 || indices.is_empty() || !indices.len().is_multiple_of(3) {
@@ -305,6 +677,11 @@ pub fn simplify_sloppy_checked(
         ));
     }
 
+    let safe_error = if target_error.is_finite() {
+        target_error.clamp(0.001, MAX_SLOPPY_TARGET_ERROR)
+    } else {
+        MAX_SLOPPY_TARGET_ERROR
+    };
     let mut sim_indices = vec![0u32; indices.len()];
     let mut actual_error: f32 = 0.0;
     let sim_count = unsafe {
@@ -317,7 +694,7 @@ pub fn simplify_sloppy_checked(
             mem::size_of::<[f32; 3]>(),
             std::ptr::null(),
             target_index_count,
-            target_error,
+            safe_error,
             &mut actual_error,
         )
     };
@@ -369,6 +746,17 @@ pub fn simplify_sloppy_checked(
 
     let (opt_pos, opt_nrm, opt_uv, opt_idx) =
         optimize_cache_and_fetch(&compact_pos, &compact_nrm, &compact_uv, &sim_indices)?;
+
+    if !preserves_geometry_bounds_and_area(
+        positions,
+        indices,
+        &opt_pos,
+        &opt_idx,
+        bounds_guard.0,
+        bounds_guard.1,
+    ) {
+        return Ok(None);
+    }
 
     Ok(Some(CompactOptimizedMesh {
         positions: opt_pos,
@@ -717,5 +1105,119 @@ mod tests {
         assert!(sim.indices.len().is_multiple_of(3));
         assert!(sim.positions.len() <= pos.len());
         assert!(sim.indices.iter().all(|&i| (i as usize) < sim.positions.len()));
+    }
+
+    fn make_flat_shaded_cylinder(segs: usize, rings: usize) -> OptimizedMeshStreams {
+        // Every quad face has distinct flat normal (3 verts/tri equivalent after unweld -> >=3 wedges per corner)
+        let mut pos = Vec::new();
+        let mut nrm = Vec::new();
+        let mut uv = Vec::new();
+        let mut idx = Vec::new();
+        let radius = 0.2f32;
+        let height = 0.5f32;
+        for r in 0..rings {
+            let y0 = (r as f32 / rings as f32) * height;
+            let y1 = ((r + 1) as f32 / rings as f32) * height;
+            let v0 = r as f32 / rings as f32;
+            let v1 = (r + 1) as f32 / rings as f32;
+            for s in 0..segs {
+                let a0 = (s as f32 / segs as f32) * std::f32::consts::TAU;
+                let next_s = (s + 1) % segs;
+                let a1 = (next_s as f32 / segs as f32) * std::f32::consts::TAU;
+                let p00 = [a0.cos() * radius, y0, a0.sin() * radius];
+                let p10 = [a1.cos() * radius, y0, a1.sin() * radius];
+                let p11 = [a1.cos() * radius, y1, a1.sin() * radius];
+                let p01 = [a0.cos() * radius, y1, a0.sin() * radius];
+                let mid = 0.5 * (a0 + a1);
+                let fnrm = [mid.cos(), 0.0, mid.sin()];
+                let u0 = s as f32 / segs as f32;
+                let u1 = (s + 1) as f32 / segs as f32;
+                let base = pos.len() as u32;
+                pos.extend_from_slice(&[p00, p10, p11, p01]);
+                nrm.extend_from_slice(&[fnrm; 4]);
+                uv.extend_from_slice(&[[u0, v0], [u1, v0], [u1, v1], [u0, v1]]);
+                idx.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+            }
+        }
+        (pos, nrm, uv, idx)
+    }
+
+    #[test]
+    fn bug_7_permissive_simplifies_flat_shaded_hardware_and_protects_uv_seams() {
+        let (pos, nrm, uv, idx) = make_flat_shaded_cylinder(16, 6);
+        let orig_tris = idx.len() / 3; // 192 flat-shaded tris
+        let target_idx = (orig_tris / 4) * 3;
+
+        // Standard QEM stalls on flat-shaded vertices with >= 3 co-located wedges (Kind_Locked)
+        let std_res =
+            simplify_with_attributes_checked(&pos, &nrm, &uv, &idx, None, target_idx, 0.12, false)
+                .unwrap();
+        let std_tris = std_res.as_ref().map_or(orig_tris, |m| m.indices.len() / 3);
+
+        // Permissive QEM on untextured hardware collapses cleanly across flat normal seams
+        let perm_untex = simplify_with_options_checked(
+            &pos,
+            &nrm,
+            &uv,
+            &idx,
+            None,
+            target_idx,
+            0.12,
+            SIMPLIFY_PERMISSIVE,
+            false,
+            Some((0.70, 0.65)),
+        )
+        .unwrap()
+        .expect("Permissive QEM should simplify flat-shaded cylinder");
+        let perm_tris = perm_untex.indices.len() / 3;
+        assert!(
+            perm_tris < std_tris && perm_tris <= orig_tris / 2,
+            "Expected permissive QEM ({perm_tris}) to beat standard QEM ({std_tris}) on flat-shaded mesh"
+        );
+
+        // UV-seam protection tags only the meridian where u=0 meets u=1
+        let locks = build_uv_seam_protect_locks(&pos, &uv);
+        let protected_count = locks.iter().filter(|&&l| (l & SIMPLIFY_VERTEX_PROTECT) != 0).count();
+        assert!(protected_count > 0 && protected_count < pos.len());
+    }
+
+    #[test]
+    fn bug_7_bounds_and_area_guard_rejects_collapse_and_allows_planar() {
+        // Planar mesh (z == 0) must be accepted when x/y and area stay intact
+        let before_pos = vec![[0.0, 0.0, 0.0], [10.0, 0.0, 0.0], [10.0, 10.0, 0.0], [0.0, 10.0, 0.0]];
+        let before_idx = vec![0, 1, 2, 0, 2, 3];
+        assert!(preserves_geometry_bounds_and_area(
+            &before_pos, &before_idx, &before_pos, &before_idx, 0.70, 0.65
+        ));
+
+        // Removing half the area (interior collapse leaving one triangle) must fail area >= 0.65
+        let half_idx = vec![0, 1, 2];
+        assert!(!preserves_geometry_bounds_and_area(
+            &before_pos, &before_idx, &before_pos, &half_idx, 0.70, 0.65
+        ));
+
+        // Collapsing Y axis by 70% must fail extent >= 0.70
+        let squashed_pos = vec![[0.0, 0.0, 0.0], [10.0, 0.0, 0.0], [10.0, 2.0, 0.0], [0.0, 2.0, 0.0]];
+        assert!(!preserves_geometry_bounds_and_area(
+            &before_pos, &before_idx, &squashed_pos, &before_idx, 0.70, 0.10
+        ));
+
+        // Unreferenced outlier vertex in shared POSITION accessor must not inflate indexed AABB
+        let mut shared_pos = before_pos.clone();
+        shared_pos.push([500.0, 500.0, 500.0]);
+        assert_eq!(compute_indexed_aabb_extents(&shared_pos, &before_idx), [10.0, 10.0, 0.0]);
+        assert!(preserves_geometry_bounds_and_area(
+            &shared_pos, &before_idx, &before_pos, &before_idx, 0.99, 0.99
+        ));
+    }
+
+    #[test]
+    fn review_s1_004_sloppy_handles_nan_target_error_safely() {
+        let (pos, nrm, uv, idx) = make_flat_shaded_cylinder(16, 6);
+        let res = simplify_sloppy_checked(&pos, &nrm, &uv, &idx, (idx.len() / 6) * 3, f32::NAN)
+            .expect("NaN target_error must be clamped cleanly instead of failing or panicking");
+        if let Some(sim) = res {
+            assert!(sim.actual_error.is_finite());
+        }
     }
 }

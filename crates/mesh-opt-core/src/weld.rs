@@ -50,6 +50,7 @@ pub fn weld_mesh(mesh: &StageMesh, pos_quant: f32) -> Result<WeldedMesh, OptErro
     let inv_uv = 1e4;
 
     let mut map: HashMap<WeldKey, u32> = HashMap::with_capacity(v_len);
+    let mut pos_canon: HashMap<(i64, i64, i64), [f32; 3]> = HashMap::with_capacity(v_len);
     let mut positions = Vec::with_capacity(v_len);
     let mut normals = Vec::with_capacity(v_len);
     let mut uvs = Vec::with_capacity(v_len);
@@ -91,10 +92,16 @@ pub fn weld_mesh(mesh: &StageMesh, pos_quant: f32) -> Result<WeldedMesh, OptErro
             if uv_raw[1].is_finite() { uv_raw[1] } else { 0.0 },
         ];
 
+        let pos_key = (
+            quant_i64(p[0], inv_pos),
+            quant_i64(p[1], inv_pos),
+            quant_i64(p[2], inv_pos),
+        );
+        let canon_p = *pos_canon.entry(pos_key).or_insert(p);
         let key = WeldKey {
-            px: quant_i64(p[0], inv_pos),
-            py: quant_i64(p[1], inv_pos),
-            pz: quant_i64(p[2], inv_pos),
+            px: pos_key.0,
+            py: pos_key.1,
+            pz: pos_key.2,
             nx: quant_i32(n[0], inv_norm),
             ny: quant_i32(n[1], inv_norm),
             nz: quant_i32(n[2], inv_norm),
@@ -107,7 +114,7 @@ pub fn weld_mesh(mesh: &StageMesh, pos_quant: f32) -> Result<WeldedMesh, OptErro
             None => {
                 let next = positions.len() as u32;
                 map.insert(key, next);
-                positions.push(p);
+                positions.push(canon_p);
                 normals.push(n);
                 uvs.push(uv);
                 next
@@ -160,5 +167,42 @@ mod tests {
         let welded = weld_mesh(&mesh, 1e-4).unwrap();
         assert_eq!(welded.positions.len(), 4);
         assert_eq!(welded.indices, vec![0, 1, 2, 0, 3, 2]);
+    }
+
+    #[test]
+    fn weld_canonicalizes_co_located_positions_across_hard_normal_seams() {
+        let mesh = StageMesh {
+            id: 0,
+            name: "HardCorner".to_string(),
+            positions: vec![
+                [1.0, 0.0, 0.0],
+                [1.0, 1.0, 0.0],
+                [0.0, 0.0, 0.0],
+                // Same corner within 1e-4 quantization tolerance, different normal
+                [1.0 + 1e-6, 0.0, 0.0],
+                [1.0, 0.0, 1.0],
+                [1.0, 1.0, 0.0],
+            ],
+            normals: vec![
+                [0.0, 0.0, 1.0],
+                [0.0, 0.0, 1.0],
+                [0.0, 0.0, 1.0],
+                [1.0, 0.0, 0.0],
+                [1.0, 0.0, 0.0],
+                [1.0, 0.0, 0.0],
+            ],
+            uvs: vec![[0.0, 0.0]; 6],
+            indices: vec![0, 1, 2, 3, 4, 5],
+            material_index: None,
+            has_skin_or_morph: false,
+        };
+
+        let welded = weld_mesh(&mesh, 1e-4).unwrap();
+        // Distinct normals stay separate vertices, but their position bits match identically
+        // so meshopt's exact-float position remap pairs them as wedges instead of open borders.
+        let v0 = welded.indices[0] as usize;
+        let v3 = welded.indices[3] as usize;
+        assert_ne!(v0, v3);
+        assert_eq!(welded.positions[v0], welded.positions[v3]);
     }
 }

@@ -1626,12 +1626,18 @@ where
     let protected_names = collect_project_protected_names(&project);
     let project_locked = find_project_locked_mesh_indices(&scene, &protected_names);
 
+    let mut stage_cfg = config.clone();
+    if !export_glb_only {
+        // .ledstudio packages are consumed exclusively by LumiStage Web, so keep Meshopt+WebP
+        stage_cfg.export_compat = crate::types::ExportCompatMode::Meshopt;
+    }
+
     let mut out = optimize_loaded_scene(
         scene,
         &embedded_name,
         embedded_bytes,
         &project_locked,
-        config,
+        &stage_cfg,
         cancel,
         on_progress,
     )?;
@@ -1689,6 +1695,7 @@ where
             web_blocking_reasons: out.web_blocking_reasons,
             decoded_meshopt_bytes: out.decoded_meshopt_bytes,
             passes_run: out.passes_run,
+            used_meshopt: out.used_meshopt,
         });
     }
 
@@ -2047,6 +2054,7 @@ where
         web_blocking_reasons: out.web_blocking_reasons,
         decoded_meshopt_bytes: out.decoded_meshopt_bytes,
         passes_run: out.passes_run,
+        used_meshopt: out.used_meshopt,
     })
 }
 

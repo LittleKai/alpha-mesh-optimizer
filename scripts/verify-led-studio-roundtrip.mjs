@@ -438,21 +438,29 @@ async function main() {
     const glbIn = path.join(tmpDir, 'input.glb');
     const glbOut = path.join(tmpDir, 'input-optimized.glb');
     const glbReOpt = path.join(tmpDir, 'input-reoptimized.glb');
+    const glbUniversalOut = path.join(tmpDir, 'input-universal.glb');
     buildTexturedFixtureGlb(glbIn);
 
     const objIn = buildTexturedObjFixture(tmpDir);
     const objOut = path.join(tmpDir, 'obj-optimized.glb');
 
     const glbReport = JSON.parse(
-      runCli(['optimize', toWinPath(glbIn), '-o', toWinPath(glbOut), '--ratio', '0.4', '--error', '0.04', '--max-tex', '128'])
+      runCli(['optimize', toWinPath(glbIn), '-o', toWinPath(glbOut), '--ratio', '0.4', '--error', '0.04', '--max-tex', '128', '--compat', 'meshopt'])
     );
     assert.ok(glbReport.afterTris < glbReport.beforeTris, 'GLB should reduce triangles');
+    assert.equal(glbReport.usedMeshopt, true, 'Meshopt compat mode must emit Meshopt GLB');
 
     // 2nd-pass re-optimization of already EXT_meshopt_compression + EXT_texture_webp GLB
     const reoptReport = JSON.parse(
-      runCli(['optimize', toWinPath(glbOut), '-o', toWinPath(glbReOpt), '--ratio', '0.85', '--error', '0.02', '--max-tex', '128'])
+      runCli(['optimize', toWinPath(glbOut), '-o', toWinPath(glbReOpt), '--ratio', '0.85', '--error', '0.02', '--max-tex', '128', '--compat', 'meshopt'])
     );
     assert.ok(reoptReport.afterTris > 0 && reoptReport.afterTris <= glbReport.afterTris);
+
+    // Default Auto mode (<= 30 MB) must emit Pure glTF 2.0 compatible with Blender + Web
+    const uniReport = JSON.parse(
+      runCli(['optimize', toWinPath(glbIn), '-o', toWinPath(glbUniversalOut), '--ratio', '0.4', '--error', '0.04', '--max-tex', '128'])
+    );
+    assert.equal(uniReport.usedMeshopt, false, 'Auto mode <= 30 MB must emit Pure glTF 2.0');
 
     const objReport = JSON.parse(
       runCli(['optimize', toWinPath(objIn), '-o', toWinPath(objOut), '--ratio', '0.45', '--error', '0.05', '--max-tex', '64'])
@@ -487,6 +495,25 @@ async function main() {
       assert.equal(webpBytes.subarray(8, 12).toString('ascii'), 'WEBP');
     }
 
+    // 1b. Verify Pure glTF 2.0 (Auto/Universal) roundtrip through real Importer.gltf
+    {
+      const uniBytes = fs.readFileSync(glbUniversalOut);
+      const uniJson = parseGlbJson(uniBytes);
+      assert.equal((uniJson.extensionsRequired || []).length, 0, 'Pure glTF 2.0 must have no extensionsRequired');
+      assert.equal((uniJson.extensionsUsed || []).includes('EXT_meshopt_compression'), false);
+      assert.equal((uniJson.extensionsUsed || []).includes('EXT_texture_webp'), false);
+      const importedUni = await Importer.gltf(
+        {
+          name: path.basename(glbUniversalOut),
+          arrayBuffer: async () => uniBytes.buffer.slice(uniBytes.byteOffset, uniBytes.byteOffset + uniBytes.byteLength),
+        },
+        new Map()
+      );
+      assert.equal(importedUni.warnings.length, 0, `Pure glTF warnings: ${importedUni.warnings.join('; ')}`);
+      assert.equal(importedUni.meshes.length, 3);
+      assert.equal(importedUni.meshes[2].p.length / 9, 32, 'Pure glTF Main_LED_Wall must remain locked at 32 tris');
+    }
+
     // 2. Verify OBJ->GLB roundtrip through real Importer.gltf
     const objBytes = fs.readFileSync(objOut);
     const importedObj = await Importer.gltf(
@@ -499,7 +526,10 @@ async function main() {
     assert.equal(importedObj.warnings.length, 0);
     assert.equal(importedObj.meshes.length, 1);
     assert.ok(importedObj.meshes[0].p.length / 9 < 1280);
-    assert.equal(importedObj.meshes[0].material?.image?._bytes.subarray(8, 12).toString('ascii'), 'WEBP');
+    const objImgBytes = importedObj.meshes[0].material?.image?._bytes;
+    assert.ok(objImgBytes && objImgBytes.length > 4, 'OBJ->GLB embedded texture must decode cleanly');
+    assert.equal(objImgBytes[0], 0xff, 'Auto mode opaque OBJ texture should encode as standard JPEG');
+    assert.equal(objImgBytes[1], 0xd8, 'Auto mode opaque OBJ texture should encode as standard JPEG');
 
     // 3. Verify real sankhaux.ledstudio roundtrip if present
     const realProjectSrc = path.join(STUDIO_ROOT, 'sankhaux.ledstudio');

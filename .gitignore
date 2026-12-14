@@ -2,6 +2,7 @@ target/
 node_modules/
 dist/
 build/
+_tmp/
 *.tmp
 *.glb.tmp
 *.bak

@@ -1,12 +1,29 @@
 use clap::{Parser, Subcommand, ValueEnum};
 use mesh_opt_core::pipeline::{analyze_file_with_password, optimize_file};
-use mesh_opt_core::types::{CancelToken, JobConfig};
+use mesh_opt_core::types::{CancelToken, ExportCompatMode, JobConfig};
 use mesh_opt_core::video::{
     analyze_video_file, optimize_video_file, VideoCodec, VideoJobConfig,
 };
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::process::ExitCode;
+
+#[derive(Clone, Copy, ValueEnum)]
+enum CliExportCompat {
+    Auto,
+    Universal,
+    Meshopt,
+}
+
+impl From<CliExportCompat> for ExportCompatMode {
+    fn from(v: CliExportCompat) -> Self {
+        match v {
+            CliExportCompat::Auto => ExportCompatMode::Auto,
+            CliExportCompat::Universal => ExportCompatMode::Universal,
+            CliExportCompat::Meshopt => ExportCompatMode::Meshopt,
+        }
+    }
+}
 
 #[derive(Clone, Copy, ValueEnum)]
 enum CliVideoCodec {
@@ -65,6 +82,8 @@ enum Commands {
         merge_static: bool,
         #[arg(long, default_value_t = false)]
         fit_web: bool,
+        #[arg(long, value_enum, default_value_t = CliExportCompat::Auto)]
+        compat: CliExportCompat,
         #[arg(long, default_value_t = false)]
         optimize_characters: bool,
         #[arg(long, default_value_t = false)]
@@ -160,6 +179,7 @@ fn main() -> ExitCode {
             unlock_auto,
             merge_static,
             fit_web,
+            compat,
             optimize_characters,
             optimize_videos,
             video_max_height,
@@ -196,6 +216,7 @@ fn main() -> ExitCode {
                 use_auto_locks: !unlock_auto,
                 merge_static_by_material: merge_static,
                 fit_web_budget: fit_web,
+                export_compat: compat.into(),
                 locked_meshes: lock_meshes.into_iter().collect::<HashSet<_>>(),
                 memory_limit_bytes: mem_limit_mb.saturating_mul(1024 * 1024),
                 password: resolved_pw,

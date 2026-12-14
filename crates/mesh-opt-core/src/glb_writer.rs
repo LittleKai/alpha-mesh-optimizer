@@ -127,6 +127,27 @@ pub fn encode_glb_with_stamp(
     max_total_bytes: usize,
     stamp: Option<&AlphaOptimizerStamp>,
 ) -> Result<(Vec<u8>, usize), OptError> {
+    encode_glb_with_options(
+        scene,
+        encoded_textures,
+        max_view_bytes,
+        max_total_bytes,
+        stamp,
+        true,
+    )
+}
+
+/// Encodes a `StageScene` into GLB 2.0 either with `EXT_meshopt_compression` (`use_meshopt = true`)
+/// or as standard Pure glTF 2.0 (`use_meshopt = false`, `extensionsRequired` omitted) compatible
+/// with Blender, Windows 3D Viewer, DCC apps, and LumiStage Web.
+pub fn encode_glb_with_options(
+    scene: &StageScene,
+    encoded_textures: &[Option<EncodedTexture>],
+    max_view_bytes: usize,
+    max_total_bytes: usize,
+    stamp: Option<&AlphaOptimizerStamp>,
+    use_meshopt: bool,
+) -> Result<(Vec<u8>, usize), OptError> {
     if scene.meshes.is_empty() {
         return Err(OptError::InvalidGeometry(
             "No meshes available to encode into GLB.".to_string(),
@@ -191,7 +212,9 @@ pub fn encode_glb_with_stamp(
     };
 
     // Helper closure to record compressed bufferView + enforce 64 MiB / 256 MiB gates
-    let mut add_compressed_view = |mesh_name: &str,
+    let mut add_compressed_view = |bin: &mut BinBuilder,
+                                   buffer_views: &mut Vec<Value>,
+                                   mesh_name: &str,
                                    encoded: Vec<u8>,
                                    count: usize,
                                    byte_stride: usize,
@@ -243,7 +266,23 @@ pub fn encode_glb_with_stamp(
         Ok(bv_idx)
     };
 
-    // 3. Encode each mesh with EXT_meshopt_compression (v0 attributes, v1 triangles)
+    let add_raw_view = |bin: &mut BinBuilder,
+                        buffer_views: &mut Vec<Value>,
+                        bytes: Vec<u8>,
+                        target: u32|
+     -> usize {
+        let (off, len) = bin.push(bytes);
+        let bv_idx = buffer_views.len();
+        buffer_views.push(json!({
+            "buffer": 0,
+            "byteOffset": off,
+            "byteLength": len,
+            "target": target,
+        }));
+        bv_idx
+    };
+
+    // 3. Encode each mesh (either EXT_meshopt_compression or standard Pure glTF 2.0 raw streams)
     for (mi, mesh) in scene.meshes.iter().enumerate() {
         let v_count = mesh.positions.len();
         let idx_count = mesh.indices.len();
@@ -260,8 +299,105 @@ pub fn encode_glb_with_stamp(
             )));
         }
 
-        let pos_enc = encode_vertex_buffer_v0(&mesh.positions)?;
-        let pos_bv = add_compressed_view(&mesh.name, pos_enc, v_count, 12, "ATTRIBUTES")?;
+        let (pos_bv, nrm_bv, uv_bv, idx_bv, idx_component_type) = if use_meshopt {
+            let pos_enc = encode_vertex_buffer_v0(&mesh.positions)?;
+            let pos_bv = add_compressed_view(
+                &mut bin,
+                &mut buffer_views,
+                &mesh.name,
+                pos_enc,
+                v_count,
+                12,
+                "ATTRIBUTES",
+            )?;
+            let nrm_enc = encode_vertex_buffer_v0(&mesh.normals)?;
+            let nrm_bv = add_compressed_view(
+                &mut bin,
+                &mut buffer_views,
+                &mesh.name,
+                nrm_enc,
+                v_count,
+                12,
+                "ATTRIBUTES",
+            )?;
+            let uv_enc = encode_vertex_buffer_v0(&mesh.uvs)?;
+            let uv_bv = add_compressed_view(
+                &mut bin,
+                &mut buffer_views,
+                &mesh.name,
+                uv_enc,
+                v_count,
+                8,
+                "ATTRIBUTES",
+            )?;
+
+            // Strict u16 / u32 boundary: <= 65535 -> 5123 (stride 2), >= 65536 -> 5125 (stride 4)
+            let use_u32 = v_count > 65_535;
+            if !use_u32 {
+                let _ = convert_indices_checked(&mesh.indices, v_count)?;
+            }
+            let idx_stride = if use_u32 { 4 } else { 2 };
+            let idx_component_type = if use_u32 { 5125 } else { 5123 };
+            let idx_enc = encode_index_buffer_v1(&mesh.indices, v_count)?;
+            let idx_bv = add_compressed_view(
+                &mut bin,
+                &mut buffer_views,
+                &mesh.name,
+                idx_enc,
+                idx_count,
+                idx_stride,
+                "TRIANGLES",
+            )?;
+            (pos_bv, nrm_bv, uv_bv, idx_bv, idx_component_type)
+        } else {
+            let mut pos_raw = Vec::with_capacity(v_count * 12);
+            for p in &mesh.positions {
+                pos_raw.extend_from_slice(&p[0].to_le_bytes());
+                pos_raw.extend_from_slice(&p[1].to_le_bytes());
+                pos_raw.extend_from_slice(&p[2].to_le_bytes());
+            }
+            let pos_bv = add_raw_view(&mut bin, &mut buffer_views, pos_raw, 34962);
+
+            let mut nrm_raw = Vec::with_capacity(v_count * 12);
+            for n in &mesh.normals {
+                nrm_raw.extend_from_slice(&n[0].to_le_bytes());
+                nrm_raw.extend_from_slice(&n[1].to_le_bytes());
+                nrm_raw.extend_from_slice(&n[2].to_le_bytes());
+            }
+            let nrm_bv = add_raw_view(&mut bin, &mut buffer_views, nrm_raw, 34962);
+
+            let mut uv_raw = Vec::with_capacity(v_count * 8);
+            for uv in &mesh.uvs {
+                uv_raw.extend_from_slice(&uv[0].to_le_bytes());
+                uv_raw.extend_from_slice(&uv[1].to_le_bytes());
+            }
+            let uv_bv = add_raw_view(&mut bin, &mut buffer_views, uv_raw, 34962);
+
+            let use_u32 = v_count > 65_535;
+            let (idx_raw, idx_component_type) = if !use_u32 {
+                let u16_indices = convert_indices_checked(&mesh.indices, v_count)?;
+                let mut raw = Vec::with_capacity(idx_count * 2);
+                for idx in u16_indices {
+                    raw.extend_from_slice(&idx.to_le_bytes());
+                }
+                (raw, 5123)
+            } else {
+                let mut raw = Vec::with_capacity(idx_count * 4);
+                for &idx in &mesh.indices {
+                    if (idx as usize) >= v_count || idx == u32::MAX {
+                        return Err(OptError::InvalidGeometry(format!(
+                            "Mesh '{}' (#{mi}) has out-of-bounds u32 index {idx} for vertex_count {v_count}.",
+                            mesh.name
+                        )));
+                    }
+                    raw.extend_from_slice(&idx.to_le_bytes());
+                }
+                (raw, 5125)
+            };
+            let idx_bv = add_raw_view(&mut bin, &mut buffer_views, idx_raw, 34963);
+            (pos_bv, nrm_bv, uv_bv, idx_bv, idx_component_type)
+        };
+
         let (pmin, pmax) = compute_pos_bounds(&mesh.positions);
         let pos_acc = accessors.len();
         accessors.push(json!({
@@ -273,8 +409,6 @@ pub fn encode_glb_with_stamp(
             "max": pmax
         }));
 
-        let nrm_enc = encode_vertex_buffer_v0(&mesh.normals)?;
-        let nrm_bv = add_compressed_view(&mesh.name, nrm_enc, v_count, 12, "ATTRIBUTES")?;
         let nrm_acc = accessors.len();
         accessors.push(json!({
             "bufferView": nrm_bv,
@@ -283,8 +417,6 @@ pub fn encode_glb_with_stamp(
             "type": "VEC3"
         }));
 
-        let uv_enc = encode_vertex_buffer_v0(&mesh.uvs)?;
-        let uv_bv = add_compressed_view(&mesh.name, uv_enc, v_count, 8, "ATTRIBUTES")?;
         let uv_acc = accessors.len();
         accessors.push(json!({
             "bufferView": uv_bv,
@@ -293,16 +425,6 @@ pub fn encode_glb_with_stamp(
             "type": "VEC2"
         }));
 
-        // Strict u16 / u32 boundary: <= 65535 -> 5123 (stride 2), >= 65536 -> 5125 (stride 4)
-        let use_u32 = v_count > 65_535;
-        if !use_u32 {
-            // Validates every index strictly fits in u16 without wraparound
-            let _ = convert_indices_checked(&mesh.indices, v_count)?;
-        }
-        let idx_stride = if use_u32 { 4 } else { 2 };
-        let idx_component_type = if use_u32 { 5125 } else { 5123 };
-        let idx_enc = encode_index_buffer_v1(&mesh.indices, v_count)?;
-        let idx_bv = add_compressed_view(&mesh.name, idx_enc, idx_count, idx_stride, "TRIANGLES")?;
         let idx_acc = accessors.len();
         accessors.push(json!({
             "bufferView": idx_bv,
@@ -370,7 +492,10 @@ pub fn encode_glb_with_stamp(
         }
     };
 
-    let mut ext_used = vec!["EXT_meshopt_compression"];
+    let mut ext_used: Vec<&str> = Vec::new();
+    if use_meshopt {
+        ext_used.push("EXT_meshopt_compression");
+    }
     if has_webp {
         ext_used.push("EXT_texture_webp");
     }
@@ -390,18 +515,8 @@ pub fn encode_glb_with_stamp(
         );
     }
 
-    let mut gltf_root = json!({
-        "asset": Value::Object(asset_obj),
-        "extensionsUsed": ext_used,
-        "extensionsRequired": ["EXT_meshopt_compression"],
-        "scene": 0,
-        "scenes": [{ "nodes": roots }],
-        "nodes": gltf_nodes,
-        "meshes": gltf_meshes,
-        "materials": materials,
-        "accessors": accessors,
-        "bufferViews": buffer_views,
-        "buffers": [
+    let buffers_json = if use_meshopt {
+        json!([
             { "byteLength": bin.offset },
             {
                 "byteLength": fallback_bytes.max(4),
@@ -409,8 +524,34 @@ pub fn encode_glb_with_stamp(
                     "EXT_meshopt_compression": { "fallback": true }
                 }
             }
-        ]
+        ])
+    } else {
+        json!([{ "byteLength": bin.offset }])
+    };
+
+    let mut gltf_root = json!({
+        "asset": Value::Object(asset_obj),
+        "scene": 0,
+        "scenes": [{ "nodes": roots }],
+        "nodes": gltf_nodes,
+        "meshes": gltf_meshes,
+        "materials": materials,
+        "accessors": accessors,
+        "bufferViews": buffer_views,
+        "buffers": buffers_json
     });
+    if !ext_used.is_empty() {
+        gltf_root
+            .as_object_mut()
+            .unwrap()
+            .insert("extensionsUsed".to_string(), json!(ext_used));
+    }
+    if use_meshopt {
+        gltf_root.as_object_mut().unwrap().insert(
+            "extensionsRequired".to_string(),
+            json!(["EXT_meshopt_compression"]),
+        );
+    }
     if !textures.is_empty() {
         gltf_root
             .as_object_mut()
@@ -474,12 +615,22 @@ pub fn encode_scene_glb_with_stamp(
     encoded_textures: &[Option<EncodedTexture>],
     stamp: Option<&AlphaOptimizerStamp>,
 ) -> Result<(Vec<u8>, usize), OptError> {
-    encode_glb_with_stamp(
+    encode_scene_glb_with_options(scene, encoded_textures, stamp, true)
+}
+
+pub fn encode_scene_glb_with_options(
+    scene: &StageScene,
+    encoded_textures: &[Option<EncodedTexture>],
+    stamp: Option<&AlphaOptimizerStamp>,
+    use_meshopt: bool,
+) -> Result<(Vec<u8>, usize), OptError> {
+    encode_glb_with_options(
         scene,
         encoded_textures,
         MAX_MESHOPT_VIEW_BYTES,
         MAX_MESHOPT_TOTAL_BYTES,
         stamp,
+        use_meshopt,
     )
 }
 
@@ -639,5 +790,62 @@ mod tests {
 
         let err_total = encode_glb(&s, &[], 100_000, 1500).unwrap_err();
         assert!(matches!(err_total, OptError::TotalMeshoptCapExceeded { .. }));
+    }
+
+    #[test]
+    fn encode_pure_gltf_universal_has_no_required_extensions_and_reingests_cleanly() {
+        use crate::ingest::load_stage_scene;
+        use crate::types::CancelToken;
+
+        let s = make_stub_scene(12);
+        let (bytes, decoded_meshopt) =
+            encode_scene_glb_with_options(&s, &[], None, false).unwrap();
+        assert_eq!(decoded_meshopt, 0);
+
+        let (j, _bin) = parse_glb_chunks(&bytes);
+        assert!(j.get("extensionsRequired").is_none());
+        assert!(j.get("extensionsUsed").is_none());
+        assert_eq!(j["buffers"].as_array().unwrap().len(), 1);
+
+        let dir = std::env::temp_dir().join(format!(
+            "mesh_opt_pure_gltf_{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("universal.glb");
+        fs::write(&path, &bytes).unwrap();
+        let reloaded = load_stage_scene(&path, 64 * 1024 * 1024, &CancelToken::new()).unwrap();
+        let _ = fs::remove_dir_all(&dir);
+        assert_eq!(reloaded.meshes.len(), 1);
+        assert_eq!(reloaded.meshes[0].positions.len(), 12);
+        assert_eq!(reloaded.meshes[0].indices.len(), 3);
+    }
+
+    #[test]
+    fn pure_gltf_switches_u16_u32_and_rejects_oob_u32_indices() {
+        let s16 = make_stub_scene(65_535);
+        let (glb16, _) = encode_scene_glb_with_options(&s16, &[], None, false).unwrap();
+        let (j16, _) = parse_glb_chunks(&glb16);
+        let acc16 = j16["meshes"][0]["primitives"][0]["indices"].as_u64().unwrap() as usize;
+        assert_eq!(j16["accessors"][acc16]["componentType"], 5123);
+
+        let s32 = make_stub_scene(65_536);
+        let (glb32, _) = encode_scene_glb_with_options(&s32, &[], None, false).unwrap();
+        let (j32, _) = parse_glb_chunks(&glb32);
+        let acc32 = j32["meshes"][0]["primitives"][0]["indices"].as_u64().unwrap() as usize;
+        assert_eq!(j32["accessors"][acc32]["componentType"], 5125);
+
+        let mut s_oob = make_stub_scene(65_536);
+        s_oob.meshes[0].indices[2] = 65_536;
+        let err_oob = encode_scene_glb_with_options(&s_oob, &[], None, false).unwrap_err();
+        assert!(matches!(err_oob, OptError::InvalidGeometry(_)));
+
+        let mut s_restart = make_stub_scene(65_536);
+        s_restart.meshes[0].indices[2] = u32::MAX;
+        let err_restart = encode_scene_glb_with_options(&s_restart, &[], None, false).unwrap_err();
+        assert!(matches!(err_restart, OptError::InvalidGeometry(_)));
     }
 }

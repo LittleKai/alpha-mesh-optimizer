@@ -344,12 +344,23 @@ pub fn classify_mesh_lock_with_context(
             return (false, true, "led_named_planar");
         }
         if !has_hw && tris <= 64 && flatness < 0.03 && max_ext >= 0.4 {
-            let uvs_in_unit = !mesh.uvs.is_empty()
-                && mesh
-                    .uvs
-                    .iter()
-                    .all(|uv| uv[0] >= -0.01 && uv[0] <= 1.01 && uv[1] >= -0.01 && uv[1] <= 1.01);
-            if uvs_in_unit {
+            let mut min_u = f32::INFINITY;
+            let mut max_u = f32::NEG_INFINITY;
+            let mut min_v = f32::INFINITY;
+            let mut max_v = f32::NEG_INFINITY;
+            let mut all_unit = !mesh.uvs.is_empty();
+            for uv in &mesh.uvs {
+                if !(uv[0] >= -0.01 && uv[0] <= 1.01 && uv[1] >= -0.01 && uv[1] <= 1.01) {
+                    all_unit = false;
+                    break;
+                }
+                min_u = min_u.min(uv[0]);
+                max_u = max_u.max(uv[0]);
+                min_v = min_v.min(uv[1]);
+                max_v = max_v.max(uv[1]);
+            }
+            let has_uv_span = all_unit && ((max_u - min_u) > 1e-3 || (max_v - min_v) > 1e-3);
+            if has_uv_span {
                 return (false, true, "planar_panel");
             }
         }
@@ -506,6 +517,87 @@ pub(crate) fn collect_mesh_node_metadata(
         );
     }
     (animated, node_names, inst_counts)
+}
+
+/// Computes the maximum linear world-space scale factor across all scene nodes referencing each mesh.
+pub(crate) fn collect_mesh_world_scales(scene: &StageScene) -> Vec<f32> {
+    let n = scene.meshes.len();
+    let mut max_scales = vec![0.0f32; n];
+    if scene.nodes.is_empty() {
+        max_scales.fill(1.0);
+        return max_scales;
+    }
+
+    const IDENTITY: [f32; 16] = [
+        1.0, 0.0, 0.0, 0.0,
+        0.0, 1.0, 0.0, 0.0,
+        0.0, 0.0, 1.0, 0.0,
+        0.0, 0.0, 0.0, 1.0,
+    ];
+
+    let roots: Vec<usize> = if !scene.root_nodes.is_empty() {
+        scene.root_nodes.clone()
+    } else {
+        let mut is_child = vec![false; scene.nodes.len()];
+        for nd in &scene.nodes {
+            for &c in &nd.children {
+                if c < is_child.len() {
+                    is_child[c] = true;
+                }
+            }
+        }
+        let r: Vec<usize> = (0..scene.nodes.len()).filter(|i| !is_child[*i]).collect();
+        if r.is_empty() {
+            (0..scene.nodes.len()).collect()
+        } else {
+            r
+        }
+    };
+
+    fn mat3_max_axis_scale(m: &[f32; 16]) -> f32 {
+        let sx = (m[0] * m[0] + m[1] * m[1] + m[2] * m[2]).sqrt();
+        let sy = (m[4] * m[4] + m[5] * m[5] + m[6] * m[6]).sqrt();
+        let sz = (m[8] * m[8] + m[9] * m[9] + m[10] * m[10]).sqrt();
+        let s = sx.max(sy).max(sz);
+        if s.is_finite() && s > 1e-6 { s } else { 0.0 }
+    }
+
+    fn walk_scale(
+        scene: &StageScene,
+        idx: usize,
+        parent: &[f32; 16],
+        visited: &mut HashSet<usize>,
+        max_scales: &mut [f32],
+    ) {
+        if idx >= scene.nodes.len() || !visited.insert(idx) {
+            return;
+        }
+        let nd = &scene.nodes[idx];
+        let world = mul_mat4(parent, &nd.matrix);
+        if let Some(mi) = nd.mesh_index {
+            if mi < max_scales.len() {
+                let sc = mat3_max_axis_scale(&world);
+                if sc > max_scales[mi] {
+                    max_scales[mi] = sc;
+                }
+            }
+        }
+        for &c in &nd.children {
+            walk_scale(scene, c, &world, visited, max_scales);
+        }
+        visited.remove(&idx);
+    }
+
+    let mut visited = HashSet::new();
+    for r in roots {
+        walk_scale(scene, r, &IDENTITY, &mut visited, &mut max_scales);
+    }
+    for s in &mut max_scales {
+        if *s <= 1e-6 {
+            *s = 1.0;
+        }
+    }
+    max_scales
 }
 
 /// Evaluates whether the scene violates ALPHA LED Studio Web hard-import gates.
@@ -1287,5 +1379,117 @@ Connections:  {
         let report_ok = analyze_scene(&scene_ok, "vram_ok.glb", 4 * 1024 * 1024);
         assert!(report_ok.est_tex_vram_bytes <= WEB_STAGE_MAX_TEX_VRAM_BYTES);
         assert!(evaluate_web_hard_block(&report_ok, 1024).is_empty());
+    }
+
+    #[test]
+    fn collect_mesh_world_scales_ignores_zero_scale_and_planar_rejects_nan_or_zero_span_uv() {
+        let make_scale = |s: f32| [
+            s, 0.0, 0.0, 0.0,
+            0.0, s, 0.0, 0.0,
+            0.0, 0.0, s, 0.0,
+            0.0, 0.0, 0.0, 1.0,
+        ];
+        let planar_32 = |uv_mode: u8| {
+            // 4x4 planar grid = 32 tris (in [24, 64] so it reaches planar_panel check)
+            let mut positions = Vec::new();
+            let mut normals = Vec::new();
+            let mut uvs = Vec::new();
+            let mut indices = Vec::new();
+            for y in 0..=4 {
+                for x in 0..=4 {
+                    let fx = x as f32 * 0.5;
+                    let fy = y as f32 * 0.5;
+                    positions.push([fx, fy, 0.0]);
+                    normals.push([0.0, 0.0, 1.0]);
+                    let uv = match uv_mode {
+                        0 => [x as f32 / 4.0, y as f32 / 4.0], // valid unit span
+                        1 => [0.0, 0.0],                       // zero span
+                        _ => {
+                            if x == 0 && y == 0 {
+                                [f32::NAN, 0.0]
+                            } else {
+                                [x as f32 / 4.0, y as f32 / 4.0]
+                            }
+                        }
+                    };
+                    uvs.push(uv);
+                }
+            }
+            for y in 0..4u32 {
+                for x in 0..4u32 {
+                    let a = y * 5 + x;
+                    let b = a + 1;
+                    let c = a + 5;
+                    let d = c + 1;
+                    indices.extend_from_slice(&[a, b, d, a, d, c]);
+                }
+            }
+            StageMesh {
+                id: 0,
+                name: "StageFloor".to_string(),
+                positions,
+                normals,
+                uvs,
+                indices,
+                material_index: None,
+                has_skin_or_morph: false,
+            }
+        };
+
+        let scene = StageScene {
+            name: "ZeroScaleMix".to_string(),
+            root_nodes: vec![0, 1],
+            nodes: vec![
+                StageNode {
+                    name: "ValidMm".to_string(),
+                    matrix: make_scale(0.001),
+                    mesh_index: Some(0),
+                    children: vec![],
+                    is_animated: false,
+                },
+                StageNode {
+                    name: "HiddenZero".to_string(),
+                    matrix: make_scale(0.0),
+                    mesh_index: Some(0),
+                    children: vec![],
+                    is_animated: false,
+                },
+            ],
+            meshes: vec![planar_32(0), planar_32(1)],
+            materials: vec![],
+            textures: vec![],
+            has_animations: false,
+            warnings: vec![],
+        };
+
+        let scales = collect_mesh_world_scales(&scene);
+        assert!(
+            (scales[0] - 0.001).abs() < 1e-6,
+            "Zero-scale sibling must not clobber valid 0.001 scale, got {}",
+            scales[0]
+        );
+        assert!(
+            (scales[1] - 1.0).abs() < 1e-6,
+            "Unreferenced mesh should fall back to 1.0, got {}",
+            scales[1]
+        );
+
+        let valid_uv_mesh = planar_32(0);
+        let (_, auto_valid, reason_valid) =
+            classify_mesh_lock_with_context(&valid_uv_mesh, "", None, false);
+        assert!(auto_valid && reason_valid == "planar_panel");
+
+        let zero_span_mesh = planar_32(1);
+        let (_, auto_zero, reason_zero) =
+            classify_mesh_lock_with_context(&zero_span_mesh, "", None, false);
+        assert!(!auto_zero && reason_zero == "none");
+
+        let nan_uv_mesh = planar_32(2);
+        let (_, auto_nan, reason_nan) =
+            classify_mesh_lock_with_context(&nan_uv_mesh, "", None, false);
+        assert!(
+            !auto_nan && reason_nan == "none",
+            "NaN UV must not be classified as planar_panel, got ({auto_nan}, {reason_nan})"
+        );
     }
 }
