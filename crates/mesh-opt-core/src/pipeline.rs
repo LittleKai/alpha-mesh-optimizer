@@ -1,7 +1,7 @@
 use crate::analyze::{
     analyze_scene, classify_mesh_lock_for_nodes, collect_mesh_node_metadata,
     collect_mesh_world_scales, estimate_encoded_texture_vram_bytes, estimate_texture_vram_bytes,
-    evaluate_web_hard_block,
+    evaluate_web_hard_block, evaluate_web_hard_block_instanced,
 };
 use crate::glb_writer::{encode_scene_glb_with_options, write_glb_atomic};
 use crate::ingest::load_stage_scene;
@@ -16,9 +16,10 @@ use crate::texture::process_textures_with_format;
 use crate::types::{
     AlphaOptimizerStamp, AnalysisReport, CancelToken, ExportCompatMode, JobConfig,
     MeshOptResultItem, OptError, OptimizationReport, ProgressEvent, StageMesh, StageScene,
-    WEB_IMPORT_MAX_TRIS, WEB_STAGE_MAX_BYTES, WEB_STAGE_MAX_MESHES,
-    WEB_STAGE_MAX_TEX_VRAM_BYTES, WEB_STAGE_MAX_TRIS, WEB_STAGE_STAMPED_SAFE_TRIS,
-    WEB_STAGE_STAMPED_TARGET_TRIS, WEB_STAGE_TARGET_TRIS,
+    WEB_IMPORT_MAX_TRIS, WEB_STAGE_MAX_BYTES, WEB_STAGE_MAX_MESHES, WEB_STAGE_MAX_RENDERED_TRIS,
+    WEB_STAGE_MAX_TEX_VRAM_BYTES, WEB_STAGE_MAX_TRIS, WEB_STAGE_SMOOTH_RENDERED_TRIS,
+    WEB_STAGE_STAMPED_SAFE_TRIS, WEB_STAGE_STAMPED_TARGET_TRIS, WEB_STAGE_TARGET_RENDERED_TRIS,
+    WEB_STAGE_TARGET_TRIS,
 };
 use crate::weld::weld_mesh;
 use rayon::prelude::*;
@@ -103,6 +104,12 @@ pub(crate) struct OptimizedSceneOutput {
     pub decoded_meshopt_bytes: usize,
     pub passes_run: u32,
     pub used_meshopt: bool,
+    pub preserved_instances: bool,
+    pub unique_tris: usize,
+    pub draw_calls: usize,
+    pub instanced_groups: usize,
+    pub total_instances: usize,
+    pub instance_vram_bytes: u64,
     pub warnings: Vec<String>,
     pub mesh_results: Vec<MeshOptResultItem>,
 }
@@ -974,13 +981,33 @@ where
 
     let mut ratio = config.ratio.clamp(0.05, 0.95);
     let mut target_error = config.target_error.clamp(0.001, 0.25);
-    if config.fit_web_budget && pre_analysis.total_tris > WEB_STAGE_TARGET_TRIS {
-        let rec_ratio = (pre_analysis.recommended_ratio_pct as f32 / 100.0).clamp(0.10, 0.95);
-        if rec_ratio < ratio {
-            ratio = rec_ratio;
-        }
-        if pre_analysis.recommended_target_error > target_error {
-            target_error = pre_analysis.recommended_target_error;
+    if config.fit_web_budget {
+        if config.preserve_instances {
+            if pre_analysis.unique_tris > WEB_STAGE_TARGET_TRIS
+                || pre_analysis.total_tris > WEB_STAGE_SMOOTH_RENDERED_TRIS
+            {
+                let rendered_ratio = (WEB_STAGE_TARGET_RENDERED_TRIS as f32
+                    / pre_analysis.total_tris.max(1) as f32)
+                    .clamp(0.15, 0.95);
+                let unique_ratio = (WEB_STAGE_TARGET_TRIS as f32
+                    / pre_analysis.unique_tris.max(1) as f32)
+                    .clamp(0.15, 0.95);
+                let rec_ratio = rendered_ratio.min(unique_ratio);
+                if rec_ratio < ratio {
+                    ratio = rec_ratio;
+                }
+                if pre_analysis.recommended_target_error > target_error {
+                    target_error = pre_analysis.recommended_target_error.min(0.03);
+                }
+            }
+        } else if pre_analysis.total_tris > WEB_STAGE_TARGET_TRIS {
+            let rec_ratio = (pre_analysis.recommended_ratio_pct as f32 / 100.0).clamp(0.10, 0.95);
+            if rec_ratio < ratio {
+                ratio = rec_ratio;
+            }
+            if pre_analysis.recommended_target_error > target_error {
+                target_error = pre_analysis.recommended_target_error;
+            }
         }
     }
     let total_meshes = scene.meshes.len();
@@ -1155,34 +1182,42 @@ where
     let mut effective_target_tris = WEB_STAGE_TARGET_TRIS;
     let mut pruned_meshes = vec![false; scene.meshes.len()];
     if config.fit_web_budget {
-        // When irreducible structural geometry floors (excluding cullable sub-2cm micro-hardware)
-        // already exceed 250k tris (e.g. a stadium with 7,000+ multi-bar chairs), converge cleanly
-        // into LumiStage's stamped safety ceiling (<= 575k tris) rather than shredding furniture
-        // chasing an unreachable 235k target.
-        let irreducible_floor_tris: usize = scene
-            .meshes
-            .iter()
-            .enumerate()
-            .map(|(idx, m)| {
-                let cnt = pre_inst_counts.get(idx).copied().unwrap_or(0);
-                if cnt == 0 {
-                    return 0;
-                }
-                let is_locked = locked_set.contains(&idx)
-                    || animated_mesh_flags.get(idx).copied().unwrap_or(false)
-                    || m.has_skin_or_morph;
-                if is_locked {
-                    return m.tri_count().saturating_mul(cnt);
-                }
-                if is_cullable_micro_hardware(cnt, pre_world_extents_m[idx], pre_world_areas_m2[idx]) {
-                    return 0;
-                }
-                pre_floors[idx].min(m.tri_count()).saturating_mul(cnt)
-            })
-            .sum();
-        if irreducible_floor_tris > WEB_STAGE_MAX_TRIS {
-            effective_max_tris = WEB_STAGE_STAMPED_SAFE_TRIS;
-            effective_target_tris = WEB_STAGE_STAMPED_TARGET_TRIS;
+        if config.preserve_instances {
+            // Dual GPU-instancing budget (Web Phase 1): keep rendered tris <= 2.5M smooth target
+            // (well below 4M hard cap) and unique GPU tris <= 250k so repeated hero prototypes
+            // retain high visual fidelity (~250-500 tris/chair) instead of being crushed.
+            effective_max_tris = WEB_STAGE_SMOOTH_RENDERED_TRIS;
+            effective_target_tris = WEB_STAGE_TARGET_RENDERED_TRIS;
+        } else {
+            // When irreducible structural geometry floors (excluding cullable sub-2cm micro-hardware)
+            // already exceed 250k tris (e.g. a stadium with 7,000+ multi-bar chairs), converge cleanly
+            // into LumiStage's stamped safety ceiling (<= 575k tris) rather than shredding furniture
+            // chasing an unreachable 235k target.
+            let irreducible_floor_tris: usize = scene
+                .meshes
+                .iter()
+                .enumerate()
+                .map(|(idx, m)| {
+                    let cnt = pre_inst_counts.get(idx).copied().unwrap_or(0);
+                    if cnt == 0 {
+                        return 0;
+                    }
+                    let is_locked = locked_set.contains(&idx)
+                        || animated_mesh_flags.get(idx).copied().unwrap_or(false)
+                        || m.has_skin_or_morph;
+                    if is_locked {
+                        return m.tri_count().saturating_mul(cnt);
+                    }
+                    if is_cullable_micro_hardware(cnt, pre_world_extents_m[idx], pre_world_areas_m2[idx]) {
+                        return 0;
+                    }
+                    pre_floors[idx].min(m.tri_count()).saturating_mul(cnt)
+                })
+                .sum();
+            if irreducible_floor_tris > WEB_STAGE_MAX_TRIS {
+                effective_max_tris = WEB_STAGE_STAMPED_SAFE_TRIS;
+                effective_target_tris = WEB_STAGE_STAMPED_TARGET_TRIS;
+            }
         }
 
         let mut stalled = vec![false; scene.meshes.len()];
@@ -1362,6 +1397,50 @@ where
                 passes_run += 1;
             }
         }
+
+        // Dual-budget unique-GPU-tris enforcement when preserving instances: if unique referenced
+        // geometry still exceeds 250k tris (e.g. a dense unique shell alongside instanced chairs),
+        // converge unique triangles using unit weights per referenced prototype.
+        if config.preserve_instances {
+            let unit_inst_counts: Vec<usize> = pre_inst_counts
+                .iter()
+                .map(|&c| usize::from(c > 0))
+                .collect();
+            let mut unique_stalled = vec![false; scene.meshes.len()];
+            let (cur_unique, unique_headroom) = expanded_tris_headroom(
+                &scene,
+                &unit_inst_counts,
+                &animated_mesh_flags,
+                &locked_set,
+                &pre_floors,
+                &unique_stalled,
+            );
+            if cur_unique > WEB_STAGE_MAX_TRIS && unique_headroom > 0 {
+                let changed = run_local_qem_convergence_pass(
+                    &mut scene,
+                    &mut mesh_results,
+                    &locked_set,
+                    &animated_mesh_flags,
+                    &unit_inst_counts,
+                    &pre_world_extents_m,
+                    &pre_world_areas_m2,
+                    &pre_orig_refs,
+                    &pre_structural_frames,
+                    &pre_floors,
+                    &mut unique_stalled,
+                    WEB_STAGE_TARGET_TRIS,
+                    0.08,
+                    0.04,
+                    SIMPLIFY_PERMISSIVE,
+                    (0.70, 0.60),
+                    true,
+                    cancel,
+                )?;
+                if changed {
+                    passes_run += 1;
+                }
+            }
+        }
     }
 
     let structural_frame_materials: HashSet<Option<usize>> = scene
@@ -1379,21 +1458,51 @@ where
 
     compact_pruned_meshes(&mut scene, &mut locked_set, &pruned_meshes);
 
+    let min_inst = config.instance_min_count.max(2);
     let should_merge = config.merge_static_by_material
-        || (config.fit_web_budget && pre_analysis.mesh_count > WEB_STAGE_MAX_MESHES);
+        || (config.fit_web_budget
+            && (pre_analysis.mesh_count > WEB_STAGE_MAX_MESHES || config.preserve_instances));
+    if config.preserve_instances && !should_merge && !scene.nodes.is_empty() {
+        let (_, _, live_inst_counts) = collect_mesh_node_metadata(&scene);
+        let orphan_flags: Vec<bool> = live_inst_counts.iter().map(|&c| c == 0).collect();
+        if orphan_flags.iter().any(|&f| f) {
+            compact_pruned_meshes(&mut scene, &mut locked_set, &orphan_flags);
+            let mut kept_results = Vec::with_capacity(scene.meshes.len());
+            for (old_idx, mut res) in mesh_results.into_iter().enumerate() {
+                if !orphan_flags.get(old_idx).copied().unwrap_or(false) {
+                    res.index = kept_results.len();
+                    kept_results.push(res);
+                }
+            }
+            mesh_results = kept_results;
+        }
+    }
     let mut merged_count = 0usize;
     if should_merge {
         on_progress(ProgressEvent {
             phase: "merge".to_string(),
             done: 0,
             total: 1,
-            message: "Merging static meshes by material...".to_string(),
+            message: if config.preserve_instances {
+                "Selective merge (preserving GPU instances & pruning orphans)...".to_string()
+            } else {
+                "Merging static meshes by material...".to_string()
+            },
         });
-        let (merged, remapped_locked) =
-            crate::merge::merge_static_by_material_with_remap(&mut scene, &locked_set, cancel)?;
+        let pre_merge_mesh_count = scene.meshes.len();
+        let (merged, remapped_locked) = crate::merge::merge_static_by_material_selective(
+            &mut scene,
+            &locked_set,
+            if config.preserve_instances {
+                Some(min_inst)
+            } else {
+                None
+            },
+            cancel,
+        )?;
         merged_count = merged;
         locked_set = remapped_locked;
-        if merged > 0 {
+        if merged > 0 || scene.meshes.len() != pre_merge_mesh_count {
             mesh_results = scene
                 .meshes
                 .iter()
@@ -1410,8 +1519,10 @@ where
                         skipped: is_locked,
                         reason: if is_locked {
                             "locked".to_string()
-                        } else {
+                        } else if merged > 0 {
                             "merged".to_string()
+                        } else {
+                            "preserved".to_string()
                         },
                     }
                 })
@@ -1705,23 +1816,73 @@ where
     let _ = use_webp;
 
     let post_analysis = analyze_scene(&scene, "optimized.glb", glb_bytes.len() as u64);
-    let web_blocking_reasons = evaluate_web_hard_block(&post_analysis, decoded_meshopt_bytes);
+    let inst_stats = crate::merge::compute_instancing_stats(&scene, min_inst);
+    let web_blocking_reasons = if config.preserve_instances {
+        evaluate_web_hard_block_instanced(
+            &post_analysis,
+            decoded_meshopt_bytes,
+            inst_stats.unique_tris,
+            inst_stats.rendered_tris,
+            inst_stats.draw_calls,
+            inst_stats.total_instances,
+            inst_stats.instance_vram_bytes,
+        )
+    } else {
+        evaluate_web_hard_block(&post_analysis, decoded_meshopt_bytes)
+    };
     let web_ready = web_blocking_reasons.is_empty();
 
-    let mut stamp = AlphaOptimizerStamp {
-        schema: 1,
-        tool_version: crate::core_version().to_string(),
-        web_ready,
-        fit_web_budget: config.fit_web_budget,
-        expanded_tris: post_analysis.total_tris,
-        draw_calls: post_analysis.mesh_count,
-        decoded_meshopt_bytes,
-        max_tex_dim: post_analysis.max_tex_dim,
+    let mut stamp = if config.preserve_instances {
+        AlphaOptimizerStamp {
+            schema: 2,
+            tool_version: crate::core_version().to_string(),
+            web_ready,
+            fit_web_budget: config.fit_web_budget,
+            expanded_tris: inst_stats.rendered_tris,
+            draw_calls: inst_stats.draw_calls,
+            decoded_meshopt_bytes,
+            max_tex_dim: post_analysis.max_tex_dim,
+            preserve_instances: Some(true),
+            unique_tris: Some(inst_stats.unique_tris),
+            rendered_tris: Some(inst_stats.rendered_tris),
+            instanced_groups: Some(inst_stats.instanced_groups),
+            total_instances: Some(inst_stats.total_instances),
+            instance_vram_bytes: Some(inst_stats.instance_vram_bytes),
+        }
+    } else {
+        AlphaOptimizerStamp {
+            schema: 1,
+            tool_version: crate::core_version().to_string(),
+            web_ready,
+            fit_web_budget: config.fit_web_budget,
+            expanded_tris: post_analysis.total_tris,
+            draw_calls: post_analysis.mesh_count,
+            decoded_meshopt_bytes,
+            max_tex_dim: post_analysis.max_tex_dim,
+            preserve_instances: None,
+            unique_tris: None,
+            rendered_tris: None,
+            instanced_groups: None,
+            total_instances: None,
+            instance_vram_bytes: None,
+        }
     };
     let (mut stamped_bytes, mut stamped_decoded) =
         encode_scene_glb_with_options(&scene, &encoded_textures, Some(&stamp), use_meshopt)?;
     let mut final_analysis = analyze_scene(&scene, "optimized.glb", stamped_bytes.len() as u64);
-    let mut final_blocking_reasons = evaluate_web_hard_block(&final_analysis, stamped_decoded);
+    let mut final_blocking_reasons = if config.preserve_instances {
+        evaluate_web_hard_block_instanced(
+            &final_analysis,
+            stamped_decoded,
+            inst_stats.unique_tris,
+            inst_stats.rendered_tris,
+            inst_stats.draw_calls,
+            inst_stats.total_instances,
+            inst_stats.instance_vram_bytes,
+        )
+    } else {
+        evaluate_web_hard_block(&final_analysis, stamped_decoded)
+    };
     let mut final_web_ready = final_blocking_reasons.is_empty();
     if final_web_ready != stamp.web_ready {
         stamp.web_ready = final_web_ready;
@@ -1730,7 +1891,19 @@ where
         stamped_bytes = re_bytes;
         stamped_decoded = re_decoded;
         final_analysis = analyze_scene(&scene, "optimized.glb", stamped_bytes.len() as u64);
-        final_blocking_reasons = evaluate_web_hard_block(&final_analysis, stamped_decoded);
+        final_blocking_reasons = if config.preserve_instances {
+            evaluate_web_hard_block_instanced(
+                &final_analysis,
+                stamped_decoded,
+                inst_stats.unique_tris,
+                inst_stats.rendered_tris,
+                inst_stats.draw_calls,
+                inst_stats.total_instances,
+                inst_stats.instance_vram_bytes,
+            )
+        } else {
+            evaluate_web_hard_block(&final_analysis, stamped_decoded)
+        };
         final_web_ready = final_blocking_reasons.is_empty();
     }
     glb_bytes = stamped_bytes;
@@ -1744,16 +1917,28 @@ where
             "Auto-switched to EXT_meshopt_compression to keep output <= 30 MB for Web (choose Universal mode for Blender / 3D Viewer).".to_string(),
         );
     }
-    if config.fit_web_budget && after_tris > WEB_STAGE_MAX_TRIS {
-        warnings.push(format!(
-            "Simplification paused at the geometry preservation floor ({after_tris} tris > {WEB_STAGE_MAX_TRIS} smooth target) to avoid deleting instanced objects or distorting architecture."
-        ));
-    }
-    let exceeds_web_tri_cap = after_tris > WEB_IMPORT_MAX_TRIS;
+    let exceeds_web_tri_cap = if config.preserve_instances {
+        inst_stats.unique_tris > WEB_STAGE_MAX_TRIS
+            || inst_stats.rendered_tris > WEB_STAGE_MAX_RENDERED_TRIS
+    } else {
+        if config.fit_web_budget && after_tris > WEB_STAGE_MAX_TRIS {
+            warnings.push(format!(
+                "Simplification paused at the geometry preservation floor ({after_tris} tris > {WEB_STAGE_MAX_TRIS} smooth target) to avoid deleting instanced objects or distorting architecture."
+            ));
+        }
+        after_tris > WEB_IMPORT_MAX_TRIS
+    };
     if exceeds_web_tri_cap {
-        warnings.push(format!(
-            "Output still has {after_tris} triangles (> {WEB_IMPORT_MAX_TRIS} web import cap in ALPHA LED Studio). Try a lower ratio."
-        ));
+        if config.preserve_instances {
+            warnings.push(format!(
+                "Output still exceeds Web instanced limits ({} unique tris / {} rendered tris). Try a lower ratio.",
+                inst_stats.unique_tris, inst_stats.rendered_tris
+            ));
+        } else {
+            warnings.push(format!(
+                "Output still has {after_tris} triangles (> {WEB_IMPORT_MAX_TRIS} web import cap in ALPHA LED Studio). Try a lower ratio."
+            ));
+        }
     }
 
     Ok(OptimizedSceneOutput {
@@ -1771,6 +1956,32 @@ where
         decoded_meshopt_bytes,
         passes_run,
         used_meshopt: use_meshopt,
+        preserved_instances: config.preserve_instances,
+        unique_tris: if config.preserve_instances {
+            inst_stats.unique_tris
+        } else {
+            final_analysis.unique_tris
+        },
+        draw_calls: if config.preserve_instances {
+            inst_stats.draw_calls
+        } else {
+            final_analysis.mesh_count
+        },
+        instanced_groups: if config.preserve_instances {
+            inst_stats.instanced_groups
+        } else {
+            0
+        },
+        total_instances: if config.preserve_instances {
+            inst_stats.total_instances
+        } else {
+            0
+        },
+        instance_vram_bytes: if config.preserve_instances {
+            inst_stats.instance_vram_bytes
+        } else {
+            0
+        },
         warnings,
         mesh_results,
     })
@@ -1878,6 +2089,12 @@ where
         decoded_meshopt_bytes: out.decoded_meshopt_bytes,
         passes_run: out.passes_run,
         used_meshopt: out.used_meshopt,
+        preserved_instances: out.preserved_instances,
+        unique_tris: out.unique_tris,
+        draw_calls: out.draw_calls,
+        instanced_groups: out.instanced_groups,
+        total_instances: out.total_instances,
+        instance_vram_bytes: out.instance_vram_bytes,
     })
 }
 
@@ -3413,6 +3630,363 @@ f 9 11 12
         assert_eq!(
             stamped_dim, 2048,
             "Auto->Meshopt fallback degraded texture to {stamped_dim}px despite VRAM <= 128 MiB"
+        );
+    }
+
+    #[test]
+    fn phase2_preserve_instances_keeps_repeated_groups_merges_singletons_prunes_orphans_and_stamps_schema2() {
+        use crate::types::StageMaterial;
+
+        let identity = [
+            1.0, 0.0, 0.0, 0.0,
+            0.0, 1.0, 0.0, 0.0,
+            0.0, 0.0, 1.0, 0.0,
+            0.0, 0.0, 0.0, 1.0,
+        ];
+        let mirrored = [
+            -1.0, 0.0, 0.0, 0.0,
+            0.0, 1.0, 0.0, 0.0,
+            0.0, 0.0, 1.0, 0.0,
+            0.0, 0.0, 0.0, 1.0,
+        ];
+        let non_affine = [
+            1.0, 0.0, 0.0, 0.01,
+            0.0, 1.0, 0.0, 0.0,
+            0.0, 0.0, 1.0, 0.0,
+            0.0, 0.0, 0.0, 1.0,
+        ];
+
+        let make_grid = |id: usize, name: &str, segs: usize, size: f32, mat: usize| -> StageMesh {
+            let mut positions = Vec::new();
+            let mut normals = Vec::new();
+            let mut uvs = Vec::new();
+            let mut indices = Vec::new();
+            for z in 0..=segs {
+                for x in 0..=segs {
+                    let fx = x as f32 / segs as f32;
+                    let fz = z as f32 / segs as f32;
+                    positions.push([fx * size, (fx * std::f32::consts::PI).sin() * 0.4 * size, fz * size]);
+                    normals.push([0.0, 1.0, 0.0]);
+                    uvs.push([fx, fz]);
+                }
+            }
+            let s = (segs + 1) as u32;
+            for z in 0..segs {
+                for x in 0..segs {
+                    let a = z as u32 * s + x as u32;
+                    let b = a + 1;
+                    let c = a + s;
+                    let d = c + 1;
+                    indices.extend_from_slice(&[a, c, b, b, c, d]);
+                }
+            }
+            StageMesh {
+                id,
+                name: name.to_string(),
+                positions,
+                normals,
+                uvs,
+                indices,
+                material_index: Some(mat),
+                has_skin_or_morph: false,
+            }
+        };
+
+        // Mesh 0: repeated chair (8x8 grid = 128 tris) -> 10 positive + 4 mirrored + 1 animated + 1 non-affine
+        let chair = make_grid(0, "ChairProto", 8, 0.5, 0);
+        // Mesh 1 & 2: two singleton static walls sharing Material 1 -> must merge into 1 chunk
+        let wall_a = make_grid(1, "WallA", 6, 4.0, 1);
+        let wall_b = make_grid(2, "WallB", 6, 4.0, 1);
+        // Mesh 3: LED display surface -> excluded from instancing & merge, stays locked
+        let led = make_grid(3, "LED_MAIN_SCREEN", 4, 8.0, 2);
+        // Mesh 4: orphan unreferenced mesh -> must be pruned cleanly
+        let orphan = make_grid(4, "UnusedOrphan", 6, 2.0, 1);
+
+        let mut nodes = Vec::new();
+        let mut root_nodes = Vec::new();
+        for i in 0..10 {
+            let mut m = identity;
+            m[12] = i as f32 * 1.0;
+            root_nodes.push(nodes.len());
+            nodes.push(StageNode {
+                name: format!("ChairPos_{i}"),
+                matrix: m,
+                mesh_index: Some(0),
+                children: vec![],
+                is_animated: false,
+            });
+        }
+        for i in 0..4 {
+            let mut m = mirrored;
+            m[12] = i as f32 * 1.0;
+            m[14] = 3.0;
+            root_nodes.push(nodes.len());
+            nodes.push(StageNode {
+                name: format!("ChairMir_{i}"),
+                matrix: m,
+                mesh_index: Some(0),
+                children: vec![],
+                is_animated: false,
+            });
+        }
+        root_nodes.push(nodes.len());
+        nodes.push(StageNode {
+            name: "ChairAnim".to_string(),
+            matrix: identity,
+            mesh_index: Some(0),
+            children: vec![],
+            is_animated: true,
+        });
+        root_nodes.push(nodes.len());
+        nodes.push(StageNode {
+            name: "ChairNonAffine".to_string(),
+            matrix: non_affine,
+            mesh_index: Some(0),
+            children: vec![],
+            is_animated: false,
+        });
+        root_nodes.push(nodes.len());
+        nodes.push(StageNode {
+            name: "WallNodeA".to_string(),
+            matrix: identity,
+            mesh_index: Some(1),
+            children: vec![],
+            is_animated: false,
+        });
+        let mut wall_b_mat = identity;
+        wall_b_mat[12] = 6.0;
+        root_nodes.push(nodes.len());
+        nodes.push(StageNode {
+            name: "WallNodeB".to_string(),
+            matrix: wall_b_mat,
+            mesh_index: Some(2),
+            children: vec![],
+            is_animated: false,
+        });
+        root_nodes.push(nodes.len());
+        nodes.push(StageNode {
+            name: "LED_MAIN_SCREEN".to_string(),
+            matrix: identity,
+            mesh_index: Some(3),
+            children: vec![],
+            is_animated: false,
+        });
+
+        let scene = StageScene {
+            name: "Phase2Instancing".to_string(),
+            root_nodes,
+            nodes,
+            meshes: vec![chair, wall_a, wall_b, led, orphan],
+            materials: vec![
+                StageMaterial { name: "ChairMat".to_string(), ..Default::default() },
+                StageMaterial { name: "WallMat".to_string(), ..Default::default() },
+                StageMaterial { name: "LedMat".to_string(), ..Default::default() },
+            ],
+            textures: vec![],
+            has_animations: true,
+            warnings: vec![],
+        };
+
+        let cfg = JobConfig {
+            ratio: 0.5,
+            target_error: 0.02,
+            fit_web_budget: true,
+            preserve_instances: true,
+            instance_min_count: 3,
+            ..Default::default()
+        };
+        let out = optimize_loaded_scene(
+            scene,
+            "phase2_instancing.glb",
+            512 * 1024,
+            &HashSet::new(),
+            &cfg,
+            &CancelToken::new(),
+            &mut |_| {},
+        )
+        .unwrap();
+
+        assert!(out.preserved_instances);
+        assert!(out.web_ready, "Expected web_ready, blocking: {:?}", out.web_blocking_reasons);
+        assert!(!out.used_meshopt, "Small Pure glTF 2.0 instanced GLB should stay universal");
+        // 2 instanced groups: 10 positive chairs + 4 mirrored chairs = 14 total instances
+        assert_eq!(out.instanced_groups, 2, "Expected 2 instanced groups (pos + mirrored)");
+        assert_eq!(out.total_instances, 14, "Expected 14 batched instances (10 pos + 4 mir)");
+        assert_eq!(out.instance_vram_bytes, 14 * 64);
+        // Draw calls: 2 instanced groups + 1 anim chair + 1 non-affine chair + 1 merged wall + 1 LED = 6
+        assert_eq!(out.draw_calls, 6, "Expected 6 draw calls");
+
+        let json_len = u32::from_le_bytes(out.glb_bytes[12..16].try_into().unwrap()) as usize;
+        let gltf: serde_json::Value =
+            serde_json::from_slice(&out.glb_bytes[20..20 + json_len]).unwrap();
+        // Orphan pruned + WallA/WallB merged => exactly 3 unique glTF meshes (ChairProto, LED, Merged_WallMat)
+        assert_eq!(
+            gltf["meshes"].as_array().unwrap().len(),
+            3,
+            "Expected 3 unique glTF meshes (chair proto + LED + merged wall, orphan pruned)"
+        );
+        assert!(gltf.get("extensionsRequired").is_none());
+        let stamp = &gltf["asset"]["extras"]["alphaMeshOptimizer"];
+        assert_eq!(stamp["schema"].as_u64(), Some(2));
+        assert_eq!(stamp["preserveInstances"].as_bool(), Some(true));
+        assert_eq!(stamp["instancedGroups"].as_u64(), Some(2));
+        assert_eq!(stamp["totalInstances"].as_u64(), Some(14));
+        assert_eq!(stamp["drawCalls"].as_u64(), Some(6));
+        assert_eq!(stamp["uniqueTris"].as_u64(), Some(out.unique_tris as u64));
+        assert_eq!(stamp["renderedTris"].as_u64(), Some(out.after_tris as u64));
+    }
+
+    #[test]
+    fn review_f04_orphan_only_prune_syncs_mesh_results_and_standalone_does_not_merge_singletons() {
+        use crate::types::StageMaterial;
+
+        let identity = [
+            1.0, 0.0, 0.0, 0.0,
+            0.0, 1.0, 0.0, 0.0,
+            0.0, 0.0, 1.0, 0.0,
+            0.0, 0.0, 0.0, 1.0,
+        ];
+        let make_box = |id: usize, name: &str, mat: usize| -> StageMesh {
+            StageMesh {
+                id,
+                name: name.to_string(),
+                positions: vec![
+                    [0.0, 0.0, 0.0],
+                    [1.0, 0.0, 0.0],
+                    [1.0, 1.0, 0.0],
+                    [0.0, 1.0, 0.0],
+                ],
+                normals: vec![[0.0, 0.0, 1.0]; 4],
+                uvs: vec![[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]],
+                indices: vec![0, 1, 2, 0, 2, 3],
+                material_index: Some(mat),
+                has_skin_or_morph: false,
+            }
+        };
+
+        // Case A: orphan-only pruning with fit_web_budget=true & preserve_instances=true (zero singleton merges)
+        let mut nodes_a = Vec::new();
+        let mut roots_a = Vec::new();
+        for i in 0..6 {
+            let mut m = identity;
+            m[12] = i as f32 * 2.0;
+            roots_a.push(nodes_a.len());
+            nodes_a.push(StageNode {
+                name: format!("Chair_{i}"),
+                matrix: m,
+                mesh_index: Some(0),
+                children: vec![],
+                is_animated: false,
+            });
+        }
+        let scene_a = StageScene {
+            name: "OrphanOnly".to_string(),
+            root_nodes: roots_a,
+            nodes: nodes_a,
+            meshes: vec![make_box(0, "ChairProto", 0), make_box(1, "UnusedOrphan", 0)],
+            materials: vec![StageMaterial { name: "ChairMat".to_string(), ..Default::default() }],
+            textures: vec![],
+            has_animations: false,
+            warnings: vec![],
+        };
+        let out_a = optimize_loaded_scene(
+            scene_a,
+            "orphan_only.glb",
+            64 * 1024,
+            &HashSet::new(),
+            &JobConfig {
+                fit_web_budget: true,
+                preserve_instances: true,
+                instance_min_count: 3,
+                ..Default::default()
+            },
+            &CancelToken::new(),
+            &mut |_| {},
+        )
+        .unwrap();
+        assert_eq!(out_a.mesh_results.len(), 1, "mesh_results must drop pruned orphan mesh");
+        assert_eq!(out_a.mesh_results[0].index, 0);
+        assert_eq!(out_a.mesh_results[0].name, "ChairProto");
+
+        // Case B: standalone preserve_instances=true (fit_web_budget=false, merge_static=false)
+        // must prune orphans without unexpectedly merging singleton static walls
+        let mut nodes_b = Vec::new();
+        let mut roots_b = Vec::new();
+        for i in 0..6 {
+            let mut m = identity;
+            m[12] = i as f32 * 2.0;
+            roots_b.push(nodes_b.len());
+            nodes_b.push(StageNode {
+                name: format!("Chair_{i}"),
+                matrix: m,
+                mesh_index: Some(0),
+                children: vec![],
+                is_animated: false,
+            });
+        }
+        roots_b.push(nodes_b.len());
+        nodes_b.push(StageNode {
+            name: "WallNodeA".to_string(),
+            matrix: identity,
+            mesh_index: Some(1),
+            children: vec![],
+            is_animated: false,
+        });
+        let mut wb = identity;
+        wb[12] = 5.0;
+        roots_b.push(nodes_b.len());
+        nodes_b.push(StageNode {
+            name: "WallNodeB".to_string(),
+            matrix: wb,
+            mesh_index: Some(2),
+            children: vec![],
+            is_animated: false,
+        });
+        let scene_b = StageScene {
+            name: "StandalonePreserve".to_string(),
+            root_nodes: roots_b,
+            nodes: nodes_b,
+            meshes: vec![
+                make_box(0, "ChairProto", 0),
+                make_box(1, "WallA", 1),
+                make_box(2, "WallB", 1),
+                make_box(3, "UnusedOrphan", 1),
+            ],
+            materials: vec![
+                StageMaterial { name: "ChairMat".to_string(), ..Default::default() },
+                StageMaterial { name: "WallMat".to_string(), ..Default::default() },
+            ],
+            textures: vec![],
+            has_animations: false,
+            warnings: vec![],
+        };
+        let out_b = optimize_loaded_scene(
+            scene_b,
+            "standalone.glb",
+            64 * 1024,
+            &HashSet::new(),
+            &JobConfig {
+                fit_web_budget: false,
+                merge_static_by_material: false,
+                preserve_instances: true,
+                instance_min_count: 3,
+                ..Default::default()
+            },
+            &CancelToken::new(),
+            &mut |_| {},
+        )
+        .unwrap();
+        let jl = u32::from_le_bytes(out_b.glb_bytes[12..16].try_into().unwrap()) as usize;
+        let gltf: serde_json::Value = serde_json::from_slice(&out_b.glb_bytes[20..20 + jl]).unwrap();
+        assert_eq!(
+            gltf["meshes"].as_array().unwrap().len(),
+            3,
+            "Standalone --preserve-instances must prune orphan but NOT merge WallA+WallB"
+        );
+        assert_eq!(out_b.mesh_results.len(), 3);
+        assert_eq!(
+            out_b.mesh_results.iter().map(|r| r.index).collect::<Vec<_>>(),
+            vec![0, 1, 2]
         );
     }
 }

@@ -694,6 +694,132 @@ async function main() {
     assert.equal(importedEncStage.meshes.length, 3);
     assert.equal(importedEncStage.meshes[2].p.length / 9, 32, 'LUMIENC1 repacked stage must preserve Main_LED_Wall at 32 tris');
 
+    // 5. Verify Phase 2 --preserve-instances <-> LumiStage Web Phase 1 Importer.gltf({ instancing: true })
+    const instIn = path.join(tmpDir, 'inst-input.glb');
+    const instOut = path.join(tmpDir, 'inst-output.glb');
+    {
+      // Build 12 repeated chair nodes sharing 1 mesh + 2 singleton walls sharing 1 material + 1 LED screen
+      const grid = makeDenseSphereBuffers(8, 12);
+      const wallA = makeDenseSphereBuffers(4, 6);
+      const wallB = makeDenseSphereBuffers(4, 6);
+      const led = makePlanarLedBuffers();
+      const chunks = [];
+      let byteOff = 0;
+      const bvs = [];
+      const accs = [];
+      const pushBuf = (arr, compType, type, count, minmax) => {
+        const raw = Buffer.from(arr.buffer, arr.byteOffset, arr.byteLength);
+        const pad = (4 - (raw.length % 4)) % 4;
+        const off = byteOff;
+        chunks.push(raw);
+        if (pad) chunks.push(Buffer.alloc(pad));
+        byteOff += raw.length + pad;
+        const bvIdx = bvs.length;
+        bvs.push({ buffer: 0, byteOffset: off, byteLength: raw.length });
+        const accIdx = accs.length;
+        const acc = { bufferView: bvIdx, componentType: compType, count, type };
+        if (minmax) { acc.min = minmax.min; acc.max = minmax.max; }
+        accs.push(acc);
+        return accIdx;
+      };
+      const addMesh = (name, g, matIdx) => {
+        const pArr = g.pos;
+        const nArr = g.nrm;
+        const uArr = g.uv;
+        const iArr = g.idx;
+        const min = [Infinity, Infinity, Infinity], max = [-Infinity, -Infinity, -Infinity];
+        for (let i = 0; i < pArr.length; i += 3) {
+          for (let k = 0; k < 3; k++) {
+            if (pArr[i + k] < min[k]) min[k] = pArr[i + k];
+            if (pArr[i + k] > max[k]) max[k] = pArr[i + k];
+          }
+        }
+        const pos = pushBuf(pArr, 5126, 'VEC3', pArr.length / 3, { min, max });
+        const nrm = pushBuf(nArr, 5126, 'VEC3', nArr.length / 3);
+        const uv = pushBuf(uArr, 5126, 'VEC2', uArr.length / 2);
+        const idx = pushBuf(iArr, 5125, 'SCALAR', iArr.length);
+        return { name, primitives: [{ attributes: { POSITION: pos, NORMAL: nrm, TEXCOORD_0: uv }, indices: idx, material: matIdx }] };
+      };
+      const meshes = [
+        addMesh('ChairProto', grid, 0),
+        addMesh('WallA', wallA, 1),
+        addMesh('WallB', wallB, 1),
+        addMesh('Main_LED_Wall', led, 2),
+      ];
+      const nodes = [];
+      for (let i = 0; i < 12; i++) {
+        nodes.push({ name: `Chair_${i}`, mesh: 0, translation: [i * 1.0, 0, 0] });
+      }
+      for (let i = 0; i < 4; i++) {
+        nodes.push({ name: `ChairMir_${i}`, mesh: 0, translation: [i * 1.0, 0, 2], scale: [-1, 1, 1] });
+      }
+      nodes.push({ name: 'WallNodeA', mesh: 1, translation: [0, 0, 5] });
+      nodes.push({ name: 'WallNodeB', mesh: 2, translation: [6, 0, 5] });
+      nodes.push({ name: 'Main_LED_Wall', mesh: 3, translation: [0, 2, -5] });
+      const gltfJson = {
+        asset: { version: '2.0' },
+        scene: 0,
+        scenes: [{ nodes: nodes.map((_, i) => i) }],
+        nodes,
+        meshes,
+        materials: [
+          { name: 'ChairMat', pbrMetallicRoughness: { baseColorFactor: [1, 1, 1, 1] } },
+          { name: 'WallMat', pbrMetallicRoughness: { baseColorFactor: [0.5, 0.5, 0.5, 1] } },
+          { name: 'LedMat', pbrMetallicRoughness: { baseColorFactor: [0, 0, 0, 1] } },
+        ],
+        accessors: accs,
+        bufferViews: bvs,
+        buffers: [{ byteLength: byteOff }],
+      };
+      let jsonBuf = Buffer.from(JSON.stringify(gltfJson), 'utf8');
+      const jPad = (4 - (jsonBuf.length % 4)) % 4;
+      if (jPad) jsonBuf = Buffer.concat([jsonBuf, Buffer.alloc(jPad, 0x20)]);
+      const binBuf = Buffer.concat(chunks);
+      const total = 12 + 8 + jsonBuf.length + 8 + binBuf.length;
+      const hdr = Buffer.alloc(12);
+      hdr.writeUInt32LE(0x46546c67, 0);
+      hdr.writeUInt32LE(2, 4);
+      hdr.writeUInt32LE(total, 8);
+      const jh = Buffer.alloc(8);
+      jh.writeUInt32LE(jsonBuf.length, 0);
+      jh.writeUInt32LE(0x4e4f534a, 4);
+      const bh = Buffer.alloc(8);
+      bh.writeUInt32LE(binBuf.length, 0);
+      bh.writeUInt32LE(0x004e4942, 4);
+      fs.writeFileSync(instIn, Buffer.concat([hdr, jh, jsonBuf, bh, binBuf]));
+    }
+    const instRep = JSON.parse(
+      runCli(['optimize', toWinPath(instIn), '-o', toWinPath(instOut), '--fit-web', '--preserve-instances'])
+    );
+    assert.equal(instRep.preservedInstances, true);
+    assert.equal(instRep.instancedGroups, 2);
+    assert.equal(instRep.totalInstances, 16);
+    assert.equal(instRep.drawCalls, 4, 'Expected 4 draw calls (pos + mirrored chair batches + 1 merged wall + 1 LED)');
+    const instBytes = fs.readFileSync(instOut);
+    const instJl = instBytes.readUInt32LE(12);
+    const instJson = JSON.parse(instBytes.subarray(20, 20 + instJl).toString('utf8'));
+    assert.equal(instJson.extensionsRequired, undefined, 'Phase 2 instanced GLB should emit Pure glTF 2.0');
+    assert.equal(instJson.asset?.extras?.alphaMeshOptimizer?.schema, 2);
+    assert.equal(instJson.asset?.extras?.alphaMeshOptimizer?.preserveInstances, true);
+    const importedInst = await Importer.gltf(
+      {
+        name: 'inst-output.glb',
+        arrayBuffer: async () => instBytes.buffer.slice(instBytes.byteOffset, instBytes.byteOffset + instBytes.byteLength),
+      },
+      new Map(),
+      { instancing: true, minInstances: 3 }
+    );
+    assert.equal(importedInst.warnings.length, 0);
+    assert.equal(importedInst.meshes.length, 4, 'LumiStage Web Phase 1 Importer.gltf must load into 4 draw calls');
+    assert.equal(instRep.instancedGroups, importedInst.instancingStats.instancedBatches, 'instancedGroups must match LumiStage Web');
+    assert.equal(instRep.totalInstances, importedInst.instancingStats.totalInstances, 'totalInstances must match LumiStage Web');
+    assert.equal(instRep.uniqueTris, importedInst.instancingStats.uniqueTris, 'uniqueTris must match LumiStage Web per-batch GPU count');
+    assert.equal(instJson.asset?.extras?.alphaMeshOptimizer?.uniqueTris, importedInst.instancingStats.uniqueTris);
+    assert.equal(instJson.asset?.extras?.alphaMeshOptimizer?.renderedTris, importedInst.instancingStats.renderedTris);
+    const batchedChair = importedInst.meshes.find((m) => m.isInstanced && !m.instanceMirrored);
+    assert.ok(batchedChair, 'LumiStage Web Phase 1 Importer.gltf must produce an isInstanced batch');
+    assert.equal(batchedChair.instanceCount, 12);
+
     console.log('CROSS-RUNTIME ROUNDTRIP OK:', {
       glbBeforeTris: glbReport.beforeTris,
       glbAfterTris: glbReport.afterTris,
@@ -705,6 +831,8 @@ async function main() {
       realProjectOutBytes,
       charBytesBefore: pakRepChars.characterBytesBefore,
       charBytesAfter: pakRepChars.characterBytesAfter,
+      instDrawCalls: importedInst.meshes.length,
+      instCount: batchedChair.instanceCount,
     });
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });

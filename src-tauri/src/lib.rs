@@ -78,6 +78,9 @@ fn default_video_crf() -> u8 {
 fn default_video_audio_kbps() -> u32 {
     128
 }
+fn default_instance_min_count_ipc() -> usize {
+    mesh_opt_core::types::DEFAULT_INSTANCE_MIN_COUNT
+}
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -91,6 +94,10 @@ pub struct OptimizeRequest {
     pub strip_textures: bool,
     #[serde(default)]
     pub merge_static_by_material: bool,
+    #[serde(default)]
+    pub preserve_instances: bool,
+    #[serde(default = "default_instance_min_count_ipc")]
+    pub instance_min_count: usize,
     #[serde(default = "default_true_ipc")]
     pub fit_web_budget: bool,
     #[serde(default)]
@@ -118,6 +125,8 @@ impl std::fmt::Debug for OptimizeRequest {
             .field("webp_quality", &self.webp_quality)
             .field("strip_textures", &self.strip_textures)
             .field("merge_static_by_material", &self.merge_static_by_material)
+            .field("preserve_instances", &self.preserve_instances)
+            .field("instance_min_count", &self.instance_min_count)
             .field("fit_web_budget", &self.fit_web_budget)
             .field("export_compat", &self.export_compat)
             .field("locked_meshes", &self.locked_meshes)
@@ -214,6 +223,8 @@ async fn optimize_stage(
         strip_textures: req.strip_textures,
         use_auto_locks: false, // UI passes explicit final lock set
         merge_static_by_material: req.merge_static_by_material,
+        preserve_instances: req.preserve_instances,
+        instance_min_count: req.instance_min_count.max(2),
         fit_web_budget: req.fit_web_budget,
         export_compat: req.export_compat,
         locked_meshes: req.locked_meshes.into_iter().collect::<HashSet<_>>(),

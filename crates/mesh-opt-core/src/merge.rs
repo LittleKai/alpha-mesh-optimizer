@@ -170,6 +170,149 @@ pub fn merge_static_by_material(
     Ok(count)
 }
 
+pub(crate) fn is_affine_mat4(m: &[f32; 16]) -> bool {
+    m[3].abs() <= 1e-6 && m[7].abs() <= 1e-6 && m[11].abs() <= 1e-6 && (m[15] - 1.0).abs() <= 1e-6
+}
+
+fn det3x3_f64(m: &[f32; 16]) -> f64 {
+    let a00 = m[0] as f64;
+    let a01 = m[4] as f64;
+    let a02 = m[8] as f64;
+    let a10 = m[1] as f64;
+    let a11 = m[5] as f64;
+    let a12 = m[9] as f64;
+    let a20 = m[2] as f64;
+    let a21 = m[6] as f64;
+    let a22 = m[10] as f64;
+    a00 * (a11 * a22 - a12 * a21) - a01 * (a10 * a22 - a12 * a20) + a02 * (a10 * a21 - a11 * a20)
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct InstancingStats {
+    pub draw_calls: usize,
+    pub unique_tris: usize,
+    pub rendered_tris: usize,
+    pub instanced_groups: usize,
+    pub total_instances: usize,
+    pub instance_vram_bytes: u64,
+}
+
+/// Computes GPU instancing metrics mirroring `Importer.gltf` (`01-math-webgl.js`) and
+/// `inspectImportPrecheck` (`02-mapping-spatial.js`) in LumiStage Web Phase 1:
+/// static, non-LED, non-animated, non-skinned/morphed, affine nodes sharing `mesh_idx` with
+/// combined `count >= min_instances` split into 1 or 2 parity batches (`pos`, `mirrored`), and
+/// `unique_tris` sums triangles per emitted GPU mesh.
+pub(crate) fn compute_instancing_stats(
+    scene: &StageScene,
+    min_instances: usize,
+) -> InstancingStats {
+    let min_inst = min_instances.max(2);
+    let mut eligible_groups: HashMap<usize, (usize, bool, bool)> = HashMap::new();
+    let mut individual_draws = 0usize;
+    let mut individual_unique_tris = 0usize;
+    let mut rendered_tris = 0usize;
+
+    if scene.nodes.is_empty() {
+        for mesh in &scene.meshes {
+            let t = mesh.tri_count();
+            rendered_tris = rendered_tris.saturating_add(t);
+            individual_unique_tris = individual_unique_tris.saturating_add(t);
+            individual_draws += 1;
+        }
+    } else {
+        struct StatsCtx<'a> {
+            scene: &'a StageScene,
+            eligible_groups: &'a mut HashMap<usize, (usize, bool, bool)>,
+            individual_draws: &'a mut usize,
+            individual_unique_tris: &'a mut usize,
+            rendered_tris: &'a mut usize,
+            visited: HashSet<usize>,
+        }
+        fn walk_stats(
+            ctx: &mut StatsCtx<'_>,
+            node_idx: usize,
+            parent_mat: &[f32; 16],
+            parent_animated: bool,
+        ) {
+            if node_idx >= ctx.scene.nodes.len() || !ctx.visited.insert(node_idx) {
+                return;
+            }
+            let nd = &ctx.scene.nodes[node_idx];
+            let world = mul_mat4(parent_mat, &nd.matrix);
+            let animated = parent_animated || nd.is_animated;
+            if let Some(mi) = nd.mesh_index {
+                if let Some(mesh) = ctx.scene.meshes.get(mi) {
+                    let t = mesh.tri_count();
+                    *ctx.rendered_tris = ctx.rendered_tris.saturating_add(t);
+                    let mat = mesh.material_index.and_then(|idx| ctx.scene.materials.get(idx));
+                    let excluded = animated
+                        || mesh.has_skin_or_morph
+                        || is_led_display_surface(mesh, &nd.name, mat)
+                        || !is_affine_mat4(&world);
+                    if !excluded {
+                        let mirrored = det3x3_f64(&world) < 0.0;
+                        let entry = ctx.eligible_groups.entry(mi).or_insert((0, false, false));
+                        entry.0 += 1;
+                        if mirrored {
+                            entry.2 = true;
+                        } else {
+                            entry.1 = true;
+                        }
+                    } else {
+                        *ctx.individual_draws += 1;
+                        *ctx.individual_unique_tris =
+                            ctx.individual_unique_tris.saturating_add(t);
+                    }
+                }
+            }
+            for &child in &nd.children {
+                walk_stats(ctx, child, &world, animated);
+            }
+            ctx.visited.remove(&node_idx);
+        }
+
+        let roots = resolve_roots(scene);
+        let mut ctx = StatsCtx {
+            scene,
+            eligible_groups: &mut eligible_groups,
+            individual_draws: &mut individual_draws,
+            individual_unique_tris: &mut individual_unique_tris,
+            rendered_tris: &mut rendered_tris,
+            visited: HashSet::new(),
+        };
+        for r in roots {
+            walk_stats(&mut ctx, r, &IDENTITY_MAT4, false);
+        }
+    }
+
+    let mut draw_calls = individual_draws;
+    let mut unique_tris = individual_unique_tris;
+    let mut instanced_groups = 0usize;
+    let mut total_instances = 0usize;
+    for (mi, (count, has_pos, has_neg)) in eligible_groups {
+        let mesh_tris = scene.meshes.get(mi).map_or(0, StageMesh::tri_count);
+        if count >= min_inst {
+            let batches = usize::from(has_pos) + usize::from(has_neg);
+            draw_calls += batches;
+            instanced_groups += batches;
+            total_instances = total_instances.saturating_add(count);
+            unique_tris = unique_tris.saturating_add(mesh_tris.saturating_mul(batches));
+        } else {
+            draw_calls += count;
+            unique_tris = unique_tris.saturating_add(mesh_tris.saturating_mul(count));
+        }
+    }
+    let instance_vram_bytes = (total_instances as u64).saturating_mul(64);
+    InstancingStats {
+        draw_calls,
+        unique_tris,
+        rendered_tris,
+        instanced_groups,
+        total_instances,
+        instance_vram_bytes,
+    }
+}
+
 /// Same as [`merge_static_by_material`], also returning the remapped `locked_set`
 /// aligned to the post-merge `scene.meshes` indices (newly merged static chunks are unlocked).
 pub(crate) fn merge_static_by_material_with_remap(
@@ -177,10 +320,25 @@ pub(crate) fn merge_static_by_material_with_remap(
     locked_set: &HashSet<usize>,
     cancel: &CancelToken,
 ) -> Result<(usize, HashSet<usize>), OptError> {
+    merge_static_by_material_selective(scene, locked_set, None, cancel)
+}
+
+/// Selective static merge: when `preserve_min_instances` is `Some(min_inst)`, repeated static
+/// affine groups sharing `(mesh_idx, mirrored)` with `count >= min_inst` stay unmerged so
+/// GPU-instancing renderers (LumiStage Web Phase 1 + Blender Linked Instances) render them in
+/// 1 draw call while singletons/pairs (`count < min_inst`) still merge by material and orphan
+/// meshes are pruned.
+pub(crate) fn merge_static_by_material_selective(
+    scene: &mut StageScene,
+    locked_set: &HashSet<usize>,
+    preserve_min_instances: Option<usize>,
+    cancel: &CancelToken,
+) -> Result<(usize, HashSet<usize>), OptError> {
     if scene.meshes.len() < 2 && scene.nodes.len() < 2 {
         return Ok((0, locked_set.clone()));
     }
 
+    let min_inst = preserve_min_instances.map(|n| n.max(2));
     let mut groups: BTreeMap<Option<usize>, Vec<MergeInstance>> = BTreeMap::new();
     let mut kept_mesh_counts: HashMap<usize, usize> = HashMap::new();
 
@@ -204,7 +362,7 @@ pub(crate) fn merge_static_by_material_with_remap(
         struct WalkCtx<'a> {
             scene: &'a StageScene,
             locked_set: &'a HashSet<usize>,
-            groups: &'a mut BTreeMap<Option<usize>, Vec<MergeInstance>>,
+            eligible_instances: &'a mut Vec<MergeInstance>,
             kept_mesh_counts: &'a mut HashMap<usize, usize>,
             visited: HashSet<usize>,
         }
@@ -228,14 +386,11 @@ pub(crate) fn merge_static_by_material_with_remap(
                     if is_protected_instance(mesh, mi, &nd.name, mat, animated, ctx.locked_set) {
                         *ctx.kept_mesh_counts.entry(mi).or_default() += 1;
                     } else {
-                        ctx.groups
-                            .entry(mesh.material_index)
-                            .or_default()
-                            .push(MergeInstance {
-                                node_idx: Some(node_idx),
-                                mesh_idx: mi,
-                                world,
-                            });
+                        ctx.eligible_instances.push(MergeInstance {
+                            node_idx: Some(node_idx),
+                            mesh_idx: mi,
+                            world,
+                        });
                     }
                 }
             }
@@ -247,15 +402,45 @@ pub(crate) fn merge_static_by_material_with_remap(
         }
 
         let roots = resolve_roots(scene);
+        let mut eligible_instances: Vec<MergeInstance> = Vec::new();
         let mut ctx = WalkCtx {
             scene,
             locked_set,
-            groups: &mut groups,
+            eligible_instances: &mut eligible_instances,
             kept_mesh_counts: &mut kept_mesh_counts,
             visited: HashSet::new(),
         };
         for r in roots {
             walk(&mut ctx, r, &IDENTITY_MAT4, false);
+        }
+
+        let mut preserved_buckets: HashSet<(usize, bool)> = HashSet::new();
+        if let Some(threshold) = min_inst {
+            let mut bucket_counts: HashMap<(usize, bool), usize> = HashMap::new();
+            for inst in &eligible_instances {
+                if is_affine_mat4(&inst.world) {
+                    let mirrored = det3x3_f64(&inst.world) < 0.0;
+                    *bucket_counts.entry((inst.mesh_idx, mirrored)).or_default() += 1;
+                }
+            }
+            for (key, cnt) in bucket_counts {
+                if cnt >= threshold {
+                    preserved_buckets.insert(key);
+                }
+            }
+        }
+
+        for inst in eligible_instances {
+            let preserve_this = min_inst.is_some()
+                && (!is_affine_mat4(&inst.world)
+                    || preserved_buckets
+                        .contains(&(inst.mesh_idx, det3x3_f64(&inst.world) < 0.0)));
+            if preserve_this {
+                *kept_mesh_counts.entry(inst.mesh_idx).or_default() += 1;
+            } else {
+                let mat_idx = scene.meshes[inst.mesh_idx].material_index;
+                groups.entry(mat_idx).or_default().push(inst);
+            }
         }
     }
 
@@ -271,7 +456,9 @@ pub(crate) fn merge_static_by_material_with_remap(
         }
     }
 
-    if mergeable_groups.is_empty() {
+    let has_orphan_meshes =
+        min_inst.is_some() && !scene.nodes.is_empty() && kept_mesh_counts.len() < scene.meshes.len();
+    if mergeable_groups.is_empty() && !has_orphan_meshes {
         return Ok((0, locked_set.clone()));
     }
 
@@ -822,5 +1009,121 @@ mod tests {
         assert_eq!(merged, 2);
         assert_eq!(scene.meshes.len(), 1);
         assert_eq!(scene.meshes[0].tri_count(), 4);
+    }
+
+    #[test]
+    fn review_f03_compute_instancing_stats_matches_lumistage_web_parity() {
+        let mut mir = IDENTITY_MAT4;
+        mir[0] = -1.0;
+        let mut non_affine = IDENTITY_MAT4;
+        non_affine[3] = 0.01;
+
+        let mut nodes = Vec::new();
+        let mut roots = Vec::new();
+        // Mesh 0 (Chair, 2 tris): 10 pos + 1 mir + 1 anim + 1 non-affine
+        for i in 0..10 {
+            let mut m = IDENTITY_MAT4;
+            m[12] = i as f32;
+            roots.push(nodes.len());
+            nodes.push(StageNode {
+                name: format!("ChairPos_{i}"),
+                matrix: m,
+                mesh_index: Some(0),
+                children: vec![],
+                is_animated: false,
+            });
+        }
+        roots.push(nodes.len());
+        nodes.push(StageNode {
+            name: "ChairMir_0".to_string(),
+            matrix: mir,
+            mesh_index: Some(0),
+            children: vec![],
+            is_animated: false,
+        });
+        roots.push(nodes.len());
+        nodes.push(StageNode {
+            name: "ChairAnim".to_string(),
+            matrix: IDENTITY_MAT4,
+            mesh_index: Some(0),
+            children: vec![],
+            is_animated: true,
+        });
+        roots.push(nodes.len());
+        nodes.push(StageNode {
+            name: "ChairNonAffine".to_string(),
+            matrix: non_affine,
+            mesh_index: Some(0),
+            children: vec![],
+            is_animated: false,
+        });
+        // Mesh 1 (Bracket, 2 tris): 2 pos + 2 mir (combined 4 >= 3 -> 2 instanced batches)
+        for i in 0..2 {
+            roots.push(nodes.len());
+            nodes.push(StageNode {
+                name: format!("BracketPos_{i}"),
+                matrix: IDENTITY_MAT4,
+                mesh_index: Some(1),
+                children: vec![],
+                is_animated: false,
+            });
+            roots.push(nodes.len());
+            nodes.push(StageNode {
+                name: format!("BracketMir_{i}"),
+                matrix: mir,
+                mesh_index: Some(1),
+                children: vec![],
+                is_animated: false,
+            });
+        }
+        // Mesh 2 (SmallProp, 2 tris): 2 pos (< 3 -> 2 unbatched draws)
+        for i in 0..2 {
+            roots.push(nodes.len());
+            nodes.push(StageNode {
+                name: format!("Prop_{i}"),
+                matrix: IDENTITY_MAT4,
+                mesh_index: Some(2),
+                children: vec![],
+                is_animated: false,
+            });
+        }
+        // Mesh 3 (LED_MAIN_SCREEN, 2 tris): 4 pos (excluded as LED -> 4 individual draws)
+        for i in 0..4 {
+            roots.push(nodes.len());
+            nodes.push(StageNode {
+                name: format!("LED_MAIN_SCREEN_{i}"),
+                matrix: IDENTITY_MAT4,
+                mesh_index: Some(3),
+                children: vec![],
+                is_animated: false,
+            });
+        }
+
+        let scene = StageScene {
+            name: "WebParity".to_string(),
+            root_nodes: roots,
+            nodes,
+            meshes: vec![
+                make_quad("Chair", Some(0)),
+                make_quad("Bracket", Some(0)),
+                make_quad("SmallProp", Some(0)),
+                make_quad("LED_MAIN_SCREEN", Some(1)),
+            ],
+            materials: vec![
+                StageMaterial { name: "Metal".to_string(), ..Default::default() },
+                StageMaterial { name: "LedMat".to_string(), ..Default::default() },
+            ],
+            textures: vec![],
+            has_animations: true,
+            warnings: vec![],
+        };
+
+        let stats = compute_instancing_stats(&scene, 3);
+        assert_eq!(stats.instanced_groups, 4, "Mesh 0 (pos+mir) + Mesh 1 (pos+mir) = 4 instanced batches");
+        assert_eq!(stats.total_instances, 15, "11 Chair + 4 Bracket = 15 GPU instances");
+        assert_eq!(stats.draw_calls, 12, "4 batches + 2 excluded Chair + 2 unbatched Prop + 4 LED = 12");
+        assert_eq!(stats.unique_tris, 24, "12 emitted GPU meshes * 2 tris = 24 unique GPU tris");
+        assert_eq!(stats.rendered_tris, 46, "23 total rendered instances * 2 tris = 46");
+        assert_eq!(stats.instance_vram_bytes, 15 * 64);
     }
 }

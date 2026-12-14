@@ -181,6 +181,12 @@ interface OptimizationReport {
   decodedMeshoptBytes: number;
   passesRun: number;
   usedMeshopt?: boolean;
+  preservedInstances?: boolean;
+  uniqueTris?: number;
+  drawCalls?: number;
+  instancedGroups?: number;
+  totalInstances?: number;
+  instanceVramBytes?: number;
 }
 
 interface UpdateInfo {
@@ -268,6 +274,7 @@ const state = {
   texMode: '2048' as '2048' | '1024' | 'keep' | 'strip',
   exportCompat: 'auto' as 'auto' | 'universal' | 'meshopt',
   mergeStatic: false,
+  preserveInstances: false,
   fitWebBudget: true,
   optimizeCharacters: false,
   optimizeVideos: false,
@@ -646,6 +653,8 @@ async function runOptimize(mode: 'glb' | 'ledstudio' = 'glb') {
         webpQuality: 0.80,
         stripTextures,
         mergeStaticByMaterial: state.mergeStatic,
+        preserveInstances: state.preserveInstances,
+        instanceMinCount: 3,
         fitWebBudget: state.fitWebBudget,
         exportCompat: state.exportCompat,
         lockedMeshes: Array.from(state.lockedMeshes),
@@ -1317,6 +1326,11 @@ function render() {
                     ? `<span>· ${esc(state.result.usedMeshopt ? t(L, 'Meshopt Web', 'Meshopt Web') : t(L, 'glTF 2.0 chuẩn (Blender + Web)', 'Pure glTF 2.0 (Blender + Web)'))}</span>`
                     : ''
                 }
+                ${
+                  state.result.preservedInstances && (state.result.instancedGroups ?? 0) > 0
+                    ? `<span>· ${esc(t(L, `GPU Instancing: ${state.result.instancedGroups} nhóm (${(state.result.totalInstances ?? 0).toLocaleString()} bản sao · ${state.result.drawCalls ?? state.result.meshCount} draw calls)`, `GPU Instancing: ${state.result.instancedGroups} groups (${(state.result.totalInstances ?? 0).toLocaleString()} inst · ${state.result.drawCalls ?? state.result.meshCount} draw calls)`))}</span>`
+                    : ''
+                }
                 <span>· ${state.result.elapsedMs.toLocaleString()} ms</span>
               </div>
               <div class="result-path">${esc(t(L, 'Đầu ra:', 'Output:'))} <code>${esc(state.result.outputPath)}</code> — ${esc(
@@ -1493,6 +1507,16 @@ function render() {
                 }
               </div>
               <div class="toggle-card-desc">${esc(t(L, 'Giảm mạnh số lượng mesh con & draw calls để giữ FPS cao trên Web; màn LED và mesh đã khóa vẫn giữ riêng.', 'Dramatically reduces sub-mesh draw calls for smooth Web FPS while keeping LED screens and locked meshes separate.'))}</div>
+            </div>
+          </label>
+
+          <label class="toggle-card" for="preserveInstancesCheck">
+            <input id="preserveInstancesCheck" type="checkbox" ${state.preserveInstances ? 'checked' : ''} ${state.busy ? 'disabled' : ''} />
+            <div class="toggle-card-body">
+              <div class="toggle-card-head">
+                <span>${esc(t(L, 'Giữ GPU instances (glTF 2.0 chuẩn — LumiStage mới & Blender)', 'Preserve GPU instances (Pure glTF 2.0 — Web Phase 1 & Blender)'))}</span>
+              </div>
+              <div class="toggle-card-desc">${esc(t(L, 'Giữ các vật thể lặp lại (>= 3 bản sao như ghế/truss) dùng chung 1 mesh mẫu thay vì merge phẳng: file nhỏ 5–10× và giữ chi tiết khung ghế cao hơn (cần LumiStage Web đã hỗ trợ GPU Instancing).', 'Keeps repeated static objects (>= 3 copies such as chairs/trusses) sharing one prototype mesh instead of flat-merging: 5–10x smaller GLB and higher chair detail (requires LumiStage Web with GPU Instancing).'))}</div>
             </div>
           </label>
 
@@ -1723,6 +1747,11 @@ function wireEvents() {
   const mergeStaticCheck = document.getElementById('mergeStaticCheck') as HTMLInputElement | null;
   mergeStaticCheck?.addEventListener('change', () => {
     state.mergeStatic = mergeStaticCheck.checked;
+  });
+
+  const preserveInstancesCheck = document.getElementById('preserveInstancesCheck') as HTMLInputElement | null;
+  preserveInstancesCheck?.addEventListener('change', () => {
+    state.preserveInstances = preserveInstancesCheck.checked;
   });
 
   const optimizeCharsCheck = document.getElementById('optimizeCharsCheck') as HTMLInputElement | null;

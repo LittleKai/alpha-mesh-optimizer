@@ -658,6 +658,77 @@ pub fn evaluate_web_hard_block(
     reasons
 }
 
+/// Instancing-aware Web hard-block evaluator mirroring `IMPORT_HARD_LIMITS.stage` in LumiStage Web Phase 1.
+#[allow(clippy::too_many_arguments)]
+pub fn evaluate_web_hard_block_instanced(
+    report: &AnalysisReport,
+    decoded_meshopt_bytes: usize,
+    unique_tris: usize,
+    rendered_tris: usize,
+    draw_calls: usize,
+    total_instances: usize,
+    instance_vram_bytes: u64,
+) -> Vec<String> {
+    let mut reasons = Vec::new();
+    if report.file_bytes > WEB_STAGE_MAX_BYTES {
+        reasons.push(format!(
+            "{:.1} MB (> {} MB Web limit)",
+            report.file_bytes as f64 / 1_048_576.0,
+            WEB_STAGE_MAX_BYTES / 1_048_576
+        ));
+    }
+    if decoded_meshopt_bytes > WEB_STAGE_MAX_MESHOPT_DECODED_BYTES {
+        reasons.push(format!(
+            "Meshopt decoded ~{:.1} MiB (> {} MiB Web limit)",
+            decoded_meshopt_bytes as f64 / 1_048_576.0,
+            WEB_STAGE_MAX_MESHOPT_DECODED_BYTES / 1_048_576
+        ));
+    }
+    if unique_tris > WEB_STAGE_MAX_TRIS {
+        reasons.push(format!(
+            "{unique_tris} unique GPU triangles (> {WEB_STAGE_MAX_TRIS} Web limit)"
+        ));
+    }
+    if rendered_tris > crate::types::WEB_STAGE_MAX_RENDERED_TRIS {
+        reasons.push(format!(
+            "{rendered_tris} rendered triangles (> {} Web instanced limit)",
+            crate::types::WEB_STAGE_MAX_RENDERED_TRIS
+        ));
+    }
+    if draw_calls > WEB_STAGE_MAX_MESHES {
+        reasons.push(format!(
+            "{draw_calls} draw calls (> {WEB_STAGE_MAX_MESHES} Web limit)"
+        ));
+    }
+    if total_instances > crate::types::WEB_STAGE_MAX_INSTANCES {
+        reasons.push(format!(
+            "{total_instances} GPU instances (> {} Web limit)",
+            crate::types::WEB_STAGE_MAX_INSTANCES
+        ));
+    }
+    if instance_vram_bytes > crate::types::WEB_STAGE_MAX_INSTANCE_VRAM_BYTES {
+        reasons.push(format!(
+            "instance matrix VRAM ~{:.1} MiB (> {} MiB Web limit)",
+            instance_vram_bytes as f64 / 1_048_576.0,
+            crate::types::WEB_STAGE_MAX_INSTANCE_VRAM_BYTES / 1_048_576
+        ));
+    }
+    if report.max_tex_dim >= WEB_STAGE_HARD_TEX_DIM {
+        reasons.push(format!(
+            "texture {}px (>= 4K exceeds Web <= {}px limit)",
+            report.max_tex_dim, WEB_STAGE_MAX_TEX_DIM
+        ));
+    }
+    if report.est_tex_vram_bytes > WEB_STAGE_MAX_TEX_VRAM_BYTES {
+        reasons.push(format!(
+            "estimated texture VRAM ~{} MiB (> {} MiB Web limit)",
+            (report.est_tex_vram_bytes as f64 / 1_048_576.0).round() as u64,
+            WEB_STAGE_MAX_TEX_VRAM_BYTES / 1_048_576
+        ));
+    }
+    reasons
+}
+
 fn collect_world_instances(scene: &StageScene) -> Vec<(usize, [f32; 16])> {
     let mut out = Vec::new();
     let mut visited = HashSet::new();

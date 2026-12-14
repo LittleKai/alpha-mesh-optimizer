@@ -81,6 +81,10 @@ enum Commands {
         #[arg(long, default_value_t = false)]
         merge_static: bool,
         #[arg(long, default_value_t = false)]
+        preserve_instances: bool,
+        #[arg(long, default_value_t = 3)]
+        instance_min_count: usize,
+        #[arg(long, default_value_t = false)]
         fit_web: bool,
         #[arg(long, value_enum, default_value_t = CliExportCompat::Auto)]
         compat: CliExportCompat,
@@ -178,6 +182,8 @@ fn main() -> ExitCode {
             lock_meshes,
             unlock_auto,
             merge_static,
+            preserve_instances,
+            instance_min_count,
             fit_web,
             compat,
             optimize_characters,
@@ -215,6 +221,8 @@ fn main() -> ExitCode {
                 strip_textures,
                 use_auto_locks: !unlock_auto,
                 merge_static_by_material: merge_static,
+                preserve_instances,
+                instance_min_count: instance_min_count.max(2),
                 fit_web_budget: fit_web,
                 export_compat: compat.into(),
                 locked_meshes: lock_meshes.into_iter().collect::<HashSet<_>>(),

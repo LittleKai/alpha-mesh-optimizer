@@ -1561,6 +1561,62 @@ fn optimized_glb_filename(embedded_name: &str, in_path: &Path) -> String {
     }
 }
 
+/// Checks whether a `.ledstudio` project JSON contains any `sourceKey`-dependent surfaces,
+/// anchored lights, or director stage edits/deletions that rely on legacy per-node mesh indexing
+/// (Phase 2 P0.1 contract).
+fn project_has_dependent_source_keys(project: &Value) -> bool {
+    fn contains_source_key(v: &Value) -> bool {
+        match v {
+            Value::Object(map) => {
+                if map
+                    .get("sourceKey")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| !s.trim().is_empty())
+                {
+                    return true;
+                }
+                map.values().any(contains_source_key)
+            }
+            Value::Array(arr) => arr.iter().any(contains_source_key),
+            _ => false,
+        }
+    }
+    for key in [
+        "surfaces",
+        "screens",
+        "ledScreens",
+        "lights",
+        "stageEdits",
+        "meshEdits",
+        "model",
+    ] {
+        if let Some(val) = project.get(key) {
+            if contains_source_key(val) {
+                return true;
+            }
+        }
+    }
+    for ptr in ["/live/director/edits", "/director/edits"] {
+        if project
+            .pointer(ptr)
+            .and_then(Value::as_object)
+            .is_some_and(|m| !m.is_empty())
+        {
+            return true;
+        }
+    }
+    for ptr in ["/live/director/deletedKeys", "/director/deletedKeys"] {
+        if project
+            .pointer(ptr)
+            .and_then(Value::as_array)
+            .is_some_and(|a| !a.is_empty())
+        {
+            return true;
+        }
+    }
+    false
+}
+
 pub fn optimize_ledstudio_file<F>(
     in_path: &Path,
     out_path: &Path,
@@ -1627,9 +1683,16 @@ where
     let project_locked = find_project_locked_mesh_indices(&scene, &protected_names);
 
     let mut stage_cfg = config.clone();
+    let mut instancing_fallback_warning: Option<String> = None;
     if !export_glb_only {
         // .ledstudio packages are consumed exclusively by LumiStage Web, so keep Meshopt+WebP
         stage_cfg.export_compat = crate::types::ExportCompatMode::Meshopt;
+        if stage_cfg.preserve_instances && project_has_dependent_source_keys(&project) {
+            stage_cfg.preserve_instances = false;
+            instancing_fallback_warning = Some(
+                "Skipped preserveInstances on .ledstudio with dependent sourceKey surfaces/edits to preserve legacy mesh indices.".to_string(),
+            );
+        }
     }
 
     let mut out = optimize_loaded_scene(
@@ -1641,6 +1704,9 @@ where
         cancel,
         on_progress,
     )?;
+    if let Some(w) = instancing_fallback_warning {
+        out.warnings.push(w);
+    }
 
     if export_glb_only {
         let output_bytes = out.glb_bytes.len() as u64;
@@ -1696,11 +1762,17 @@ where
             decoded_meshopt_bytes: out.decoded_meshopt_bytes,
             passes_run: out.passes_run,
             used_meshopt: out.used_meshopt,
+            preserved_instances: out.preserved_instances,
+            unique_tris: out.unique_tris,
+            draw_calls: out.draw_calls,
+            instanced_groups: out.instanced_groups,
+            total_instances: out.total_instances,
+            instance_vram_bytes: out.instance_vram_bytes,
         });
     }
 
     // Repack .ledstudio keeping every field untouched except model.name, model.files,
-    // and optionally live.customCharacters18[id].data.
+    // optional model.instancing (Phase 2), and optionally live.customCharacters18[id].data.
     let opt_model_name = optimized_glb_filename(&embedded_name, in_path);
     let model_b64 = BASE64_STD.encode(&out.glb_bytes);
     let model_data_url = format!("data:model/gltf-binary;base64,{model_b64}");
@@ -1718,6 +1790,17 @@ where
             "data": model_data_url
         }]),
     );
+    if out.preserved_instances && out.instanced_groups > 0 {
+        model_obj.insert(
+            "instancing".to_string(),
+            json!({
+                "v": 1,
+                "minInstances": stage_cfg.instance_min_count.max(2)
+            }),
+        );
+    } else {
+        model_obj.remove("instancing");
+    }
 
     let mut characters_optimized = 0usize;
     let mut character_bytes_before = 0u64;
@@ -2055,6 +2138,12 @@ where
         decoded_meshopt_bytes: out.decoded_meshopt_bytes,
         passes_run: out.passes_run,
         used_meshopt: out.used_meshopt,
+        preserved_instances: out.preserved_instances,
+        unique_tris: out.unique_tris,
+        draw_calls: out.draw_calls,
+        instanced_groups: out.instanced_groups,
+        total_instances: out.total_instances,
+        instance_vram_bytes: out.instance_vram_bytes,
     })
 }
 
@@ -2929,5 +3018,147 @@ mod tests {
             .starts_with("data:video/mp4;base64,"));
         assert_eq!(out_json["screens"][0]["crop"], json!([0, 0, 1280, 720]));
         assert_eq!(out_json["screens"][1]["crop"], json!([640, 360, 640, 360]));
+    }
+
+    #[test]
+    fn review_f01_f02_ledstudio_sourcekey_guard_and_stale_instancing_removal() {
+        use crate::types::{StageMaterial, StageMesh, StageNode};
+        let dir = TempDirGuard::new("ls_f01_f02").unwrap();
+        // Build a valid GLB with 4 repeated chair nodes sharing 1 mesh (128 tris)
+        let chair = StageMesh {
+            id: 0,
+            name: "ChairProto".to_string(),
+            positions: vec![
+                [0.0, 0.0, 0.0],
+                [1.0, 0.0, 0.0],
+                [1.0, 1.0, 0.0],
+                [0.0, 1.0, 0.0],
+            ],
+            normals: vec![[0.0, 0.0, 1.0]; 4],
+            uvs: vec![[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]],
+            indices: vec![0, 1, 2, 0, 2, 3],
+            material_index: Some(0),
+            has_skin_or_morph: false,
+        };
+        let mut nodes = Vec::new();
+        let mut roots = Vec::new();
+        for i in 0..4 {
+            let m = [
+                1.0, 0.0, 0.0, 0.0,
+                0.0, 1.0, 0.0, 0.0,
+                0.0, 0.0, 1.0, 0.0,
+                i as f32 * 2.0, 0.0, 0.0, 1.0,
+            ];
+            roots.push(nodes.len());
+            nodes.push(StageNode {
+                name: format!("Chair_{i}"),
+                matrix: m,
+                mesh_index: Some(0),
+                children: vec![],
+                is_animated: false,
+            });
+        }
+        let scene = StageScene {
+            name: "InstStage".to_string(),
+            root_nodes: roots,
+            nodes,
+            meshes: vec![chair],
+            materials: vec![StageMaterial {
+                name: "ChairMat".to_string(),
+                ..Default::default()
+            }],
+            textures: vec![],
+            has_animations: false,
+            warnings: vec![],
+        };
+        let (glb_bytes, _) =
+            crate::glb_writer::encode_scene_glb_with_options(&scene, &[], None, false).unwrap();
+        let glb_b64 = BASE64_STD.encode(&glb_bytes);
+
+        let make_proj = |extra_instancing: bool, lights: Value, live: Value| -> Value {
+            let mut model = json!({
+                "name": "stage.glb",
+                "files": [{
+                    "name": "stage.glb",
+                    "path": "stage.glb",
+                    "data": format!("data:model/gltf-binary;base64,{glb_b64}")
+                }]
+            });
+            if extra_instancing {
+                model["instancing"] = json!({ "v": 1, "minInstances": 3 });
+            }
+            json!({
+                "format": "ALPHA_LED_STUDIO/0.2",
+                "schemaVersion": 2,
+                "model": model,
+                "media": [],
+                "screens": [],
+                "lights": lights,
+                "live": live
+            })
+        };
+
+        let run_case = |name: &str, proj: Value, preserve: bool| -> (OptimizationReport, Value) {
+            let in_ls = dir.path().join(format!("{name}_in.ledstudio"));
+            let out_ls = dir.path().join(format!("{name}_out.ledstudio"));
+            fs::write(&in_ls, serde_json::to_vec(&proj).unwrap()).unwrap();
+            let cfg = JobConfig {
+                preserve_instances: preserve,
+                fit_web_budget: true,
+                instance_min_count: 3,
+                ..Default::default()
+            };
+            let rep = optimize_file(&in_ls, &out_ls, &cfg, &CancelToken::new(), |_| {}).unwrap();
+            let out_raw = fs::read(&out_ls).unwrap();
+            let (out_text, _) = decode_container(&out_raw, None).unwrap();
+            let out_json: Value = serde_json::from_str(&out_text).unwrap();
+            (rep, out_json)
+        };
+
+        // Case A: clean project with preserve_instances=true writes model.instancing
+        let (rep_clean, json_clean) = run_case("clean", make_proj(false, json!([]), json!({})), true);
+        assert!(rep_clean.preserved_instances);
+        assert_eq!(rep_clean.instanced_groups, 1);
+        assert_eq!(json_clean["model"]["instancing"], json!({ "v": 1, "minInstances": 3 }));
+
+        // Case B: lights[*].sourceKey must disable preserve_instances AND clear stale model.instancing
+        let (rep_light, json_light) = run_case(
+            "lights_sk",
+            make_proj(true, json!([{ "id": "l1", "sourceKey": "/Chair_0/ChairProto/0::0" }]), json!({})),
+            true,
+        );
+        assert!(!rep_light.preserved_instances, "lights[*].sourceKey must trigger fallback");
+        assert!(json_light["model"].get("instancing").is_none(), "stale model.instancing must be removed on fallback");
+
+        // Case C: live.director.edits must disable preserve_instances AND clear stale model.instancing
+        let (rep_edits, json_edits) = run_case(
+            "dir_edits",
+            make_proj(
+                true,
+                json!([]),
+                json!({ "director": { "edits": { "/Chair_0/ChairProto/0::0": [1,0,0,0,0,1,0,0,0,0,1,0,1,0,0,1] }, "deletedKeys": [] } }),
+            ),
+            true,
+        );
+        assert!(!rep_edits.preserved_instances, "live.director.edits must trigger fallback");
+        assert!(json_edits["model"].get("instancing").is_none(), "stale model.instancing must be removed on edits fallback");
+
+        // Case D: live.director.deletedKeys must disable preserve_instances AND clear stale model.instancing
+        let (rep_del, json_del) = run_case(
+            "dir_del",
+            make_proj(
+                true,
+                json!([]),
+                json!({ "director": { "edits": {}, "deletedKeys": ["/Chair_0/ChairProto/0::0"] } }),
+            ),
+            true,
+        );
+        assert!(!rep_del.preserved_instances, "live.director.deletedKeys must trigger fallback");
+        assert!(json_del["model"].get("instancing").is_none(), "stale model.instancing must be removed on deletedKeys fallback");
+
+        // Case E: preserve_instances=false must remove stale model.instancing even on clean project
+        let (rep_off, json_off) = run_case("off_stale", make_proj(true, json!([]), json!({})), false);
+        assert!(!rep_off.preserved_instances);
+        assert!(json_off["model"].get("instancing").is_none(), "stale model.instancing must be removed when preserve_instances=false");
     }
 }

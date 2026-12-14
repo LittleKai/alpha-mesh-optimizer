@@ -13,6 +13,13 @@ pub const WEB_STAGE_TARGET_TRIS: usize = 235_000;
 /// irreducible structural geometry floors (e.g. thousands of multi-bar chairs) exceed 250k tris.
 pub const WEB_STAGE_STAMPED_SAFE_TRIS: usize = 575_000;
 pub const WEB_STAGE_STAMPED_TARGET_TRIS: usize = 540_000;
+/// GPU Instancing limits mirroring `IMPORT_HARD_LIMITS.stage` / `IMPORT_WEIGHT_LIMITS.stage` in LumiStage Web Phase 1.
+pub const DEFAULT_INSTANCE_MIN_COUNT: usize = 3;
+pub const WEB_STAGE_SMOOTH_RENDERED_TRIS: usize = 2_500_000;
+pub const WEB_STAGE_TARGET_RENDERED_TRIS: usize = 2_200_000;
+pub const WEB_STAGE_MAX_RENDERED_TRIS: usize = 4_000_000;
+pub const WEB_STAGE_MAX_INSTANCES: usize = 100_000;
+pub const WEB_STAGE_MAX_INSTANCE_VRAM_BYTES: u64 = 16 * 1024 * 1024;
 pub const WEB_STAGE_MAX_MESHES: usize = 250;
 pub const WEB_STAGE_MAX_BYTES: u64 = 30 * 1024 * 1024;
 pub const WEB_STAGE_MAX_TEX_VRAM_BYTES: u64 = 128 * 1024 * 1024;
@@ -231,6 +238,10 @@ pub struct JobConfig {
     #[serde(default)]
     pub merge_static_by_material: bool,
     #[serde(default)]
+    pub preserve_instances: bool,
+    #[serde(default = "default_instance_min_count")]
+    pub instance_min_count: usize,
+    #[serde(default)]
     pub fit_web_budget: bool,
     #[serde(default)]
     pub export_compat: ExportCompatMode,
@@ -256,6 +267,8 @@ impl std::fmt::Debug for JobConfig {
             .field("strip_textures", &self.strip_textures)
             .field("use_auto_locks", &self.use_auto_locks)
             .field("merge_static_by_material", &self.merge_static_by_material)
+            .field("preserve_instances", &self.preserve_instances)
+            .field("instance_min_count", &self.instance_min_count)
             .field("fit_web_budget", &self.fit_web_budget)
             .field("export_compat", &self.export_compat)
             .field("locked_meshes", &self.locked_meshes)
@@ -272,6 +285,10 @@ fn default_true() -> bool {
     true
 }
 
+fn default_instance_min_count() -> usize {
+    DEFAULT_INSTANCE_MIN_COUNT
+}
+
 impl Default for JobConfig {
     fn default() -> Self {
         Self {
@@ -282,6 +299,8 @@ impl Default for JobConfig {
             strip_textures: false,
             use_auto_locks: true,
             merge_static_by_material: false,
+            preserve_instances: false,
+            instance_min_count: DEFAULT_INSTANCE_MIN_COUNT,
             fit_web_budget: false,
             export_compat: ExportCompatMode::Auto,
             locked_meshes: HashSet::new(),
@@ -435,6 +454,18 @@ pub struct OptimizationReport {
     pub passes_run: u32,
     #[serde(default)]
     pub used_meshopt: bool,
+    #[serde(default)]
+    pub preserved_instances: bool,
+    #[serde(default)]
+    pub unique_tris: usize,
+    #[serde(default)]
+    pub draw_calls: usize,
+    #[serde(default)]
+    pub instanced_groups: usize,
+    #[serde(default)]
+    pub total_instances: usize,
+    #[serde(default)]
+    pub instance_vram_bytes: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -448,6 +479,18 @@ pub struct AlphaOptimizerStamp {
     pub draw_calls: usize,
     pub decoded_meshopt_bytes: usize,
     pub max_tex_dim: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preserve_instances: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unique_tris: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rendered_tris: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instanced_groups: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_instances: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instance_vram_bytes: Option<u64>,
 }
 
 pub fn fnv1a_64(bytes: &[u8]) -> u64 {
