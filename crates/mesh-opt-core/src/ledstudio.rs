@@ -695,6 +695,151 @@ fn find_project_locked_mesh_indices(
     locked
 }
 
+fn is_video_data_url(data_url: &str) -> bool {
+    data_url
+        .trim_start()
+        .as_bytes()
+        .get(..11)
+        .is_some_and(|b| b.eq_ignore_ascii_case(b"data:video/"))
+}
+
+fn estimate_data_url_decoded_bytes(data_url: &str) -> u64 {
+    let Some(comma_idx) = data_url.find(',') else {
+        return 0;
+    };
+    let meta = &data_url[..comma_idx];
+    if !meta.to_ascii_lowercase().contains(";base64") {
+        return 0;
+    }
+    let payload = &data_url[comma_idx + 1..];
+    let b64_len = payload
+        .bytes()
+        .filter(|b| !b.is_ascii_whitespace())
+        .count() as u64;
+    let pad = payload
+        .bytes()
+        .rev()
+        .filter(|b| !b.is_ascii_whitespace())
+        .take(2)
+        .filter(|&b| b == b'=')
+        .count() as u64;
+    ((b64_len / 4) * 3).saturating_sub(pad)
+}
+
+fn summarize_embedded_videos(project: &Value) -> (usize, u64) {
+    let Some(media) = project.get("media").and_then(Value::as_array) else {
+        return (0, 0);
+    };
+    let mut count = 0usize;
+    let mut bytes = 0u64;
+    for entry in media {
+        if let Some(data_url) = entry.get("data").and_then(Value::as_str) {
+            if is_video_data_url(data_url) {
+                count += 1;
+                bytes = bytes.saturating_add(estimate_data_url_decoded_bytes(data_url));
+            }
+        }
+    }
+    (count, bytes)
+}
+
+fn replace_media_extension(name: &str, new_ext: &str) -> String {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return format!("video.{new_ext}");
+    }
+    if let Some((stem, _)) = trimmed.rsplit_once('.') {
+        if !stem.is_empty() {
+            return format!("{stem}.{new_ext}");
+        }
+    }
+    format!("{trimmed}.{new_ext}")
+}
+
+fn source_ext_from_media(name: &str, data_url: &str) -> &'static str {
+    if let Some((_, ext)) = name.rsplit_once('.') {
+        match ext.to_ascii_lowercase().as_str() {
+            "mp4" | "m4v" => return "mp4",
+            "webm" => return "webm",
+            "mov" => return "mov",
+            "mkv" => return "mkv",
+            "ogv" => return "ogv",
+            "avi" => return "avi",
+            _ => {}
+        }
+    }
+    let header = data_url.split(',').next().unwrap_or("");
+    let lower = header.to_ascii_lowercase();
+    if lower.contains("video/webm") {
+        "webm"
+    } else if lower.contains("video/quicktime") {
+        "mov"
+    } else if lower.contains("video/x-matroska") {
+        "mkv"
+    } else {
+        "mp4"
+    }
+}
+
+/// Proportionally rescales and clamps `screens[].crop` pixel coordinates when an embedded
+/// `project.media[]` video changes resolution, preserving exact LED UV mapping.
+pub fn rescale_screen_crops(
+    project: &mut Value,
+    media_id: &str,
+    orig_w: u32,
+    orig_h: u32,
+    new_w: u32,
+    new_h: u32,
+) -> usize {
+    if orig_w == 0 || orig_h == 0 || new_w == 0 || new_h == 0 || (orig_w == new_w && orig_h == new_h)
+    {
+        return 0;
+    }
+    let Some(screens) = project.get_mut("screens").and_then(Value::as_array_mut) else {
+        return 0;
+    };
+    let sx = f64::from(new_w) / f64::from(orig_w);
+    let sy = f64::from(new_h) / f64::from(orig_h);
+    let mut updated = 0usize;
+
+    for screen in screens.iter_mut() {
+        if screen.get("source").and_then(Value::as_str) != Some(media_id) {
+            continue;
+        }
+        let Some(crop) = screen.get("crop").and_then(Value::as_array) else {
+            continue;
+        };
+        if crop.len() != 4 {
+            continue;
+        }
+        let (Some(x), Some(y), Some(cw), Some(ch)) = (
+            crop[0].as_f64(),
+            crop[1].as_f64(),
+            crop[2].as_f64(),
+            crop[3].as_f64(),
+        ) else {
+            continue;
+        };
+        let nx = (x * sx)
+            .round()
+            .clamp(0.0, f64::from(new_w.saturating_sub(1))) as u32;
+        let ny = (y * sy)
+            .round()
+            .clamp(0.0, f64::from(new_h.saturating_sub(1))) as u32;
+        let max_cw = new_w.saturating_sub(nx).max(1);
+        let max_ch = new_h.saturating_sub(ny).max(1);
+        let ncw = (cw * sx).round().clamp(1.0, f64::from(max_cw)) as u32;
+        let nch = (ch * sy).round().clamp(1.0, f64::from(max_ch)) as u32;
+
+        if let Some(obj) = screen.as_object_mut() {
+            obj.insert("crop".to_string(), json!([nx, ny, ncw, nch]));
+            updated += 1;
+        }
+    }
+
+    updated
+}
+
 fn summarize_custom_characters(project: &Value) -> (usize, u64) {
     let Some(map) = project
         .get("live")
@@ -766,6 +911,7 @@ pub fn analyze_ledstudio_file(
         .and_then(Value::as_array)
         .map_or(0, Vec::len);
     let (custom_char_count, custom_char_bytes) = summarize_custom_characters(&project);
+    let (video_count, video_bytes) = summarize_embedded_videos(&project);
 
     report.is_ledstudio = true;
     report.ledstudio_container = Some(container_fmt.label().to_string());
@@ -774,6 +920,8 @@ pub fn analyze_ledstudio_file(
     report.project_screen_count = screen_count;
     report.custom_character_count = custom_char_count;
     report.custom_character_bytes = custom_char_bytes;
+    report.video_count = video_count;
+    report.video_bytes = video_bytes;
 
     Ok(report)
 }
@@ -1447,6 +1595,20 @@ where
         .map_err(|e| OptError::LedStudio(format!("Invalid .ledstudio JSON: {e}")))?;
     drop(json_text);
 
+    // Preflight FFmpeg BEFORE running expensive 3D mesh/texture optimization so missing FFmpeg
+    // fails immediately rather than at 90% after all 3D work completes.
+    let export_glb_only = out_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|s| s.eq_ignore_ascii_case("glb"));
+    if !export_glb_only && config.optimize_videos && summarize_embedded_videos(&project).0 > 0 {
+        let ff_dir = config
+            .video_config
+            .as_ref()
+            .and_then(|vc| vc.ffmpeg_dir.as_deref());
+        let _ = crate::video::runner::require_ffmpeg(ff_dir)?;
+    }
+
     let temp_dir = TempDirGuard::new("alpha_mesh_opt_ls_opt")?;
     let (model_path, embedded_name, embedded_bytes) =
         extract_embedded_model(&project, temp_dir.path())?;
@@ -1473,11 +1635,6 @@ where
         cancel,
         on_progress,
     )?;
-
-    let export_glb_only = out_path
-        .extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|s| s.eq_ignore_ascii_case("glb"));
 
     if export_glb_only {
         let output_bytes = out.glb_bytes.len() as u64;
@@ -1524,6 +1681,10 @@ where
             characters_optimized: 0,
             character_bytes_before: 0,
             character_bytes_after: 0,
+            videos_optimized: 0,
+            video_bytes_before: 0,
+            video_bytes_after: 0,
+            crops_rescaled: 0,
             web_ready: out.web_ready,
             web_blocking_reasons: out.web_blocking_reasons,
             decoded_meshopt_bytes: out.decoded_meshopt_bytes,
@@ -1617,6 +1778,197 @@ where
         }
     }
 
+    let mut videos_optimized = 0usize;
+    let mut video_bytes_before = 0u64;
+    let mut video_bytes_after = 0u64;
+    let mut crops_rescaled = 0usize;
+
+    if config.optimize_videos {
+        let video_cfg = config.video_config.clone().unwrap_or_default();
+        let (total_videos, _) = summarize_embedded_videos(&project);
+        if total_videos > 0 {
+            let vid_tmp_dir = TempDirGuard::new("alpha_mesh_opt_ls_vid")?;
+            let mut crop_updates: Vec<(String, u32, u32, u32, u32)> = Vec::new();
+            let mut done_videos = 0usize;
+
+            if let Some(media_arr) = project.get_mut("media").and_then(Value::as_array_mut) {
+                for (idx, item) in media_arr.iter_mut().enumerate() {
+                    cancel.check()?;
+                    let Some(data_url) = item.get("data").and_then(Value::as_str).map(str::to_string)
+                    else {
+                        continue;
+                    };
+                    if !is_video_data_url(&data_url) {
+                        continue;
+                    }
+                    done_videos += 1;
+                    let media_id = item
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    let media_name = item
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .unwrap_or("video.mp4")
+                        .to_string();
+
+                    on_progress(ProgressEvent {
+                        phase: "videos".to_string(),
+                        done: done_videos.saturating_sub(1).saturating_mul(100),
+                        total: total_videos.max(1).saturating_mul(100),
+                        message: format!(
+                            "Compressing embedded video {done_videos}/{total_videos} ({media_name})..."
+                        ),
+                    });
+
+                    let Ok(raw_video) = decode_data_url_bytes(&data_url, &format!("media[{idx}]"))
+                    else {
+                        out.warnings.push(format!(
+                            "Skipped embedded video '{media_name}': invalid base64 data URL."
+                        ));
+                        continue;
+                    };
+                    let before_len = raw_video.len() as u64;
+                    video_bytes_before = video_bytes_before.saturating_add(before_len);
+
+                    let in_ext = source_ext_from_media(&media_name, &data_url);
+                    let out_ext = video_cfg.codec.container_ext();
+                    let tmp_in = vid_tmp_dir.path().join(format!("in_{idx}.{in_ext}"));
+                    let tmp_out = vid_tmp_dir.path().join(format!("out_{idx}.{out_ext}"));
+                    fs::write(&tmp_in, &raw_video)?;
+                    drop(raw_video);
+
+                    let pre_info = crate::video::runner::require_ffmpeg(
+                        video_cfg.ffmpeg_dir.as_deref(),
+                    )
+                    .and_then(|(_, _, fp)| {
+                        crate::video::probe_video_with_cancel(&fp, &tmp_in, Some(cancel))
+                    });
+
+                    let (pre_info_opt, source_needs_compat_fix) = match pre_info {
+                        Ok(info) => {
+                            let incompatible_codec = !info
+                                .video_codec
+                                .as_deref()
+                                .is_some_and(|c| {
+                                    matches!(
+                                        c.to_ascii_lowercase().as_str(),
+                                        "h264" | "vp8" | "vp9"
+                                    )
+                                });
+                            let strip_audio_change = video_cfg.strip_audio && info.has_audio;
+                            let needs_fix =
+                                incompatible_codec || info.is_hdr_or_10bit || strip_audio_change;
+                            (Some(info), needs_fix)
+                        }
+                        Err(OptError::Cancelled) => {
+                            let _ = fs::remove_file(&tmp_in);
+                            return Err(OptError::Cancelled);
+                        }
+                        Err(_) => (None, false),
+                    };
+
+                    let video_res = crate::video::optimize_video_file_with_info(
+                        &tmp_in,
+                        &tmp_out,
+                        &video_cfg,
+                        pre_info_opt.as_ref(),
+                        cancel,
+                        |ev| {
+                            if ev.phase == "video_encode" {
+                                on_progress(ProgressEvent {
+                                    phase: "videos".to_string(),
+                                    done: done_videos
+                                        .saturating_sub(1)
+                                        .saturating_mul(100)
+                                        .saturating_add(ev.done.min(99)),
+                                    total: total_videos.max(1).saturating_mul(100),
+                                    message: format!(
+                                        "Video {done_videos}/{total_videos} ({media_name}): {}",
+                                        ev.message
+                                    ),
+                                });
+                            }
+                        },
+                    );
+
+                    let _ = fs::remove_file(&tmp_in);
+
+                    match video_res {
+                        Ok(vrep) => {
+                            let res_reduced = vrep.after_width < vrep.before_width
+                                || vrep.after_height < vrep.before_height;
+                            let should_adopt = vrep.output_bytes > 0
+                                && (vrep.output_bytes < before_len
+                                    || source_needs_compat_fix
+                                    || res_reduced);
+                            if should_adopt {
+                                let opt_bytes = fs::read(&tmp_out)?;
+                                let _ = fs::remove_file(&tmp_out);
+                                let b64 = BASE64_STD.encode(&opt_bytes);
+                                let new_name = replace_media_extension(&media_name, out_ext);
+                                if let Some(obj) = item.as_object_mut() {
+                                    // Preserve media[].id verbatim; update data URL & extension.
+                                    obj.insert("name".to_string(), Value::String(new_name));
+                                    obj.insert(
+                                        "data".to_string(),
+                                        Value::String(format!(
+                                            "data:{};base64,{b64}",
+                                            video_cfg.codec.mime_type()
+                                        )),
+                                    );
+                                }
+                                video_bytes_after =
+                                    video_bytes_after.saturating_add(opt_bytes.len() as u64);
+                                videos_optimized += 1;
+                                if !media_id.is_empty()
+                                    && (vrep.before_width != vrep.after_width
+                                        || vrep.before_height != vrep.after_height)
+                                {
+                                    crop_updates.push((
+                                        media_id,
+                                        vrep.before_width,
+                                        vrep.before_height,
+                                        vrep.after_width,
+                                        vrep.after_height,
+                                    ));
+                                }
+                            } else {
+                                let _ = fs::remove_file(&tmp_out);
+                                video_bytes_after = video_bytes_after.saturating_add(before_len);
+                                out.warnings.push(format!(
+                                    "Kept original embedded video '{media_name}' (already compact: {before_len} bytes)."
+                                ));
+                            }
+                        }
+                        Err(OptError::Cancelled) => {
+                            let _ = fs::remove_file(&tmp_out);
+                            return Err(OptError::Cancelled);
+                        }
+                        Err(err) => {
+                            let _ = fs::remove_file(&tmp_out);
+                            // If FFmpeg itself is missing, fail loudly so user isn't misled.
+                            let msg = err.to_string();
+                            if msg.contains("FFmpeg not found") || msg.contains("FFprobe not found")
+                            {
+                                return Err(err);
+                            }
+                            video_bytes_after = video_bytes_after.saturating_add(before_len);
+                            out.warnings.push(format!(
+                                "Kept original embedded video '{media_name}' untouched ({msg})."
+                            ));
+                        }
+                    }
+                }
+            }
+
+            for (mid, ow, oh, nw, nh) in crop_updates {
+                crops_rescaled += rescale_screen_crops(&mut project, &mid, ow, oh, nw, nh);
+            }
+        }
+    }
+
     cancel.check()?;
     on_progress(ProgressEvent {
         phase: "pack_ledstudio".to_string(),
@@ -1687,6 +2039,10 @@ where
         characters_optimized,
         character_bytes_before,
         character_bytes_after,
+        videos_optimized,
+        video_bytes_before,
+        video_bytes_after,
+        crops_rescaled,
         web_ready: out.web_ready,
         web_blocking_reasons: out.web_blocking_reasons,
         decoded_meshopt_bytes: out.decoded_meshopt_bytes,
@@ -2415,5 +2771,155 @@ mod tests {
         let json_str = serde_json::to_string(&cfg).unwrap();
         assert!(!json_str.contains("TopSecret#99"));
         assert!(!json_str.contains("\"password\""));
+    }
+
+    #[test]
+    fn rescales_and_clamps_screen_crops_on_video_downscale() {
+        let mut proj = json!({
+            "media": [
+                { "id": "media_main", "name": "stage4k.mov", "data": "data:video/quicktime;base64,AAAA" },
+                { "id": "media_img", "name": "logo.png", "data": "data:image/png;base64,BBBB" }
+            ],
+            "screens": [
+                { "id": "s1", "source": "media_main", "crop": [0, 0, 3840, 2160] },
+                { "id": "s2", "source": "media_main", "crop": [1920, 540, 1920, 1080] },
+                { "id": "s3", "source": "media_main", "crop": [3839, 2159, 10, 10] },
+                { "id": "s4", "source": "media_img", "crop": [100, 100, 500, 500] }
+            ]
+        });
+
+        let (vcnt, vbytes) = summarize_embedded_videos(&proj);
+        assert_eq!(vcnt, 1);
+        assert_eq!(vbytes, 3);
+
+        let updated = rescale_screen_crops(&mut proj, "media_main", 3840, 2160, 1920, 1080);
+        assert_eq!(updated, 3);
+        assert_eq!(proj["screens"][0]["crop"], json!([0, 0, 1920, 1080]));
+        assert_eq!(proj["screens"][1]["crop"], json!([960, 270, 960, 540]));
+        // Edge pixel safely clamped inside [0, 1919] and [0, 1079] with >=1 size
+        assert_eq!(proj["screens"][2]["crop"], json!([1919, 1079, 1, 1]));
+        // Unrelated image screen untouched
+        assert_eq!(proj["screens"][3]["crop"], json!([100, 100, 500, 500]));
+    }
+
+    #[test]
+    fn is_video_data_url_handles_multibyte_utf8_without_panicking() {
+        assert!(!is_video_data_url("🎬🎬🎬"));
+        assert!(!is_video_data_url("tên_tệp_ảnh_sân_khấu"));
+        assert!(!is_video_data_url("   data:image/png;base64,AAAA"));
+        assert!(is_video_data_url("  DATA:VIDEO/mp4;base64,AAAA"));
+    }
+
+    #[test]
+    fn ledstudio_embedded_video_compresses_and_rescales_crops_when_ffmpeg_installed() {
+        let status = crate::video::detect_ffmpeg(None);
+        let Some(ff) = status.ffmpeg_path.as_deref() else {
+            return;
+        };
+        let dir = TempDirGuard::new("alpha_mesh_opt_ls_vid_e2e").unwrap();
+        let raw_vid = dir.path().join("raw_4k.mp4");
+        let mut gen = std::process::Command::new(ff);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            gen.creation_flags(0x0800_0000);
+        }
+        let ok = gen
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=size=2560x1440:rate=60:duration=1",
+                "-c:v",
+                if status.has_x264 {
+                    "libx264"
+                } else if status.has_openh264 {
+                    "libopenh264"
+                } else {
+                    "mpeg4"
+                },
+                "-b:v",
+                "8000k",
+                "-pix_fmt",
+                "yuv420p",
+            ])
+            .arg(&raw_vid)
+            .stdin(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success());
+        if !ok {
+            return;
+        }
+        let vid_bytes = fs::read(&raw_vid).unwrap();
+        let vid_b64 = BASE64_STD.encode(&vid_bytes);
+
+        let obj_bytes = b"o StageFloor\nv 0 0 0\nv 4 0 0\nv 4 0 4\nv 0 0 4\nf 1 2 3\nf 1 3 4\n";
+        let obj_b64 = BASE64_STD.encode(obj_bytes);
+
+        let proj = json!({
+            "format": "ALPHA_LED_STUDIO/0.2",
+            "schemaVersion": 2,
+            "model": {
+                "name": "stage.obj",
+                "files": [{
+                    "name": "stage.obj",
+                    "path": "stage.obj",
+                    "data": format!("data:text/plain;base64,{obj_b64}")
+                }]
+            },
+            "media": [{
+                "id": "media_led_01",
+                "name": "backdrop_4k.mov",
+                "data": format!("data:video/quicktime;base64,{vid_b64}")
+            }],
+            "screens": [
+                { "id": "scr_full", "name": "LED_MAIN", "source": "media_led_01", "crop": [0, 0, 2560, 1440] },
+                { "id": "scr_quad", "name": "LED_RIGHT", "source": "media_led_01", "crop": [1280, 720, 1280, 720] }
+            ]
+        });
+
+        let in_ls = dir.path().join("stage_with_video.ledstudio");
+        let out_ls = dir.path().join("stage_with_video_opt.ledstudio");
+        fs::write(&in_ls, serde_json::to_vec(&proj).unwrap()).unwrap();
+
+        let cancel = CancelToken::new();
+        let analysis = analyze_file_with_password(&in_ls, 512 * 1024 * 1024, None, &cancel)
+            .expect("analyze ledstudio ok");
+        assert_eq!(analysis.video_count, 1);
+        assert!(analysis.video_bytes > 0);
+
+        let cfg = JobConfig {
+            optimize_videos: true,
+            video_config: Some(crate::video::VideoJobConfig {
+                max_height: 720,
+                max_fps: 30,
+                crf: 28,
+                strip_audio: true,
+                hw_accel: false,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let report =
+            optimize_file(&in_ls, &out_ls, &cfg, &cancel, |_| {}).expect("optimize ledstudio ok");
+        assert_eq!(report.videos_optimized, 1);
+        assert_eq!(report.crops_rescaled, 2);
+        assert!(report.video_bytes_after < report.video_bytes_before);
+
+        let out_raw = fs::read(&out_ls).unwrap();
+        let (out_text, _) = decode_container(&out_raw, None).unwrap();
+        let out_json: Value = serde_json::from_str(&out_text).unwrap();
+        assert_eq!(out_json["media"][0]["id"], "media_led_01");
+        assert_eq!(out_json["media"][0]["name"], "backdrop_4k.mp4");
+        assert!(out_json["media"][0]["data"]
+            .as_str()
+            .unwrap()
+            .starts_with("data:video/mp4;base64,"));
+        assert_eq!(out_json["screens"][0]["crop"], json!([0, 0, 1280, 720]));
+        assert_eq!(out_json["screens"][1]["crop"], json!([640, 360, 640, 360]));
     }
 }

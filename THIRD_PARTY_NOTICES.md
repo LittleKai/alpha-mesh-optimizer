@@ -36,3 +36,11 @@ This desktop application incorporates open-source components under permissive li
 
 8. **rayon**, **serde**, **serde_json**, **thiserror**, **clap**, **cc**, **tauri**, **tauri-plugin-dialog**
    - License: MIT OR Apache-2.0
+
+9. **Video Compression Architecture References** (clean-room internal Rust module in `crates/mesh-opt-core/src/video/`)
+   - Inspired by `SamRonin/dropshrink` (`f750046cf70313ea6c5a1ae607185ef2ea25426d`, MIT) and `nathanbabcock/ffmpeg-sidecar` (`2fe66b3ce8da4ab75d00e241b10ee6f3fb3fee9f`, MIT).
+
+10. **FFmpeg / FFprobe Sidecar (Optional Bundled LGPL Build)**
+    - When distributed inside `binaries/` alongside this application, FFmpeg and FFprobe are built under **LGPL v2.1+** (`--disable-gpl`, without `libx264`/`libx265`) and invoked strictly as standalone external processes.
+    - System-installed FFmpeg (if present on the user's `PATH`) is preferred automatically at runtime.
+    - FFmpeg is a trademark of Fabrice Bellard (<https://ffmpeg.org/>).

@@ -861,6 +861,8 @@ pub fn analyze_scene(scene: &StageScene, file_name: &str, file_bytes: u64) -> An
         project_screen_count: 0,
         custom_character_count: 0,
         custom_character_bytes: 0,
+        video_count: 0,
+        video_bytes: 0,
     }
 }
 

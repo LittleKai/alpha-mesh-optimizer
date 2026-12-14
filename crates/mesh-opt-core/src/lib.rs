@@ -7,6 +7,7 @@ pub mod meshopt_facade;
 pub mod pipeline;
 pub mod texture;
 pub mod types;
+pub mod video;
 pub mod weld;
 
 pub fn core_version() -> &'static str {

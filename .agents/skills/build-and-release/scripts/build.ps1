@@ -205,20 +205,64 @@ if ($BuildWindows) {
         Copy-Item $NoticesPath (Join-Path $StageDir "THIRD_PARTY_NOTICES.md") -Force
     }
 
+    # Optional bundled LGPL FFmpeg + FFprobe sidecar (copied when staged under binaries/)
+    $BundledBinDir = Join-Path $ProjectRoot "binaries"
+    $BundledFfmpeg = Join-Path $BundledBinDir "ffmpeg.exe"
+    $BundledFfprobe = Join-Path $BundledBinDir "ffprobe.exe"
+    $HasFfmpeg = Test-Path -LiteralPath $BundledFfmpeg
+    $HasFfprobe = Test-Path -LiteralPath $BundledFfprobe
+    if ($HasFfmpeg -xor $HasFfprobe) {
+        Write-Err "Partial FFmpeg sidecar detected in binaries/: both ffmpeg.exe and ffprobe.exe are required."
+        exit 1
+    }
+    if ($HasFfmpeg -and $HasFfprobe) {
+        if (-not (Test-Path -LiteralPath $NoticesPath)) {
+            Write-Err "THIRD_PARTY_NOTICES.md is required when bundling LGPL FFmpeg sidecar."
+            exit 1
+        }
+        $global:LASTEXITCODE = 0
+        $BuildConf = (& $BundledFfmpeg -hide_banner -buildconf 2>&1 | Out-String)
+        if ($LASTEXITCODE -ne 0) {
+            Write-Err "Bundled binaries/ffmpeg.exe failed '-buildconf' verification (exit $LASTEXITCODE)."
+            exit 1
+        }
+        $global:LASTEXITCODE = 0
+        if ($BuildConf -match '(?i)--enable-gpl\b|--enable-nonfree\b') {
+            Write-Err "Refusing to bundle GPL/nonfree FFmpeg build (found --enable-gpl or --enable-nonfree in -buildconf). Stage an LGPL build instead."
+            exit 1
+        }
+        $StageBinDir = Join-Path $StageDir "binaries"
+        New-Item -ItemType Directory -Path $StageBinDir -Force | Out-Null
+        Copy-Item -LiteralPath $BundledFfmpeg -Destination (Join-Path $StageBinDir "ffmpeg.exe") -Force
+        Copy-Item -LiteralPath $BundledFfprobe -Destination (Join-Path $StageBinDir "ffprobe.exe") -Force
+        # Copy sibling shared LGPL DLLs and license notices when present.
+        Get-ChildItem -LiteralPath $BundledBinDir -File | Where-Object {
+            $_.Name -like "*.dll" -or $_.Name -like "LICENSE*" -or $_.Name -like "COPYING*"
+        } | ForEach-Object {
+            Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $StageBinDir $_.Name) -Force
+        }
+        $FfmpegSha = (Get-FileHash -LiteralPath $BundledFfmpeg -Algorithm SHA256).Hash.ToLowerInvariant()
+        $FfprobeSha = (Get-FileHash -LiteralPath $BundledFfprobe -Algorithm SHA256).Hash.ToLowerInvariant()
+        Write-Success "Bundled LGPL FFmpeg sidecar staged (ffmpeg=$FfmpegSha, ffprobe=$FfprobeSha)"
+    } else {
+        Write-Host "[INFO] No binaries/ffmpeg.exe + ffprobe.exe staged; app will use system FFmpeg or user --ffmpeg-dir." -ForegroundColor Yellow
+    }
+
     $QuickStart = @"
 ALPHA Mesh Optimizer v$SemVer — Portable Windows Package
 ======================================================
 
 1. GUI Desktop App:
    Run 'alpha-mesh-optimizer.exe' (requires Windows 10/11 64-bit + Microsoft Edge WebView2 Runtime).
-   Drag & drop '.glb', '.gltf', '.fbx', '.obj', or '.ledstudio' project files (plain, gzip, LUMIPAK1,
-   or AES-256-GCM LUMIENC1 with local unlock) to analyze & optimize with LED Screen UV + project_led_ref
-   protection and export compressed '.glb' (EXT_meshopt_compression + WebP) or repacked '.ledstudio'
-   compatible with ALPHA Creative LED Studio (LumiStage).
+   Drag & drop '.glb', '.gltf', '.fbx', '.obj', '.ledstudio' project files (plain, gzip, LUMIPAK1,
+   or AES-256-GCM LUMIENC1 with local unlock), or standalone video files ('.mp4', '.mov', '.webm',
+   '.mkv', '.m4v', '.avi') to analyze & optimize for ALPHA Creative LED Studio (LumiStage).
 
 2. Batch CLI:
    mesh-opt-cli.exe optimize <input.fbx|.glb|.gltf|.obj> -o <output.glb> --ratio 0.5 --max-tex 2048
-   mesh-opt-cli.exe optimize <project.ledstudio> -o <project-optimized.ledstudio> --ratio 0.5 [--optimize-characters]
+   mesh-opt-cli.exe optimize <project.ledstudio> -o <project-optimized.ledstudio> --ratio 0.5 [--optimize-characters] [--optimize-videos]
+   mesh-opt-cli.exe video-analyze <clip.mp4>
+   mesh-opt-cli.exe video-optimize <clip.mp4> -o <clip-optimized.mp4> --max-height 1080 --max-fps 30 --crf 24 [--strip-audio]
    (For encrypted .ledstudio files, set LEDSTUDIO_PASSWORD in environment or pass --password)
 
 3. Download & Documentation:

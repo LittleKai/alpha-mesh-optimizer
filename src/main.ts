@@ -12,11 +12,79 @@ import {
   ThemePreference,
 } from './theme';
 
+interface HwAccelStatus {
+  available: boolean;
+  encoders: string[];
+  vendor: string | null;
+}
+
+interface FfmpegStatus {
+  ffmpegPath: string | null;
+  ffprobePath: string | null;
+  version: string | null;
+  source: string;
+  hasX264: boolean;
+  hasOpenh264: boolean;
+  hasVp9: boolean;
+  hasAac: boolean;
+  hasOpus: boolean;
+  hwAccel: HwAccelStatus;
+}
+
 interface Capabilities {
   version: string;
   supportedExtensions: string[];
+  supportedVideoExtensions?: string[];
   cpuThreads: number;
   initialFile: string | null;
+}
+
+interface VideoMediaInfo {
+  width: number;
+  height: number;
+  durationSecs: number;
+  fps: number;
+  bitrateBps: number;
+  videoCodec: string | null;
+  pixFmt: string | null;
+  isHdrOr10bit: boolean;
+  hasAudio: boolean;
+  audioCodec: string | null;
+  containerFormat: string | null;
+  rotationDeg: number;
+  alphaStamped: boolean;
+}
+
+interface VideoAnalysisReport {
+  fileName: string;
+  fileBytes: number;
+  info: VideoMediaInfo;
+  avgMbps: number;
+  heavy: boolean;
+  webHardBlock: boolean;
+  reasons: string[];
+  recommendedMaxHeight: number;
+  recommendedMaxFps: number;
+  recommendedCrf: number;
+  ffmpeg: FfmpegStatus;
+}
+
+interface VideoOptimizationReport {
+  inputPath: string;
+  outputPath: string;
+  inputBytes: number;
+  outputBytes: number;
+  byteSavingsPct: number;
+  beforeWidth: number;
+  beforeHeight: number;
+  afterWidth: number;
+  afterHeight: number;
+  durationSecs: number;
+  encoderUsed: string;
+  hwFallbackUsed: boolean;
+  ffmpegSource: string;
+  elapsedMs: number;
+  warnings: string[];
 }
 
 interface HotspotItem {
@@ -71,6 +139,8 @@ interface AnalysisReport {
   projectScreenCount: number;
   customCharacterCount: number;
   customCharacterBytes: number;
+  videoCount: number;
+  videoBytes: number;
 }
 
 interface ProgressEvent {
@@ -102,6 +172,10 @@ interface OptimizationReport {
   charactersOptimized: number;
   characterBytesBefore: number;
   characterBytesAfter: number;
+  videosOptimized: number;
+  videoBytesBefore: number;
+  videoBytesAfter: number;
+  cropsRescaled: number;
   webReady: boolean;
   webBlockingReasons: string[];
   decodedMeshoptBytes: number;
@@ -165,6 +239,7 @@ const ICONS = {
   shield: `<svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3l7 3v5.5c0 4.6-2.9 8.4-7 9.5-4.1-1.1-7-4.9-7-9.5V6l7-3Z"/><path d="M9.5 12l1.8 1.8 3.4-3.6"/></svg>`,
   sliders: `<svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 7h16M4 17h16"/><circle cx="9" cy="7" r="2.2" fill="var(--bg-surface)"/><circle cx="15" cy="17" r="2.2" fill="var(--bg-surface)"/></svg>`,
   image: `<svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3.5" y="4.5" width="17" height="15" rx="2"/><circle cx="9" cy="9.5" r="1.4"/><path d="M20.5 15.5l-4.5-4.5-6.5 6.5-2.5-2.5-3.5 3.5"/></svg>`,
+  film: `<svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4.5" width="18" height="15" rx="2"/><path d="M7.5 4.5v15M16.5 4.5v15M3 9.5h4.5M3 14.5h4.5M16.5 9.5H21M16.5 14.5H21"/></svg>`,
   search: `<svg class="icon icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="6.5"/><path d="M20 20l-4-4"/></svg>`,
   folderOpen: `<svg class="icon icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3.5 7.5a2 2 0 0 1 2-2H9l2 2h7.5a2 2 0 0 1 2 2v1H3.5v-3Z"/><path d="M3.5 10.5h17l-1.3 7.3a1.8 1.8 0 0 1-1.8 1.5H6.6a1.8 1.8 0 0 1-1.8-1.5l-1.3-7.3Z"/></svg>`,
   exportGlb: `<svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 4v10M8.5 10.5L12 14l3.5-3.5"/><path d="M4.5 15.5v2.5a2 2 0 0 0 2 2h11a2 2 0 0 0 2-2v-2.5"/></svg>`,
@@ -180,8 +255,11 @@ const state = {
   lang: initialLang as Lang,
   theme: initialTheme as ThemePreference,
   caps: null as Capabilities | null,
+  ffmpeg: null as FfmpegStatus | null,
+  ffmpegChecked: false,
   inputPath: '',
   analysis: null as AnalysisReport | null,
+  videoAnalysis: null as VideoAnalysisReport | null,
   lockedMeshes: new Set<number>(),
   meshQuery: '',
   ratioPct: 50,
@@ -190,6 +268,14 @@ const state = {
   mergeStatic: false,
   fitWebBudget: true,
   optimizeCharacters: false,
+  optimizeVideos: false,
+  optimizeVideosUserTouched: false,
+  videoMaxHeight: 1080 as 1080 | 720 | 0,
+  videoMaxFps: 30 as 30 | 60 | 0,
+  videoCrf: 24 as 22 | 24 | 28,
+  videoCodec: 'h264' as 'h264' | 'vp9',
+  videoStripAudio: false,
+  videoHwAccel: true,
   projectPassword: null as string | null,
   passwordPrompt: null as { path: string; wrongPassword: boolean } | null,
   busy: false,
@@ -198,6 +284,7 @@ const state = {
   progressMsg: '',
   errorMsg: '',
   result: null as OptimizationReport | null,
+  videoResult: null as VideoOptimizationReport | null,
   update: null as UpdateInfo | null,
   updating: false,
   updateDialogOpen: false,
@@ -238,7 +325,11 @@ async function installUpdate() {
   }
 }
 
-function defaultOutPath(inPath: string, ext: 'glb' | 'ledstudio' = 'glb'): string {
+function hasFfmpegAvailable(): boolean {
+  return Boolean(state.ffmpeg?.ffmpegPath && state.ffmpeg?.ffprobePath);
+}
+
+function defaultOutPath(inPath: string, ext: 'glb' | 'ledstudio' | 'mp4' | 'webm' = 'glb'): string {
   const clean = inPath.trim();
   const dot = clean.lastIndexOf('.');
   const slash = Math.max(clean.lastIndexOf('/'), clean.lastIndexOf('\\'));
@@ -246,10 +337,70 @@ function defaultOutPath(inPath: string, ext: 'glb' | 'ledstudio' = 'glb'): strin
   return `${stem}-optimized.${ext}`;
 }
 
+function isVideoFilePath(filePath: string): boolean {
+  return /\.(mp4|mov|webm|mkv|m4v|avi|ogv|ts|flv|wmv)$/i.test(filePath.trim());
+}
+
+function formatDuration(secs: number): string {
+  if (!Number.isFinite(secs) || secs <= 0) return '—';
+  if (secs < 59.95) return `${secs.toFixed(1)}s`;
+  const total = Math.round(secs);
+  const m = Math.floor(total / 60);
+  const s = total % 60;
+  return `${m}:${String(s).padStart(2, '0')}`;
+}
+
 async function analyzePath(filePath: string, password?: string | null) {
   if (!filePath || state.busy || state.updating) return;
   const updDlg = getUpdateDialog();
   if (updDlg?.open) updDlg.close();
+
+  if (isVideoFilePath(filePath)) {
+    state.busy = true;
+    state.errorMsg = '';
+    state.result = null;
+    state.videoResult = null;
+    state.passwordPrompt = null;
+    state.progressPct = 20;
+    state.progressMsg = t(
+      state.lang,
+      'Đang đọc metadata video (ffprobe)...',
+      'Probing video stream metadata (ffprobe)...'
+    );
+    render();
+    try {
+      const report = await invoke<VideoAnalysisReport>('analyze_video', {
+        path: filePath,
+        ffmpegDir: null,
+      });
+      state.inputPath = filePath;
+      state.analysis = null;
+      state.videoAnalysis = report;
+      state.videoMaxHeight =
+        report.recommendedMaxHeight === 720
+          ? 720
+          : report.recommendedMaxHeight === 0
+            ? 0
+            : 1080;
+      state.videoMaxFps = report.recommendedMaxFps === 0 ? 0 : 30;
+      state.videoCrf = report.recommendedCrf >= 26 ? 28 : 24;
+      state.videoCodec = 'h264';
+      state.videoStripAudio = false;
+      state.videoHwAccel = Boolean(report.ffmpeg?.hwAccel?.available);
+      state.ffmpeg = report.ffmpeg;
+      state.ffmpegChecked = true;
+    } catch (err) {
+      state.errorMsg = String(err);
+    } finally {
+      state.busy = false;
+      state.progressPct = 0;
+      state.progressMsg = '';
+      render();
+      maybeAutoShowUpdateDialog();
+    }
+    return;
+  }
+
   const effectivePassword = password === undefined ? null : password;
   if (state.passwordPrompt && state.passwordPrompt.path !== filePath) {
     state.passwordPrompt = null;
@@ -257,6 +408,7 @@ async function analyzePath(filePath: string, password?: string | null) {
   state.busy = true;
   state.errorMsg = '';
   state.result = null;
+  state.videoResult = null;
   state.progressPct = 15;
   state.progressMsg = t(
     state.lang,
@@ -273,9 +425,23 @@ async function analyzePath(filePath: string, password?: string | null) {
     });
     state.inputPath = filePath;
     state.analysis = report;
+    state.videoAnalysis = null;
     state.passwordPrompt = null;
     state.projectPassword = effectivePassword;
     state.optimizeCharacters = false;
+    state.optimizeVideosUserTouched = false;
+    state.optimizeVideos = Boolean(
+      hasFfmpegAvailable() &&
+        report.isLedstudio &&
+        report.videoCount > 0 &&
+        report.videoBytes > 25 * 1024 * 1024
+    );
+    state.videoMaxHeight = 1080;
+    state.videoMaxFps = 30;
+    state.videoCrf = 24;
+    state.videoCodec = 'h264';
+    state.videoStripAudio = false;
+    state.videoHwAccel = Boolean(state.ffmpeg?.hwAccel?.available ?? true);
     state.ratioPct = report.recommendedRatioPct ?? 50;
     state.targetError = report.recommendedTargetError ?? 0.02;
     state.mergeStatic = Boolean(report.recommendedMergeStatic);
@@ -320,17 +486,100 @@ async function browseInputFile() {
   if (state.busy || state.updating) return;
   const selected = await open({
     multiple: false,
-    title: t(state.lang, 'Chọn file sân khấu 3D / .ledstudio', 'Select 3D Stage or .ledstudio File'),
+    title: t(
+      state.lang,
+      'Chọn file sân khấu 3D, .ledstudio hoặc Video',
+      'Select 3D Stage, .ledstudio, or Video File'
+    ),
     filters: [
       {
-        name: '3D Stage & LED Studio',
-        extensions: ['glb', 'gltf', 'fbx', 'obj', 'ledstudio'],
+        name: '3D Stage, LED Studio & Video',
+        extensions: [
+          'glb',
+          'gltf',
+          'fbx',
+          'obj',
+          'ledstudio',
+          'mp4',
+          'mov',
+          'webm',
+          'mkv',
+          'm4v',
+          'avi',
+        ],
+      },
+      {
+        name: 'Video (.mp4, .mov, .webm, .mkv)',
+        extensions: ['mp4', 'mov', 'webm', 'mkv', 'm4v', 'avi'],
       },
       { name: 'All Files', extensions: ['*'] },
     ],
   });
   if (typeof selected === 'string' && selected.length > 0) {
     await analyzePath(selected);
+  }
+}
+
+async function runVideoOptimize() {
+  if (!state.videoAnalysis || !state.inputPath || state.busy || state.updating) return;
+  const outExt = state.videoCodec === 'vp9' ? 'webm' : 'mp4';
+  const outPath = await save({
+    title: t(state.lang, 'Lưu Video đã tối ưu', 'Save Optimized Video'),
+    defaultPath: defaultOutPath(state.inputPath, outExt),
+    filters:
+      outExt === 'webm'
+        ? [{ name: 'WebM VP9 Video (.webm)', extensions: ['webm'] }]
+        : [{ name: 'MP4 H.264 Video (.mp4)', extensions: ['mp4'] }],
+  });
+  if (!outPath) return;
+  if (state.busy || state.updating) return;
+  const updDlg = getUpdateDialog();
+  if (updDlg?.open) updDlg.close();
+
+  state.busy = true;
+  state.errorMsg = '';
+  state.videoResult = null;
+  state.progressPct = 3;
+  state.progressMsg = t(
+    state.lang,
+    'Đang khởi chạy FFmpeg nén video...',
+    'Starting FFmpeg video compression...'
+  );
+  render();
+
+  const onProgress = new Channel<ProgressEvent>();
+  onProgress.onmessage = (ev) => {
+    const pct = ev.total > 0 ? Math.min(99, Math.round((ev.done / ev.total) * 100)) : 50;
+    state.progressPct = ev.phase === 'done' ? 100 : Math.max(3, pct);
+    state.progressMsg = ev.message;
+    updateProgressDomOnly();
+  };
+
+  try {
+    const report = await invoke<VideoOptimizationReport>('optimize_video', {
+      req: {
+        inputPath: state.inputPath,
+        outputPath: outPath,
+        maxHeight: state.videoMaxHeight,
+        maxFps: state.videoMaxFps,
+        crf: state.videoCrf,
+        codec: state.videoCodec,
+        stripAudio: state.videoStripAudio,
+        audioKbps: 128,
+        hwAccel: state.videoHwAccel,
+        ffmpegDir: null,
+      },
+      onProgress,
+    });
+    state.videoResult = report;
+  } catch (err) {
+    state.errorMsg = String(err);
+  } finally {
+    state.busy = false;
+    state.progressPct = 0;
+    state.progressMsg = '';
+    render();
+    maybeAutoShowUpdateDialog();
   }
 }
 
@@ -371,9 +620,10 @@ async function runOptimize(mode: 'glb' | 'ledstudio' = 'glb') {
     else if (ev.phase === 'simplify') state.progressPct = 18 + Math.round(pct * 0.38);
     else if (ev.phase === 'merge') state.progressPct = 57;
     else if (ev.phase === 'textures') state.progressPct = 60 + Math.round(pct * 0.24);
-    else if (ev.phase === 'encode_glb') state.progressPct = 86;
-    else if (ev.phase === 'characters') state.progressPct = 88 + Math.round(pct * 0.06);
-    else if (ev.phase === 'pack_ledstudio') state.progressPct = 96;
+    else if (ev.phase === 'encode_glb') state.progressPct = 84;
+    else if (ev.phase === 'characters') state.progressPct = 86 + Math.round(pct * 0.04);
+    else if (ev.phase === 'videos') state.progressPct = 90 + Math.round(pct * 0.06);
+    else if (ev.phase === 'pack_ledstudio') state.progressPct = 97;
     else if (ev.phase === 'done') state.progressPct = 100;
     state.progressMsg = ev.message;
     updateProgressDomOnly();
@@ -399,6 +649,20 @@ async function runOptimize(mode: 'glb' | 'ledstudio' = 'glb') {
         memoryLimitMb: 2048,
         password: state.projectPassword,
         optimizeCharacters: Boolean(isLedOut && state.optimizeCharacters),
+        optimizeVideos: Boolean(isLedOut && state.optimizeVideos),
+        videoConfig:
+          isLedOut && state.optimizeVideos
+            ? {
+                maxHeight: state.videoMaxHeight,
+                maxFps: state.videoMaxFps,
+                crf: state.videoCrf,
+                codec: state.videoCodec,
+                stripAudio: state.videoStripAudio,
+                audioKbps: 128,
+                hwAccel: state.videoHwAccel,
+                ffmpegDir: null,
+              }
+            : null,
       },
       onProgress,
     });
@@ -668,23 +932,24 @@ function renderThemeSwitcherHtml(L: Lang): string {
   `;
 }
 
-function renderDropzoneHtml(L: Lang, a: AnalysisReport | null): string {
-  if (!a) {
+function renderDropzoneHtml(L: Lang, a: AnalysisReport | null, v: VideoAnalysisReport | null): string {
+  if (!a && !v) {
     return `
       <section id="dropZone" class="dropzone is-empty ${state.isDragging ? 'is-drag' : ''}">
         <div class="hero-emblem">${ICONS.upload}</div>
         <div class="hero-copy">
-          <h2>${esc(t(L, 'Kéo thả mô hình sân khấu 3D vào đây', 'Drop a 3D stage model here to begin'))}</h2>
-          <p>${esc(t(L, 'Đọc trực tiếp từ ổ đĩa cục bộ với giới hạn RAM an toàn, không sao chép vào bộ nhớ trình duyệt.', 'Streamed directly from disk with bounded memory — never copied into WebView RAM.'))}</p>
+          <h2>${esc(t(L, 'Kéo thả mô hình 3D, dự án .ledstudio hoặc Video vào đây', 'Drop a 3D stage, .ledstudio project, or Video here'))}</h2>
+          <p>${esc(t(L, 'Tối ưu 100% offline từ ổ đĩa cục bộ: giảm lưới 3D Meshopt, nén WebP và giảm dung lượng video chuẩn WebGL2.', '100% offline local processing: Meshopt 3D decimation, WebP textures, and WebGL2-ready video compression.'))}</p>
         </div>
         <div class="hero-actions">
-          <button id="openBtn" type="button" class="btn primary" ${state.busy || state.updating ? 'disabled' : ''}>${ICONS.folderOpen}<span>${esc(t(L, 'Chọn File 3D...', 'Open 3D File...'))}</span></button>
+          <button id="openBtn" type="button" class="btn primary" ${state.busy || state.updating ? 'disabled' : ''}>${ICONS.folderOpen}<span>${esc(t(L, 'Chọn File 3D / Video...', 'Open 3D / Video File...'))}</span></button>
           <div class="format-chips">
             <span class="format-chip">.GLB</span>
             <span class="format-chip">.GLTF</span>
             <span class="format-chip">.FBX</span>
             <span class="format-chip">.OBJ</span>
             <span class="format-chip">.LEDSTUDIO</span>
+            <span class="format-chip">.MP4 / .MOV / .WEBM</span>
           </div>
           <div class="dropzone-note">${esc(t(L, 'File .skp (SketchUp): hãy Export sang .glb hoặc .fbx trước khi tối ưu.', '.skp (SketchUp): please Export to .glb or .fbx before optimizing.'))}</div>
         </div>
@@ -699,15 +964,15 @@ function renderDropzoneHtml(L: Lang, a: AnalysisReport | null): string {
           <div class="cap-item">
             <div class="cap-icon">${ICONS.sliders}</div>
             <div>
-              <strong>${esc(t(L, 'Nén Meshopt chuẩn WebGL2', 'WebGL2 Meshopt Pipeline'))}</strong>
-              <span>${esc(t(L, 'Giữ nguyên cấu trúc tương thích LumiStage, giới hạn 64 MiB/view.', 'Outputs EXT_meshopt_compression within 64 MiB/view caps.'))}</span>
+              <strong>${esc(t(L, 'Nén Meshopt & Texture WebP', 'Meshopt & WebP Pipeline'))}</strong>
+              <span>${esc(t(L, 'Giữ chuẩn LumiStage WebGL2 (64 MiB/view) và chuyển texture sang WebP.', 'Outputs EXT_meshopt_compression within 64 MiB/view caps with WebP textures.'))}</span>
             </div>
           </div>
           <div class="cap-item">
-            <div class="cap-icon">${ICONS.image}</div>
+            <div class="cap-icon">${ICONS.film}</div>
             <div>
-              <strong>${esc(t(L, 'Chuyển đổi Texture WebP', 'WebP Texture Pipeline'))}</strong>
-              <span>${esc(t(L, 'Loại trùng lặp và hạ kích thước texture tự động (EXT_texture_webp).', 'Deduplicates and resizes textures into compact WebP assets.'))}</span>
+              <strong>${esc(t(L, 'Nén Video Rời & Nhúng .LEDSTUDIO', 'Standalone & .LEDSTUDIO Video'))}</strong>
+              <span>${esc(t(L, 'Hạ 4K/60fps về 1080p/720p H.264/VP9 faststart, tự động scale lại crop LED.', 'Downscales 4K/60fps to WebGL2 H.264/VP9 faststart and auto-rescales LED crops.'))}</span>
             </div>
           </div>
         </div>
@@ -715,23 +980,55 @@ function renderDropzoneHtml(L: Lang, a: AnalysisReport | null): string {
     `;
   }
 
+  if (v) {
+    return `
+      <section id="dropZone" class="dropzone is-loaded ${state.isDragging ? 'is-drag' : ''}">
+        <div class="file-strip-main">
+          <div class="file-strip-icon">${ICONS.film}</div>
+          <div class="file-strip-meta">
+            <div class="file-strip-title">
+              <strong title="${esc(v.fileName)}">${esc(v.fileName)}</strong>
+              <span class="size-pill tabular">${esc(formatBytes(v.fileBytes))}</span>
+              <span class="rec-badge tabular">${esc(`${v.info.width}×${v.info.height} · ${v.info.videoCodec ?? 'video'}`)}</span>
+              ${
+                v.info.alphaStamped
+                  ? `<span class="web-ready-pill">${esc(t(L, 'Đã đóng dấu tối ưu', 'Alpha Stamped'))}</span>`
+                  : ''
+              }
+            </div>
+            <div class="file-strip-path mono" title="${esc(state.inputPath)}">${esc(state.inputPath)}</div>
+          </div>
+        </div>
+        <div class="file-strip-actions">
+          <span class="drop-hint-inline">${esc(t(L, 'Kéo thả file khác để thay thế', 'Drop another file to replace'))}</span>
+          <button id="openBtn" type="button" class="btn" ${state.busy || state.updating ? 'disabled' : ''}>${ICONS.folderOpen}<span>${esc(t(L, 'Đổi File...', 'Change File...'))}</span></button>
+        </div>
+      </section>
+    `;
+  }
+
+  const stage = a!;
   return `
     <section id="dropZone" class="dropzone is-loaded ${state.isDragging ? 'is-drag' : ''}">
       <div class="file-strip-main">
         <div class="file-strip-icon">${ICONS.cube}</div>
         <div class="file-strip-meta">
           <div class="file-strip-title">
-            <strong title="${esc(a.fileName)}">${esc(a.fileName)}</strong>
-            <span class="size-pill tabular">${esc(formatBytes(a.fileBytes))}</span>
+            <strong title="${esc(stage.fileName)}">${esc(stage.fileName)}</strong>
+            <span class="size-pill tabular">${esc(formatBytes(stage.fileBytes))}</span>
             ${
-              a.isLedstudio
-                ? `<span class="rec-badge tabular">${esc(`LED Studio · ${a.ledstudioContainer ?? 'plain'} · ${a.projectScreenCount} LED`)}</span>`
+              stage.isLedstudio
+                ? `<span class="rec-badge tabular">${esc(`LED Studio · ${stage.ledstudioContainer ?? 'plain'} · ${stage.projectScreenCount} LED`)}</span>`
                 : ''
             }
           </div>
           ${
-            a.isLedstudio && a.embeddedModelName
-              ? `<div class="file-submeta tabular">${esc(t(L, 'Model nhúng:', 'Embedded model:'))} <b>${esc(a.embeddedModelName)}</b> (${esc(formatBytes(a.embeddedModelBytes ?? 0))})</div>`
+            stage.isLedstudio && stage.embeddedModelName
+              ? `<div class="file-submeta tabular">${esc(t(L, 'Model nhúng:', 'Embedded model:'))} <b>${esc(stage.embeddedModelName)}</b> (${esc(formatBytes(stage.embeddedModelBytes ?? 0))})${
+                  stage.videoCount > 0
+                    ? ` · ${esc(t(L, 'Video nhúng:', 'Embedded videos:'))} <b>${stage.videoCount}</b> (${esc(formatBytes(stage.videoBytes))})`
+                    : ''
+                }</div>`
               : ''
           }
           <div class="file-strip-path mono" title="${esc(state.inputPath)}">${esc(state.inputPath)}</div>
@@ -745,11 +1042,125 @@ function renderDropzoneHtml(L: Lang, a: AnalysisReport | null): string {
   `;
 }
 
+function renderVideoWorkspaceHtml(L: Lang, v: VideoAnalysisReport): string {
+  const hwList = v.ffmpeg.hwAccel?.encoders ?? [];
+  return `
+    <section class="stats-bar tabular">
+      <div class="stat-cell ${Math.max(v.info.width, v.info.height) > 1920 ? 'is-warn' : ''}">
+        <small>${esc(t(L, 'Độ phân giải', 'Resolution'))}</small>
+        <b>${v.info.width} × ${v.info.height}</b>
+      </div>
+      <div class="stat-cell">
+        <small>${esc(t(L, 'Thời lượng', 'Duration'))}</small>
+        <b>${esc(formatDuration(v.info.durationSecs))}</b>
+      </div>
+      <div class="stat-cell ${v.info.fps > 31 ? 'is-warn' : ''}">
+        <small>${esc(t(L, 'Khung hình (FPS)', 'Frame Rate'))}</small>
+        <b>${v.info.fps > 0 ? `${v.info.fps.toFixed(1)} fps` : '—'}</b>
+      </div>
+      <div class="stat-cell ${v.avgMbps > 10 ? 'is-warn' : ''}">
+        <small>${esc(t(L, 'Bitrate TB', 'Avg Bitrate'))}</small>
+        <b>${v.avgMbps > 0 ? `${v.avgMbps.toFixed(1)} Mbps` : '—'}</b>
+      </div>
+      <div class="stat-cell ${v.info.isHdrOr10bit ? 'is-warn' : ''}">
+        <small>${esc(t(L, 'Codec / Pixel', 'Codec / Pixel'))}</small>
+        <b>${esc(`${v.info.videoCodec ?? '—'} · ${v.info.pixFmt ?? '—'}`)}</b>
+      </div>
+    </section>
+
+    ${
+      v.heavy && v.reasons.length
+        ? `<div class="callout warn">${ICONS.warnTriangle}<div class="callout-body"><strong>${esc(
+            v.webHardBlock
+              ? t(L, 'Video vượt ngưỡng chặn cứng trên ALPHA LED Studio Web:', 'Video exceeds ALPHA LED Studio Web hard-block limit:')
+              : t(L, 'Khuyến nghị tối ưu cho ALPHA LED Studio WebGL2:', 'Recommended optimization for ALPHA LED Studio WebGL2:')
+          )}</strong> ${v.reasons.map(esc).join(' · ')}</div></div>`
+        : `<div class="callout ok">${ICONS.checkCircle}<div class="callout-body"><strong>${esc(t(L, 'Video đã gọn và tương thích tốt với WebGL2.', 'Video is already compact and WebGL2-ready.'))}</strong></div></div>`
+    }
+
+    <section class="panel" style="margin-top:12px;">
+      <div class="panel-head">
+        <div class="panel-title">
+          ${ICONS.film}
+          <h2>${esc(t(L, 'Cấu hình nén Video chuẩn WebGL2', 'WebGL2 Video Compression Settings'))}</h2>
+          <span class="count-badge tabular">${esc(`FFmpeg · ${v.ffmpeg.source}${v.ffmpeg.version ? ` ${v.ffmpeg.version}` : ''}`)}</span>
+        </div>
+      </div>
+
+      <div class="field-group">
+        <label for="vidResSelect">${esc(t(L, 'Giới hạn độ phân giải (không phóng to video nhỏ)', 'Max resolution cap (never upscales)'))}</label>
+        <select id="vidResSelect" class="field-select" ${state.busy ? 'disabled' : ''}>
+          <option value="1080" ${state.videoMaxHeight === 1080 ? 'selected' : ''}>${esc(t(L, 'Full HD 1080p (<= 1920×1080 · Khuyến nghị LED)', 'Full HD 1080p (<= 1920×1080 · Recommended)'))}</option>
+          <option value="720" ${state.videoMaxHeight === 720 ? 'selected' : ''}>${esc(t(L, 'HD 720p (<= 1280×720 · Siêu nhẹ cho Web)', 'HD 720p (<= 1280×720 · Ultra light for Web)'))}</option>
+          <option value="0" ${state.videoMaxHeight === 0 ? 'selected' : ''}>${esc(t(L, 'Giữ nguyên độ phân giải gốc', 'Keep original resolution'))}</option>
+        </select>
+      </div>
+
+      <div class="field-group">
+        <label for="vidFpsSelect">${esc(t(L, 'Giới hạn tốc độ khung hình (FPS)', 'Frame rate cap (FPS)'))}</label>
+        <select id="vidFpsSelect" class="field-select" ${state.busy ? 'disabled' : ''}>
+          <option value="30" ${state.videoMaxFps === 30 ? 'selected' : ''}>${esc(t(L, 'Tối đa 30 fps (Khuyến nghị)', 'Cap at 30 fps (Recommended)'))}</option>
+          <option value="60" ${state.videoMaxFps === 60 ? 'selected' : ''}>${esc(t(L, 'Tối đa 60 fps', 'Cap at 60 fps'))}</option>
+          <option value="0" ${state.videoMaxFps === 0 ? 'selected' : ''}>${esc(t(L, 'Giữ nguyên FPS gốc', 'Keep original FPS'))}</option>
+        </select>
+      </div>
+
+      <div class="field-group">
+        <label for="vidCrfSelect">${esc(t(L, 'Mức nén / Chất lượng (CRF)', 'Quality / Compression (CRF)'))}</label>
+        <select id="vidCrfSelect" class="field-select" ${state.busy ? 'disabled' : ''}>
+          <option value="22" ${state.videoCrf === 22 ? 'selected' : ''}>${esc(t(L, 'Cao (CRF 22) · Sắc nét', 'High (CRF 22) · Crisp detail'))}</option>
+          <option value="24" ${state.videoCrf === 24 ? 'selected' : ''}>${esc(t(L, 'Cân bằng (CRF 24) · Khuyến nghị', 'Balanced (CRF 24) · Recommended'))}</option>
+          <option value="28" ${state.videoCrf === 28 ? 'selected' : ''}>${esc(t(L, 'Nhẹ tối đa (CRF 28) · File nhỏ nhất', 'Compact (CRF 28) · Smallest file'))}</option>
+        </select>
+      </div>
+
+      <div class="field-group">
+        <label for="vidCodecSelect">${esc(t(L, 'Định dạng & Codec đầu ra', 'Output Container & Codec'))}</label>
+        <select id="vidCodecSelect" class="field-select" ${state.busy ? 'disabled' : ''}>
+          <option value="h264" ${state.videoCodec === 'h264' ? 'selected' : ''}>${esc(t(L, 'MP4 H.264 (yuv420p + faststart · Tương thích mọi trình duyệt)', 'MP4 H.264 (yuv420p + faststart · Universal WebGL2)'))}</option>
+          <option value="vp9" ${state.videoCodec === 'vp9' ? 'selected' : ''} ${v.ffmpeg.hasVp9 ? '' : 'disabled'}>${esc(t(L, 'WebM VP9 + Opus (Nhỏ hơn, nén chậm hơn)', 'WebM VP9 + Opus (Smaller, slower encode)'))}</option>
+        </select>
+      </div>
+
+      <label class="toggle-card" for="vidStripAudioCheck">
+        <input id="vidStripAudioCheck" type="checkbox" ${state.videoStripAudio ? 'checked' : ''} ${state.busy ? 'disabled' : ''} />
+        <div class="toggle-card-body">
+          <div class="toggle-card-head">
+            <span>${esc(t(L, 'Tắt âm thanh (-an) cho màn LED không cần tiếng', 'Strip audio tracks (-an) for silent LED screens'))}</span>
+          </div>
+          <div class="toggle-card-desc">${esc(t(L, 'Tiết kiệm thêm dung lượng và tránh lỗi giải mã audio trên trình duyệt.', 'Saves extra bandwidth and avoids browser audio codec issues.'))}</div>
+        </div>
+      </label>
+
+      ${
+        hwList.length > 0
+          ? `<label class="toggle-card" for="vidHwAccelCheck">
+              <input id="vidHwAccelCheck" type="checkbox" ${state.videoHwAccel ? 'checked' : ''} ${state.busy ? 'disabled' : ''} />
+              <div class="toggle-card-body">
+                <div class="toggle-card-head">
+                  <span>${esc(t(L, `Tăng tốc phần cứng GPU (${hwList.join(', ')})`, `GPU hardware acceleration (${hwList.join(', ')})`))}</span>
+                </div>
+                <div class="toggle-card-desc">${esc(t(L, 'Tự động fallback về CPU nếu driver GPU gặp sự cố.', 'Automatically falls back to CPU if GPU driver fails.'))}</div>
+              </div>
+            </label>`
+          : ''
+      }
+
+      <div class="spec-note">${esc(t(L, 'Đầu ra tự động đóng dấu alphaVideoOptimizer/1, chuẩn màu 8-bit yuv420p và +faststart để ALPHA LED Studio nạp mượt tức thì.', 'Output is stamped with alphaVideoOptimizer/1, 8-bit yuv420p, and +faststart for instant ALPHA LED Studio WebGL2 import.'))}</div>
+
+      <div class="actions-row">
+        <button id="optimizeVideoBtn" type="button" class="btn primary" ${state.busy || state.updating ? 'disabled' : ''}>${ICONS.exportGlb}<span>${esc(t(L, 'Tối ưu & Xuất Video...', 'Optimize & Export Video...'))}</span></button>
+      </div>
+    </section>
+  `;
+}
+
 function render() {
   const app = document.getElementById('app');
   if (!app) return;
   const L = state.lang;
   const a = state.analysis;
+  const v = state.videoAnalysis;
 
   app.innerHTML = `
     <header class="topbar">
@@ -781,11 +1192,11 @@ function render() {
             }</button>
           </div>
         </div>
-        <p class="brand-subtitle">${esc(t(L, 'Tối ưu sân khấu 3D cỡ lớn (80 MB – 2+ GB) · Xuất GLB Meshopt cho ALPHA LED Studio', 'Optimize large 3D stages (80 MB – 2+ GB) · Export Meshopt GLB for ALPHA LED Studio'))}</p>
+        <p class="brand-subtitle">${esc(t(L, 'Tối ưu sân khấu 3D cỡ lớn (80 MB – 2+ GB) & Video LED · Xuất GLB Meshopt / .LEDSTUDIO / MP4 WebGL2', 'Optimize large 3D stages (80 MB – 2+ GB) & LED Videos · Export Meshopt GLB / .LEDSTUDIO / WebGL2 MP4'))}</p>
       </div>
     </header>
 
-    ${renderDropzoneHtml(L, a)}
+    ${renderDropzoneHtml(L, a, v)}
 
     ${
       state.passwordPrompt
@@ -832,6 +1243,33 @@ function render() {
     }
 
     ${
+      state.videoResult
+        ? `<div class="callout ${state.videoResult.warnings.length ? 'warn' : 'ok'}">
+            ${state.videoResult.warnings.length ? ICONS.warnTriangle : ICONS.checkCircle}
+            <div class="callout-body">
+              <strong>
+                ${esc(t(L, 'Xuất Video tối ưu thành công!', 'Optimized Video exported successfully!'))}
+                <span class="web-ready-pill">${esc(t(L, 'Đã đóng dấu WebGL2', 'WebGL2 Stamped'))}</span>
+              </strong>
+              <div class="result-metrics tabular">
+                <span>${esc(formatBytes(state.videoResult.inputBytes))} → <b>${esc(formatBytes(state.videoResult.outputBytes))}</b></span>
+                <span class="delta-badge">${state.videoResult.byteSavingsPct >= 0 ? `-${state.videoResult.byteSavingsPct}%` : `+${Math.abs(state.videoResult.byteSavingsPct)}%`}</span>
+                <span>· ${state.videoResult.beforeWidth}×${state.videoResult.beforeHeight} → <b>${state.videoResult.afterWidth}×${state.videoResult.afterHeight}</b></span>
+                <span>· ${esc(state.videoResult.encoderUsed)}</span>
+                <span>· ${state.videoResult.elapsedMs.toLocaleString()} ms</span>
+              </div>
+              <div class="result-path">${esc(t(L, 'Đầu ra:', 'Output:'))} <code>${esc(state.videoResult.outputPath)}</code></div>
+              ${
+                state.videoResult.warnings.length
+                  ? `<div style="margin-top:6px;color:var(--warn-text);">${state.videoResult.warnings.map(esc).join('<br>')}</div>`
+                  : ''
+              }
+            </div>
+          </div>`
+        : ''
+    }
+
+    ${
       state.result
         ? `<div class="callout ${!state.result.webReady || state.result.postHeavy ? 'warn' : 'ok'}">
             ${!state.result.webReady || state.result.postHeavy ? ICONS.warnTriangle : ICONS.checkCircle}
@@ -859,6 +1297,11 @@ function render() {
                 ${
                   state.result.charactersOptimized > 0
                     ? `<span>· ${state.result.charactersOptimized} ${esc(t(L, 'nhân vật:', 'character(s):'))} ${esc(formatBytes(state.result.characterBytesBefore))} → <b>${esc(formatBytes(state.result.characterBytesAfter))}</b></span>`
+                    : ''
+                }
+                ${
+                  state.result.videosOptimized > 0
+                    ? `<span>· ${state.result.videosOptimized} ${esc(t(L, 'video:', 'video(s):'))} ${esc(formatBytes(state.result.videoBytesBefore))} → <b>${esc(formatBytes(state.result.videoBytesAfter))}</b>${state.result.cropsRescaled > 0 ? ` (${state.result.cropsRescaled} crop)` : ''}</span>`
                     : ''
                 }
                 ${
@@ -1050,6 +1493,41 @@ function render() {
               : ''
           }
 
+          ${
+            a.isLedstudio && a.videoCount > 0
+              ? `<label class="toggle-card" for="optimizeVideosCheck">
+                  <input id="optimizeVideosCheck" type="checkbox" ${state.optimizeVideos ? 'checked' : ''} ${state.busy || !state.ffmpegChecked || !hasFfmpegAvailable() ? 'disabled' : ''} />
+                  <div class="toggle-card-body">
+                    <div class="toggle-card-head">
+                      <span>${esc(t(L, `Tối ưu video nhúng (${a.videoCount} video · ${formatBytes(a.videoBytes)})`, `Optimize embedded videos (${a.videoCount} video(s) · ${formatBytes(a.videoBytes)})`))}</span>
+                      ${a.videoBytes > 25 * 1024 * 1024 && hasFfmpegAvailable() ? `<span class="rec-badge">${esc(t(L, 'Khuyến nghị', 'Recommended'))}</span>` : ''}
+                    </div>
+                    <div class="toggle-card-desc">${esc(
+                      !state.ffmpegChecked
+                        ? t(L, 'Đang kiểm tra FFmpeg/FFprobe trên máy...', 'Checking local FFmpeg/FFprobe availability...')
+                        : !hasFfmpegAvailable()
+                          ? t(L, 'Chưa tìm thấy FFmpeg/FFprobe trên máy hoặc thư mục binaries/. Cài FFmpeg để bật nén video nhúng.', 'FFmpeg/FFprobe not found on PATH or binaries/. Install FFmpeg to enable embedded video compression.')
+                          : t(L, 'Nén video trong project.media[] chuẩn WebGL2 H.264/MP4 và tự động scale lại tọa độ crop màn LED.', 'Compresses project.media[] videos to WebGL2 H.264/MP4 and automatically rescales LED screen crop coordinates.')
+                    )}</div>
+                  </div>
+                </label>
+                ${
+                  state.optimizeVideos
+                    ? `<div class="field-group" style="display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-top:6px;">
+                        <select id="lsVidResSelect" class="field-select" aria-label="${esc(t(L, 'Giới hạn độ phân giải video nhúng', 'Embedded video max resolution'))}" ${state.busy ? 'disabled' : ''}>
+                          <option value="1080" ${state.videoMaxHeight === 1080 ? 'selected' : ''}>${esc(t(L, 'Video <= 1080p (30fps)', 'Video <= 1080p (30fps)'))}</option>
+                          <option value="720" ${state.videoMaxHeight === 720 ? 'selected' : ''}>${esc(t(L, 'Video <= 720p (Siêu nhẹ)', 'Video <= 720p (Ultra light)'))}</option>
+                        </select>
+                        <label class="toggle-card" for="lsVidStripAudioCheck" style="margin:0;padding:6px 10px;">
+                          <input id="lsVidStripAudioCheck" type="checkbox" ${state.videoStripAudio ? 'checked' : ''} ${state.busy ? 'disabled' : ''} />
+                          <span style="font-size:12px;">${esc(t(L, 'Tắt tiếng (-an)', 'Strip audio (-an)'))}</span>
+                        </label>
+                      </div>`
+                    : ''
+                }`
+              : ''
+          }
+
           <div class="spec-note">${esc(t(L, 'Đầu ra dùng EXT_meshopt_compression (ATTRIBUTES v0 + TRIANGLES v1), giới hạn 64 MiB/view & 256 MiB/GLB.', 'Output uses EXT_meshopt_compression (ATTRIBUTES v0 + TRIANGLES v1) within 64 MiB/view & 256 MiB/GLB caps.'))}</div>
 
           <div class="actions-row">
@@ -1063,7 +1541,9 @@ function render() {
         </div>
       </section>
       `
-        : ''
+        : v
+          ? renderVideoWorkspaceHtml(L, v)
+          : ''
     }
   `;
 
@@ -1228,6 +1708,61 @@ function wireEvents() {
     state.optimizeCharacters = optimizeCharsCheck.checked;
   });
 
+  const optimizeVideosCheck = document.getElementById('optimizeVideosCheck') as HTMLInputElement | null;
+  optimizeVideosCheck?.addEventListener('change', () => {
+    state.optimizeVideosUserTouched = true;
+    state.optimizeVideos = optimizeVideosCheck.checked;
+    render();
+    document.getElementById('optimizeVideosCheck')?.focus();
+  });
+
+  const lsVidResSelect = document.getElementById('lsVidResSelect') as HTMLSelectElement | null;
+  lsVidResSelect?.addEventListener('change', () => {
+    state.videoMaxHeight = Number(lsVidResSelect.value) === 720 ? 720 : 1080;
+  });
+
+  const lsVidStripAudioCheck = document.getElementById('lsVidStripAudioCheck') as HTMLInputElement | null;
+  lsVidStripAudioCheck?.addEventListener('change', () => {
+    state.videoStripAudio = lsVidStripAudioCheck.checked;
+  });
+
+  document.getElementById('optimizeVideoBtn')?.addEventListener('click', () => {
+    void runVideoOptimize();
+  });
+
+  const vidResSelect = document.getElementById('vidResSelect') as HTMLSelectElement | null;
+  vidResSelect?.addEventListener('change', () => {
+    const val = Number(vidResSelect.value);
+    state.videoMaxHeight = val === 720 ? 720 : val === 0 ? 0 : 1080;
+  });
+
+  const vidFpsSelect = document.getElementById('vidFpsSelect') as HTMLSelectElement | null;
+  vidFpsSelect?.addEventListener('change', () => {
+    const val = Number(vidFpsSelect.value);
+    state.videoMaxFps = val === 60 ? 60 : val === 0 ? 0 : 30;
+  });
+
+  const vidCrfSelect = document.getElementById('vidCrfSelect') as HTMLSelectElement | null;
+  vidCrfSelect?.addEventListener('change', () => {
+    const val = Number(vidCrfSelect.value);
+    state.videoCrf = val === 22 ? 22 : val === 28 ? 28 : 24;
+  });
+
+  const vidCodecSelect = document.getElementById('vidCodecSelect') as HTMLSelectElement | null;
+  vidCodecSelect?.addEventListener('change', () => {
+    state.videoCodec = vidCodecSelect.value === 'vp9' ? 'vp9' : 'h264';
+  });
+
+  const vidStripAudioCheck = document.getElementById('vidStripAudioCheck') as HTMLInputElement | null;
+  vidStripAudioCheck?.addEventListener('change', () => {
+    state.videoStripAudio = vidStripAudioCheck.checked;
+  });
+
+  const vidHwAccelCheck = document.getElementById('vidHwAccelCheck') as HTMLInputElement | null;
+  vidHwAccelCheck?.addEventListener('change', () => {
+    state.videoHwAccel = vidHwAccelCheck.checked;
+  });
+
   wireMeshCheckboxes();
 }
 
@@ -1277,6 +1812,59 @@ async function boot() {
     };
   }
   render();
+
+  const rerenderForFfmpegStatus = () => {
+    if (
+      !state.analysis?.isLedstudio ||
+      state.analysis.videoCount <= 0 ||
+      state.busy ||
+      state.passwordPrompt
+    ) {
+      return;
+    }
+    const active = document.activeElement as HTMLInputElement | null;
+    const keepSearch = active?.id === 'meshSearch';
+    const selStart = keepSearch ? active.selectionStart : null;
+    const selEnd = keepSearch ? active.selectionEnd : null;
+    render();
+    if (keepSearch) {
+      const nextSearch = document.getElementById('meshSearch') as HTMLInputElement | null;
+      if (nextSearch) {
+        nextSearch.focus();
+        if (selStart !== null && selEnd !== null) {
+          nextSearch.setSelectionRange(selStart, selEnd);
+        }
+      }
+    }
+  };
+
+  // Probe FFmpeg & HW encoders asynchronously after first paint so startup UI is instant.
+  invoke<FfmpegStatus>('get_ffmpeg_status')
+    .then((ff) => {
+      state.ffmpeg = ff;
+      state.ffmpegChecked = true;
+      if (
+        state.analysis?.isLedstudio &&
+        state.analysis.videoCount > 0 &&
+        !state.busy
+      ) {
+        if (!hasFfmpegAvailable()) {
+          state.optimizeVideos = false;
+        } else {
+          state.videoHwAccel = Boolean(ff.hwAccel?.available);
+          if (!state.optimizeVideosUserTouched && state.analysis.videoBytes > 25 * 1024 * 1024) {
+            state.optimizeVideos = true;
+          }
+        }
+        rerenderForFfmpegStatus();
+      }
+    })
+    .catch((err) => {
+      state.ffmpegChecked = true;
+      state.optimizeVideos = false;
+      console.debug('get_ffmpeg_status skipped:', err);
+      rerenderForFfmpegStatus();
+    });
 
   invoke<UpdateInfo>('check_update')
     .then((u) => {

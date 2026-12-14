@@ -2,6 +2,10 @@ use mesh_opt_core::pipeline::{analyze_file_with_password, optimize_file};
 use mesh_opt_core::types::{
     AnalysisReport, CancelToken, JobConfig, OptimizationReport, ProgressEvent,
 };
+use mesh_opt_core::video::{
+    analyze_video_file, detect_ffmpeg, optimize_video_file, FfmpegStatus, VideoAnalysisReport,
+    VideoCodec, VideoJobConfig, VideoOptimizationReport,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -34,8 +38,45 @@ impl Drop for ActiveJobGuard {
 pub struct Capabilities {
     pub version: &'static str,
     pub supported_extensions: Vec<&'static str>,
+    pub supported_video_extensions: Vec<&'static str>,
     pub cpu_threads: usize,
     pub initial_file: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VideoOptimizeRequest {
+    pub input_path: String,
+    pub output_path: String,
+    #[serde(default = "default_video_max_height")]
+    pub max_height: u32,
+    #[serde(default = "default_video_max_fps")]
+    pub max_fps: u32,
+    #[serde(default = "default_video_crf")]
+    pub crf: u8,
+    #[serde(default)]
+    pub codec: VideoCodec,
+    #[serde(default)]
+    pub strip_audio: bool,
+    #[serde(default = "default_video_audio_kbps")]
+    pub audio_kbps: u32,
+    #[serde(default = "default_true_ipc")]
+    pub hw_accel: bool,
+    #[serde(default)]
+    pub ffmpeg_dir: Option<String>,
+}
+
+fn default_video_max_height() -> u32 {
+    1080
+}
+fn default_video_max_fps() -> u32 {
+    30
+}
+fn default_video_crf() -> u8 {
+    24
+}
+fn default_video_audio_kbps() -> u32 {
+    128
 }
 
 #[derive(Deserialize)]
@@ -58,6 +99,10 @@ pub struct OptimizeRequest {
     pub password: Option<String>,
     #[serde(default)]
     pub optimize_characters: bool,
+    #[serde(default)]
+    pub optimize_videos: bool,
+    #[serde(default)]
+    pub video_config: Option<VideoJobConfig>,
 }
 
 impl std::fmt::Debug for OptimizeRequest {
@@ -76,6 +121,8 @@ impl std::fmt::Debug for OptimizeRequest {
             .field("memory_limit_mb", &self.memory_limit_mb)
             .field("password", &self.password.as_ref().map(|_| "<redacted>"))
             .field("optimize_characters", &self.optimize_characters)
+            .field("optimize_videos", &self.optimize_videos)
+            .field("video_config", &self.video_config)
             .finish()
     }
 }
@@ -111,9 +158,17 @@ fn get_capabilities(state: State<'_, AppState>) -> Capabilities {
     Capabilities {
         version: mesh_opt_core::core_version(),
         supported_extensions: vec![".glb", ".gltf", ".fbx", ".obj", ".ledstudio"],
+        supported_video_extensions: vec![".mp4", ".mov", ".webm", ".mkv", ".m4v", ".avi"],
         cpu_threads,
         initial_file: state.initial_file.clone(),
     }
+}
+
+#[tauri::command]
+async fn get_ffmpeg_status() -> Result<FfmpegStatus, String> {
+    tauri::async_runtime::spawn_blocking(|| detect_ffmpeg(None))
+        .await
+        .map_err(|e| format!("FFmpeg detection task panicked: {e}"))
 }
 
 #[tauri::command]
@@ -161,6 +216,8 @@ async fn optimize_stage(
         memory_limit_bytes: mem_bytes,
         password: req.password,
         optimize_characters: req.optimize_characters,
+        optimize_videos: req.optimize_videos,
+        video_config: req.video_config,
     };
 
     let in_path = PathBuf::from(req.input_path);
@@ -176,6 +233,51 @@ async fn optimize_stage(
     .map_err(|e| format!("Worker task panicked: {e}"))?;
 
     res
+}
+
+#[tauri::command]
+async fn analyze_video(
+    path: String,
+    ffmpeg_dir: Option<String>,
+    state: State<'_, AppState>,
+) -> Result<VideoAnalysisReport, String> {
+    let (cancel, _job_guard) = acquire_job_slot(&state.active_cancel)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        analyze_video_file(&PathBuf::from(path), ffmpeg_dir.as_deref(), &cancel)
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| format!("Worker task panicked: {e}"))?
+}
+
+#[tauri::command]
+async fn optimize_video(
+    req: VideoOptimizeRequest,
+    on_progress: Channel<ProgressEvent>,
+    state: State<'_, AppState>,
+) -> Result<VideoOptimizationReport, String> {
+    let (cancel, _job_guard) = acquire_job_slot(&state.active_cancel)?;
+    let in_path = PathBuf::from(req.input_path);
+    let out_path = PathBuf::from(req.output_path);
+    let cfg = VideoJobConfig {
+        max_height: req.max_height,
+        max_fps: req.max_fps,
+        crf: req.crf,
+        codec: req.codec,
+        strip_audio: req.strip_audio,
+        audio_kbps: req.audio_kbps,
+        hw_accel: req.hw_accel,
+        ffmpeg_dir: req.ffmpeg_dir,
+    };
+
+    tauri::async_runtime::spawn_blocking(move || {
+        optimize_video_file(&in_path, &out_path, &cfg, &cancel, |ev| {
+            let _ = on_progress.send(ev);
+        })
+        .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| format!("Worker task panicked: {e}"))?
 }
 
 #[tauri::command]
@@ -238,8 +340,11 @@ pub fn run() {
         .manage(app_state)
         .invoke_handler(tauri::generate_handler![
             get_capabilities,
+            get_ffmpeg_status,
             analyze_stage,
             optimize_stage,
+            analyze_video,
+            optimize_video,
             cancel_optimization,
             check_update,
             install_update

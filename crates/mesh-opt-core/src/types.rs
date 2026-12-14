@@ -60,6 +60,8 @@ pub enum OptError {
     WrongPassword,
     #[error("LED Studio project error: {0}")]
     LedStudio(String),
+    #[error("Video optimization error: {0}")]
+    Video(String),
     #[error("IO error: {0}")]
     Io(#[from] std::io::Error),
 }
@@ -220,6 +222,10 @@ pub struct JobConfig {
     pub password: Option<String>,
     #[serde(default)]
     pub optimize_characters: bool,
+    #[serde(default)]
+    pub optimize_videos: bool,
+    #[serde(default)]
+    pub video_config: Option<crate::video::VideoJobConfig>,
 }
 
 impl std::fmt::Debug for JobConfig {
@@ -237,6 +243,8 @@ impl std::fmt::Debug for JobConfig {
             .field("memory_limit_bytes", &self.memory_limit_bytes)
             .field("password", &self.password.as_ref().map(|_| "<redacted>"))
             .field("optimize_characters", &self.optimize_characters)
+            .field("optimize_videos", &self.optimize_videos)
+            .field("video_config", &self.video_config)
             .finish()
     }
 }
@@ -260,6 +268,8 @@ impl Default for JobConfig {
             memory_limit_bytes: 2 * 1024 * 1024 * 1024,
             password: None,
             optimize_characters: false,
+            optimize_videos: false,
+            video_config: None,
         }
     }
 }
@@ -339,6 +349,10 @@ pub struct AnalysisReport {
     pub custom_character_count: usize,
     #[serde(default)]
     pub custom_character_bytes: u64,
+    #[serde(default)]
+    pub video_count: usize,
+    #[serde(default)]
+    pub video_bytes: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -383,6 +397,14 @@ pub struct OptimizationReport {
     pub character_bytes_before: u64,
     #[serde(default)]
     pub character_bytes_after: u64,
+    #[serde(default)]
+    pub videos_optimized: usize,
+    #[serde(default)]
+    pub video_bytes_before: u64,
+    #[serde(default)]
+    pub video_bytes_after: u64,
+    #[serde(default)]
+    pub crops_rescaled: usize,
     #[serde(default)]
     pub web_ready: bool,
     #[serde(default)]
