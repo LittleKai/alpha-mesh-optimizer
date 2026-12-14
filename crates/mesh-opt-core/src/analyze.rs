@@ -1,12 +1,16 @@
 use crate::types::{
-    AnalysisReport, HotspotItem, MeshAnalysisItem, StageMesh, StageScene, WEB_IMPORT_MAX_TRIS,
+    AnalysisReport, EncodedTexture, HotspotItem, MeshAnalysisItem, StageMaterial, StageMesh,
+    StageScene, TexturePayload, WEB_IMPORT_MAX_TRIS, WEB_STAGE_EXTREME_MIN_TRIS,
+    WEB_STAGE_EXTREME_TRIS_PER_M2, WEB_STAGE_HARD_TEX_DIM, WEB_STAGE_MAX_BYTES,
+    WEB_STAGE_MAX_MESHES, WEB_STAGE_MAX_MESHOPT_DECODED_BYTES, WEB_STAGE_MAX_TEX_DIM,
+    WEB_STAGE_MAX_TEX_VRAM_BYTES, WEB_STAGE_MAX_TRIS, WEB_STAGE_TARGET_TRIS,
 };
 use std::collections::HashSet;
 
-pub(crate) const STAGE_TRIS_LIMIT: usize = 250_000;
-const STAGE_BYTES_LIMIT: u64 = 50 * 1024 * 1024;
-pub(crate) const STAGE_MESHES_LIMIT: usize = 250;
-const STAGE_TEX_DIM_LIMIT: u32 = 4096;
+pub(crate) const STAGE_TRIS_LIMIT: usize = WEB_STAGE_MAX_TRIS;
+const STAGE_BYTES_LIMIT: u64 = WEB_STAGE_MAX_BYTES;
+pub(crate) const STAGE_MESHES_LIMIT: usize = WEB_STAGE_MAX_MESHES;
+const STAGE_TEX_DIM_LIMIT: u32 = WEB_STAGE_MAX_TEX_DIM + 1;
 const STAGE_TRIS_PER_M2_LIMIT: f64 = 3000.0;
 const STAGE_MIN_TRIS_FOR_DENSITY: usize = 80_000;
 const STAGE_HOTSPOT_TRIS_PER_M2: f64 = 15_000.0;
@@ -85,8 +89,232 @@ pub(crate) fn is_led_named(name: &str) -> bool {
     lower.contains("man hinh") || lower.contains("màn hình")
 }
 
-/// Classifies a mesh into `(hard_locked, auto_locked, reason)`.
-pub fn classify_mesh_lock(mesh: &StageMesh, node_animated: bool) -> (bool, bool, &'static str) {
+pub(crate) fn is_structural_hardware_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    for token in lower.split(|c: char| !c.is_ascii_alphanumeric()) {
+        if matches!(
+            token,
+            "cab"
+                | "cabinet"
+                | "cabinets"
+                | "psu"
+                | "power"
+                | "handle"
+                | "handles"
+                | "bracket"
+                | "brackets"
+                | "mast"
+                | "masts"
+                | "bay"
+                | "bays"
+                | "truss"
+                | "trusses"
+                | "support"
+                | "supports"
+                | "jack"
+                | "jacks"
+                | "pad"
+                | "pads"
+                | "base"
+                | "bases"
+                | "ballast"
+                | "rail"
+                | "rails"
+                | "raker"
+                | "rakers"
+                | "frame"
+                | "frames"
+                | "clamp"
+                | "clamps"
+                | "strut"
+                | "struts"
+                | "beam"
+                | "beams"
+                | "pipe"
+                | "pipes"
+                | "tube"
+                | "tubes"
+                | "cable"
+                | "cables"
+                | "wire"
+                | "wires"
+                | "mount"
+                | "mounts"
+                | "housing"
+                | "foot"
+                | "feet"
+                | "leg"
+                | "legs"
+                | "post"
+                | "posts"
+                | "pole"
+                | "poles"
+                | "brace"
+                | "braces"
+                | "tie"
+                | "ties"
+                | "bolt"
+                | "bolts"
+                | "nut"
+                | "nuts"
+                | "screw"
+                | "screws"
+                | "rack"
+                | "rig"
+                | "rigging"
+                | "stair"
+                | "stairs"
+                | "flybar"
+                | "anchor"
+                | "hinge"
+                | "latch"
+                | "clip"
+                | "bumper"
+                | "handrail"
+                | "guardrail"
+                | "plate"
+                | "flange"
+                | "connector"
+                | "joiner"
+                | "coupler"
+                | "spigot"
+                | "pin"
+                | "motor"
+                | "hoist"
+                | "chain"
+                | "sling"
+                | "shackle"
+                | "sleeve"
+                | "collar"
+                | "outrigger"
+                | "stabilizer"
+                | "reservation"
+                | "chassis"
+                | "bezel"
+                | "casing"
+                | "skirt"
+                | "structure"
+                | "subframe"
+                | "backing"
+        ) {
+            return true;
+        }
+    }
+    false
+}
+
+pub(crate) fn has_display_face_token(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    for token in lower.split(|c: char| !c.is_ascii_alphanumeric()) {
+        if matches!(
+            token,
+            "face"
+                | "art"
+                | "artwork"
+                | "screen"
+                | "display"
+                | "canvas"
+                | "video"
+                | "visual"
+                | "content"
+                | "emission"
+                | "emissive"
+                | "surface"
+                | "wall"
+                | "backdrop"
+                | "banner"
+                | "billboard"
+                | "signage"
+                | "monitor"
+                | "manhinh"
+                | "hienthi"
+        ) {
+            return true;
+        }
+        if let Some(rest) = token.strip_prefix("screen") {
+            if !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()) {
+                return true;
+            }
+        }
+        if let Some(rest) = token.strip_prefix("face") {
+            if !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()) {
+                return true;
+            }
+        }
+    }
+    lower.contains("man hinh") || lower.contains("màn hình")
+}
+
+pub(crate) fn has_explicit_screen_token(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    for token in lower.split(|c: char| !c.is_ascii_alphanumeric()) {
+        if matches!(
+            token,
+            "screen"
+                | "display"
+                | "wall"
+                | "backdrop"
+                | "billboard"
+                | "signage"
+                | "monitor"
+                | "manhinh"
+                | "hienthi"
+        ) {
+            return true;
+        }
+        if let Some(rest) = token.strip_prefix("screen") {
+            if !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()) {
+                return true;
+            }
+        }
+    }
+    lower.contains("man hinh") || lower.contains("màn hình")
+}
+
+/// Distinguishes real LED display faces (planar OR curved) from structural hardware
+/// assemblies that happen to carry an `LED_*` prefix (cabinets, PSUs, handles, rails,
+/// brackets, back masts/trusses, supports, ballast blocks).
+pub(crate) fn is_led_display_surface(
+    mesh: &StageMesh,
+    node_name: &str,
+    material: Option<&StageMaterial>,
+) -> bool {
+    let led_named = is_led_named(&mesh.name) || is_led_named(node_name);
+    if !led_named {
+        return false;
+    }
+
+    let has_emissive = material.is_some_and(|m| m.emissive_factor.iter().any(|&v| v > 1e-4));
+    let has_tex = material.is_some_and(|m| m.base_color_texture.is_some());
+    let mat_display = material.is_some_and(|m| has_display_face_token(&m.name));
+    let name_face = has_display_face_token(&mesh.name) || has_display_face_token(node_name);
+    let has_hw = is_structural_hardware_name(&mesh.name) || is_structural_hardware_name(node_name);
+
+    if has_hw {
+        if (name_face || mat_display) && (has_emissive || has_tex) {
+            return true;
+        }
+        let explicit_screen =
+            has_explicit_screen_token(&mesh.name) || has_explicit_screen_token(node_name);
+        if explicit_screen {
+            let (_, _, min_ext, max_ext) = mesh_local_extents(mesh);
+            if max_ext > 1e-4 && (min_ext / max_ext) < 0.08 {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    true
+}
+
+/// Classifies a mesh into `(hard_locked, auto_locked, reason)` with full node/material context.
+pub fn classify_mesh_lock_with_context(
+    mesh: &StageMesh,
+    node_name: &str,
+    material: Option<&StageMaterial>,
+    node_animated: bool,
+) -> (bool, bool, &'static str) {
     let tris = mesh.tri_count();
     if mesh.has_skin_or_morph || node_animated {
         return (true, true, "animated");
@@ -96,12 +324,26 @@ pub fn classify_mesh_lock(mesh: &StageMesh, node_animated: bool) -> (bool, bool,
     }
 
     let (_, _, min_ext, max_ext) = mesh_local_extents(mesh);
+    let is_led_face = is_led_display_surface(mesh, node_name, material);
+    let has_emissive = material.is_some_and(|m| m.emissive_factor.iter().any(|&v| v > 1e-4));
+    let has_tex = material.is_some_and(|m| m.base_color_texture.is_some());
+    let has_hw = is_structural_hardware_name(&mesh.name) || is_structural_hardware_name(node_name);
+
     if max_ext > 1e-4 {
         let flatness = min_ext / max_ext;
-        if is_led_named(&mesh.name) && flatness < 0.08 {
+        if is_led_face && flatness < 0.08 {
             return (false, true, "led_named_planar");
         }
-        if tris <= 64 && flatness < 0.03 {
+        // Protect curved LED display surfaces that carry emissive/artwork texture signals
+        if is_led_face
+            && (has_emissive || has_tex)
+            && (has_display_face_token(&mesh.name)
+                || has_display_face_token(node_name)
+                || material.is_some_and(|m| has_display_face_token(&m.name)))
+        {
+            return (false, true, "led_named_planar");
+        }
+        if !has_hw && tris <= 64 && flatness < 0.03 && max_ext >= 0.4 {
             let uvs_in_unit = !mesh.uvs.is_empty()
                 && mesh
                     .uvs
@@ -113,6 +355,215 @@ pub fn classify_mesh_lock(mesh: &StageMesh, node_animated: bool) -> (bool, bool,
         }
     }
     (false, false, "none")
+}
+
+fn lock_reason_priority(reason: &str) -> u8 {
+    match reason {
+        "animated" => 4,
+        "led_named_planar" => 3,
+        "planar_panel" => 2,
+        "small" => 1,
+        _ => 0,
+    }
+}
+
+/// Classifies a mesh across all referencing node names so instanced meshes shared by
+/// both structural and LED display nodes never lose lock due to node traversal order.
+pub fn classify_mesh_lock_for_nodes(
+    mesh: &StageMesh,
+    node_names: &[String],
+    material: Option<&StageMaterial>,
+    node_animated: bool,
+) -> (bool, bool, &'static str) {
+    if node_names.is_empty() {
+        return classify_mesh_lock_with_context(mesh, "", material, node_animated);
+    }
+    let mut best = (false, false, "none");
+    let mut best_prio = 0u8;
+    for name in node_names {
+        let candidate = classify_mesh_lock_with_context(mesh, name, material, node_animated);
+        let prio = lock_reason_priority(candidate.2);
+        if prio > best_prio {
+            best = candidate;
+            best_prio = prio;
+            if best_prio == 4 {
+                break;
+            }
+        }
+    }
+    best
+}
+
+/// Classifies a mesh into `(hard_locked, auto_locked, reason)`.
+pub fn classify_mesh_lock(mesh: &StageMesh, node_animated: bool) -> (bool, bool, &'static str) {
+    classify_mesh_lock_with_context(mesh, "", None, node_animated)
+}
+
+/// Estimates decoded WebGL2 texture VRAM (`Math.round(w * h * 4 * 1.33)` per image with mipmaps),
+/// matching `assessImportWeight` in `tools/led-stage-studio/js/core/02-mapping-spatial.js`.
+pub(crate) fn estimate_texture_vram_bytes(textures: &[TexturePayload]) -> u64 {
+    let mut total: u64 = 0;
+    for t in textures {
+        if t.width > 0 && t.height > 0 {
+            let vram = ((t.width as f64) * (t.height as f64) * 4.0 * 1.33).round() as u64;
+            total = total.saturating_add(vram);
+        }
+    }
+    total
+}
+
+pub(crate) fn estimate_encoded_texture_vram_bytes(encoded: &[Option<EncodedTexture>]) -> u64 {
+    let mut total: u64 = 0;
+    for enc in encoded.iter().flatten() {
+        if enc.width > 0 && enc.height > 0 {
+            let vram = ((enc.width as f64) * (enc.height as f64) * 4.0 * 1.33).round() as u64;
+            total = total.saturating_add(vram);
+        }
+    }
+    total
+}
+
+/// Collects per-mesh `(animated_flags, unique_node_names, instance_counts)` by traversing
+/// the scene hierarchy with ancestor animation propagation.
+pub(crate) fn collect_mesh_node_metadata(
+    scene: &StageScene,
+) -> (Vec<bool>, Vec<Vec<String>>, Vec<usize>) {
+    let n = scene.meshes.len();
+    let mut animated = vec![false; n];
+    let mut node_names: Vec<Vec<String>> = vec![Vec::new(); n];
+    let mut inst_counts = vec![0usize; n];
+
+    if scene.nodes.is_empty() {
+        for i in 0..n {
+            inst_counts[i] = 1;
+            if !scene.meshes[i].name.is_empty() {
+                node_names[i].push(scene.meshes[i].name.clone());
+            }
+        }
+        return (animated, node_names, inst_counts);
+    }
+
+    let roots: Vec<usize> = if !scene.root_nodes.is_empty() {
+        scene.root_nodes.clone()
+    } else {
+        let mut is_child = vec![false; scene.nodes.len()];
+        for nd in &scene.nodes {
+            for &c in &nd.children {
+                if c < is_child.len() {
+                    is_child[c] = true;
+                }
+            }
+        }
+        let r: Vec<usize> = (0..scene.nodes.len()).filter(|i| !is_child[*i]).collect();
+        if r.is_empty() {
+            (0..scene.nodes.len()).collect()
+        } else {
+            r
+        }
+    };
+
+    fn walk(
+        scene: &StageScene,
+        idx: usize,
+        parent_anim: bool,
+        visited: &mut HashSet<usize>,
+        animated: &mut [bool],
+        node_names: &mut [Vec<String>],
+        inst_counts: &mut [usize],
+    ) {
+        if idx >= scene.nodes.len() || !visited.insert(idx) {
+            return;
+        }
+        let nd = &scene.nodes[idx];
+        let is_anim = parent_anim || nd.is_animated;
+        if let Some(mi) = nd.mesh_index {
+            if mi < animated.len() {
+                inst_counts[mi] += 1;
+                if is_anim {
+                    animated[mi] = true;
+                }
+                if !nd.name.is_empty() && !node_names[mi].iter().any(|existing| existing == &nd.name) {
+                    node_names[mi].push(nd.name.clone());
+                }
+            }
+        }
+        for &c in &nd.children {
+            walk(scene, c, is_anim, visited, animated, node_names, inst_counts);
+        }
+        visited.remove(&idx);
+    }
+
+    let mut visited = HashSet::new();
+    for r in roots {
+        walk(
+            scene,
+            r,
+            false,
+            &mut visited,
+            &mut animated,
+            &mut node_names,
+            &mut inst_counts,
+        );
+    }
+    (animated, node_names, inst_counts)
+}
+
+/// Evaluates whether the scene violates ALPHA LED Studio Web hard-import gates.
+/// Mirrors `IMPORT_HARD_LIMITS.stage` in `tools/led-stage-studio/js/core/02-mapping-spatial.js`.
+pub fn evaluate_web_hard_block(
+    report: &AnalysisReport,
+    decoded_meshopt_bytes: usize,
+) -> Vec<String> {
+    let mut reasons = Vec::new();
+    if report.file_bytes > WEB_STAGE_MAX_BYTES {
+        reasons.push(format!(
+            "{:.1} MB (> {} MB Web limit)",
+            report.file_bytes as f64 / 1_048_576.0,
+            WEB_STAGE_MAX_BYTES / 1_048_576
+        ));
+    }
+    if decoded_meshopt_bytes > WEB_STAGE_MAX_MESHOPT_DECODED_BYTES {
+        reasons.push(format!(
+            "Meshopt decoded ~{:.1} MiB (> {} MiB Web limit)",
+            decoded_meshopt_bytes as f64 / 1_048_576.0,
+            WEB_STAGE_MAX_MESHOPT_DECODED_BYTES / 1_048_576
+        ));
+    }
+    if report.total_tris > WEB_STAGE_MAX_TRIS {
+        reasons.push(format!(
+            "{} triangles (> {} Web limit)",
+            report.total_tris, WEB_STAGE_MAX_TRIS
+        ));
+    }
+    if report.mesh_count > WEB_STAGE_MAX_MESHES {
+        reasons.push(format!(
+            "{} sub-meshes (> {} Web limit)",
+            report.mesh_count, WEB_STAGE_MAX_MESHES
+        ));
+    }
+    if report.max_tex_dim >= WEB_STAGE_HARD_TEX_DIM {
+        reasons.push(format!(
+            "texture {}px (>= 4K exceeds Web <= {}px limit)",
+            report.max_tex_dim, WEB_STAGE_MAX_TEX_DIM
+        ));
+    }
+    if report.est_tex_vram_bytes > WEB_STAGE_MAX_TEX_VRAM_BYTES {
+        reasons.push(format!(
+            "estimated texture VRAM ~{} MiB (> {} MiB Web limit)",
+            (report.est_tex_vram_bytes as f64 / 1_048_576.0).round() as u64,
+            WEB_STAGE_MAX_TEX_VRAM_BYTES / 1_048_576
+        ));
+    }
+    if report.scale_anomaly.is_none()
+        && report.total_tris >= WEB_STAGE_EXTREME_MIN_TRIS
+        && (report.tris_per_m2 as f64) > WEB_STAGE_EXTREME_TRIS_PER_M2
+    {
+        reasons.push(format!(
+            "extreme density ~{} tris/m² (> {})",
+            report.tris_per_m2, WEB_STAGE_EXTREME_TRIS_PER_M2 as u64
+        ));
+    }
+    reasons
 }
 
 fn collect_world_instances(scene: &StageScene) -> Vec<(usize, [f32; 16])> {
@@ -161,16 +612,7 @@ fn collect_world_instances(scene: &StageScene) -> Vec<(usize, [f32; 16])> {
 }
 
 pub fn analyze_scene(scene: &StageScene, file_name: &str, file_bytes: u64) -> AnalysisReport {
-    let mut animated_mesh_flags = vec![false; scene.meshes.len()];
-    for nd in &scene.nodes {
-        if nd.is_animated {
-            if let Some(mi) = nd.mesh_index {
-                if mi < animated_mesh_flags.len() {
-                    animated_mesh_flags[mi] = true;
-                }
-            }
-        }
-    }
+    let (animated_mesh_flags, mesh_node_names, _) = collect_mesh_node_metadata(scene);
 
     let instances = collect_world_instances(scene);
     let mut total_tris: usize = 0;
@@ -278,6 +720,7 @@ pub fn analyze_scene(scene: &StageScene, file_name: &str, file_bytes: u64) -> An
         .map(|t| t.width.max(t.height))
         .max()
         .unwrap_or(0);
+    let est_tex_vram_bytes = estimate_texture_vram_bytes(&scene.textures);
 
     let mut reasons = Vec::new();
     if total_tris > STAGE_TRIS_LIMIT {
@@ -285,15 +728,20 @@ pub fn analyze_scene(scene: &StageScene, file_name: &str, file_bytes: u64) -> An
     }
     if file_bytes > STAGE_BYTES_LIMIT {
         reasons.push(format!(
-            "{:.1} MB (> 50 MB)",
-            file_bytes as f64 / 1_048_576.0
+            "{:.1} MB (> {} MB)",
+            file_bytes as f64 / 1_048_576.0,
+            STAGE_BYTES_LIMIT / 1_048_576
         ));
     }
     if mesh_count > STAGE_MESHES_LIMIT {
         reasons.push(format!("{mesh_count} sub-meshes (> {STAGE_MESHES_LIMIT})"));
     }
     if max_tex_dim >= STAGE_TEX_DIM_LIMIT {
-        reasons.push(format!("texture {max_tex_dim}px (>= 4K)"));
+        if max_tex_dim >= WEB_STAGE_HARD_TEX_DIM {
+            reasons.push(format!("texture {max_tex_dim}px (>= 4K)"));
+        } else {
+            reasons.push(format!("texture {max_tex_dim}px (> 2K)"));
+        }
     }
     if scale_anomaly.is_none() {
         if total_area_m2 > 0.0
@@ -327,7 +775,13 @@ pub fn analyze_scene(scene: &StageScene, file_name: &str, file_bytes: u64) -> An
         .iter()
         .enumerate()
         .map(|(i, m)| {
-            let (hard_locked, auto_locked, reason) = classify_mesh_lock(m, animated_mesh_flags[i]);
+            let mat = m.material_index.and_then(|mi| scene.materials.get(mi));
+            let (hard_locked, auto_locked, reason) = classify_mesh_lock_for_nodes(
+                m,
+                &mesh_node_names[i],
+                mat,
+                animated_mesh_flags[i],
+            );
             let (_, _, min_e, max_e) = mesh_local_extents(m);
             MeshAnalysisItem {
                 index: i,
@@ -363,10 +817,10 @@ pub fn analyze_scene(scene: &StageScene, file_name: &str, file_bytes: u64) -> An
             85
         }
     } else {
-        // Target ~215k tris with 0.82 headroom for QEM early-stops / locked LED parts.
-        let raw = (215_000.0 / (total_tris as f64)) * 0.82 * 100.0;
+        // Target <= 235k tris with 0.85 headroom for QEM early-stops / locked LED parts.
+        let raw = ((WEB_STAGE_TARGET_TRIS as f64) / (total_tris as f64)) * 0.85 * 100.0;
         let stepped = ((raw / 5.0).floor() as i32) * 5;
-        stepped.clamp(15, 50) as u32
+        stepped.clamp(10, 50) as u32
     };
     let recommended_target_error: f32 = if total_tris > STAGE_TRIS_LIMIT && recommended_ratio_pct <= 40 {
         0.05
@@ -383,6 +837,7 @@ pub fn analyze_scene(scene: &StageScene, file_name: &str, file_bytes: u64) -> An
         unique_mesh_count: scene.meshes.len(),
         texture_count: scene.textures.len(),
         max_tex_dim,
+        est_tex_vram_bytes,
         surface_area_m2: (total_area_m2 * 100.0).round() / 100.0,
         footprint_area_m2: (footprint_area_m2 * 100.0).round() / 100.0,
         max_extent_m: (max_extent_m * 1000.0).round() / 1000.0,
@@ -600,5 +1055,235 @@ Connections:  {
         assert!(report.meshes[0].auto_locked);
         assert!(!report.meshes[0].hard_locked);
         assert_eq!(report.meshes[0].lock_reason, "led_named_planar");
+    }
+
+    #[test]
+    fn distinguishes_led_display_surfaces_from_led_prefixed_hardware() {
+        let make_box_mesh = |name: &str, tris: usize| StageMesh {
+            id: 0,
+            name: name.to_string(),
+            positions: vec![[0.0, 0.0, 0.0], [2.0, 0.0, 0.0], [2.0, 2.0, 0.0], [0.0, 2.0, 0.04]],
+            normals: vec![[0.0, 0.0, 1.0]; 4],
+            uvs: vec![[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]],
+            indices: (0..tris).flat_map(|_| [0u32, 1, 2]).collect(),
+            material_index: Some(0),
+            has_skin_or_morph: false,
+        };
+        let steel_mat = StageMaterial {
+            name: "steel".to_string(),
+            ..Default::default()
+        };
+        let art_mat = StageMaterial {
+            name: "art_main_left".to_string(),
+            emissive_factor: [0.7, 0.7, 0.7],
+            base_color_texture: Some(0),
+            ..Default::default()
+        };
+
+        // Hardware assemblies prefixed with LED_ must NOT be treated as display surfaces
+        assert!(!is_led_display_surface(
+            &make_box_mesh("MESH_LED_MAIN_LEFT_CAB_00_01_PSU", 12),
+            "LED_MAIN_LEFT_CAB_00_01_PSU",
+            Some(&steel_mat)
+        ));
+        assert!(!is_led_display_surface(
+            &make_box_mesh("MESH_LED_MAIN_LEFT_CAB_00_01_HANDLES", 168),
+            "LED_MAIN_LEFT_CAB_00_01_HANDLES",
+            Some(&steel_mat)
+        ));
+        assert!(!is_led_display_surface(
+            &make_box_mesh("MESH_LED_MAIN_LEFT_HORIZONTAL_RAIL_1", 2048),
+            "LED_MAIN_LEFT_HORIZONTAL_RAIL_1",
+            Some(&steel_mat)
+        ));
+        assert!(!is_led_display_surface(
+            &make_box_mesh("TRUSS_MODULE_042", 3680),
+            "LED_MAIN_LEFT_BACK_MAST_0_BAY_00",
+            Some(&steel_mat)
+        ));
+
+        // Real LED screens (flat OR curved with emissive/texture) MUST be protected
+        let mut curved_art = make_box_mesh("MESH_LED_MAIN_LEFT_ART", 101);
+        curved_art.positions = vec![[0.0, 0.0, 0.0], [5.0, 0.0, 2.5], [5.0, 4.5, 2.5], [0.0, 4.5, 0.0]];
+        assert!(is_led_display_surface(
+            &curved_art,
+            "LED_MAIN_LEFT_ART_FACE",
+            Some(&art_mat)
+        ));
+        let (_, auto_locked, reason) = classify_mesh_lock_with_context(
+            &curved_art,
+            "LED_MAIN_LEFT_ART_FACE",
+            Some(&art_mat),
+            false,
+        );
+        assert!(auto_locked);
+        assert_eq!(reason, "led_named_planar");
+
+        assert!(is_led_display_surface(
+            &make_box_mesh("Main_LED_Wall", 32),
+            "Main_LED_Wall",
+            None
+        ));
+    }
+
+    #[test]
+    fn f3_untextured_led_back_screen_and_riser_fascia_remain_protected() {
+        let make_planar = |name: &str, tris: usize| StageMesh {
+            id: 0,
+            name: name.to_string(),
+            positions: vec![[0.0, 0.0, 0.0], [4.0, 0.0, 0.0], [4.0, 2.0, 0.0], [0.0, 2.0, 0.02]],
+            normals: vec![[0.0, 0.0, 1.0]; 4],
+            uvs: vec![[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]],
+            indices: (0..tris).flat_map(|_| [0u32, 1, 2]).collect(),
+            material_index: Some(0),
+            has_skin_or_morph: false,
+        };
+        let plain_mat = StageMaterial::default();
+
+        for name in [
+            "LED_BACK_SCREEN",
+            "LED_REAR_WALL",
+            "LED_RISER_FASCIA",
+            "Catwalk LED Trim L",
+            "LED_FRAME_SCREEN",
+        ] {
+            let mesh = make_planar(name, 32);
+            assert!(
+                is_led_display_surface(&mesh, name, Some(&plain_mat)),
+                "Untextured LED surface '{name}' must stay protected"
+            );
+            let (_, auto_locked, reason) =
+                classify_mesh_lock_with_context(&mesh, name, Some(&plain_mat), false);
+            assert!(auto_locked, "'{name}' must be auto-locked");
+            assert_eq!(reason, "led_named_planar");
+        }
+
+        // Non-screen hardware assemblies must still stay unprotected
+        assert!(!is_led_display_surface(
+            &make_planar("LED_CAB_BACK_FACE", 32),
+            "LED_CAB_BACK_FACE",
+            Some(&plain_mat)
+        ));
+    }
+
+    #[test]
+    fn f4_instanced_mesh_locks_regardless_of_node_order_and_propagates_ancestor_anim() {
+        let identity = [
+            1.0, 0.0, 0.0, 0.0,
+            0.0, 1.0, 0.0, 0.0,
+            0.0, 0.0, 1.0, 0.0,
+            0.0, 0.0, 0.0, 1.0,
+        ];
+        let quad_mesh = StageMesh {
+            id: 0,
+            name: "Shared_Quad".to_string(),
+            positions: vec![[0.0, 0.0, 0.0], [4.0, 0.0, 0.0], [4.0, 2.0, 0.0], [0.0, 2.0, 0.01]],
+            normals: vec![[0.0, 0.0, 1.0]; 4],
+            uvs: vec![[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]],
+            indices: (0..40).flat_map(|_| [0u32, 1, 2]).collect(),
+            material_index: None,
+            has_skin_or_morph: false,
+        };
+        let child_mesh = StageMesh {
+            id: 1,
+            name: "Rig_Child".to_string(),
+            positions: vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 1.0, 1.0], [0.0, 1.0, 0.0]],
+            normals: vec![[0.0, 0.0, 1.0]; 4],
+            uvs: vec![[0.0, 0.0]; 4],
+            indices: (0..40).flat_map(|_| [0u32, 1, 2]).collect(),
+            material_index: None,
+            has_skin_or_morph: false,
+        };
+
+        // Node 0 is structural frame, node 1 is LED screen -> shared mesh 0 must STILL lock
+        let scene = StageScene {
+            name: "OrderTest".to_string(),
+            root_nodes: vec![0, 1, 2],
+            nodes: vec![
+                StageNode {
+                    name: "Stage_Frame".to_string(),
+                    matrix: identity,
+                    mesh_index: Some(0),
+                    children: vec![],
+                    is_animated: false,
+                },
+                StageNode {
+                    name: "LED_MAIN_SCREEN".to_string(),
+                    matrix: identity,
+                    mesh_index: Some(0),
+                    children: vec![],
+                    is_animated: false,
+                },
+                StageNode {
+                    name: "Animated_Parent".to_string(),
+                    matrix: identity,
+                    mesh_index: None,
+                    children: vec![3],
+                    is_animated: true,
+                },
+                StageNode {
+                    name: "Static_Child".to_string(),
+                    matrix: identity,
+                    mesh_index: Some(1),
+                    children: vec![],
+                    is_animated: false,
+                },
+            ],
+            meshes: vec![quad_mesh, child_mesh],
+            materials: vec![],
+            textures: vec![],
+            has_animations: true,
+            warnings: vec![],
+        };
+        let report = analyze_scene(&scene, "order.glb", 1024);
+        assert!(report.meshes[0].auto_locked);
+        assert_eq!(report.meshes[0].lock_reason, "led_named_planar");
+        assert!(report.meshes[1].hard_locked);
+        assert_eq!(report.meshes[1].lock_reason, "animated");
+    }
+
+    #[test]
+    fn f2_evaluate_web_hard_block_enforces_128mib_tex_vram_gate() {
+        let make_tex = |w: u32, h: u32, hash: u64| TexturePayload {
+            name: format!("tex_{hash}"),
+            mime_type: "image/webp".to_string(),
+            raw_bytes: vec![0u8; 16],
+            width: w,
+            height: h,
+            content_hash: hash,
+        };
+        let scene_over = StageScene {
+            name: "HighVram".to_string(),
+            root_nodes: vec![],
+            nodes: vec![],
+            meshes: vec![StageMesh {
+                id: 0,
+                name: "Stage".to_string(),
+                positions: vec![[0.0, 0.0, 0.0], [10.0, 0.0, 0.0], [10.0, 10.0, 0.0]],
+                normals: vec![[0.0, 0.0, 1.0]; 3],
+                uvs: vec![[0.0, 0.0], [1.0, 0.0], [1.0, 1.0]],
+                indices: vec![0, 1, 2],
+                material_index: None,
+                has_skin_or_morph: false,
+            }],
+            materials: vec![],
+            // 7 x 2048x2048 ~= 149 MiB > 128 MiB Web limit even though file_bytes is 4 MB
+            textures: (0..7).map(|i| make_tex(2048, 2048, i + 1)).collect(),
+            has_animations: false,
+            warnings: vec![],
+        };
+        let report_over = analyze_scene(&scene_over, "vram.glb", 4 * 1024 * 1024);
+        assert!(report_over.est_tex_vram_bytes > WEB_STAGE_MAX_TEX_VRAM_BYTES);
+        let reasons = evaluate_web_hard_block(&report_over, 1024);
+        assert!(
+            reasons.iter().any(|r| r.contains("VRAM")),
+            "Expected VRAM blocking reason, got: {reasons:?}"
+        );
+
+        let mut scene_ok = scene_over;
+        scene_ok.textures = (0..7).map(|i| make_tex(1024, 1024, i + 1)).collect();
+        let report_ok = analyze_scene(&scene_ok, "vram_ok.glb", 4 * 1024 * 1024);
+        assert!(report_ok.est_tex_vram_bytes <= WEB_STAGE_MAX_TEX_VRAM_BYTES);
+        assert!(evaluate_web_hard_block(&report_ok, 1024).is_empty());
     }
 }

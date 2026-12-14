@@ -1,6 +1,6 @@
 # PROJECT SUMMARY — ALPHA Mesh Optimizer
 
-**Last Updated:** 2026-12-03 · **Session:** 8 · **Setup baseline:** 2026-11-27 · **applied:** 2026-11-28 · **mode:** upgrade
+**Last Updated:** 2026-12-14 · **Session:** 9 · **Setup baseline:** 2026-11-27 · **applied:** 2026-11-28 · **mode:** upgrade
 
 > File này phản ánh **trạng thái hiện tại**. Không dùng làm changelog hay bug-fix log — lỗi im lặng ghi vào `.claude/IMPORTANT_FIXED_BUGS.md`; lỗi vặt không ghi đâu cả.
 
@@ -20,9 +20,9 @@
 | Hạng mục | Trạng thái | File liên quan | Ghi chú |
 |---|---|---|---|
 | Core Ingest (GLB/glTF/FBX/OBJ/.ledstudio) | ✅ | `crates/mesh-opt-core/src/{ingest/*,ledstudio.rs}` | `EXT_meshopt_compression`, `ufbx` streaming + `memory_limit_bytes`, `.ledstudio` (`plain`/`gzip`/`LUMIPAK1`/`LUMIENC1`), reject `.skp`/`.dae` |
-| Analyze & LED Protection | ✅ | `crates/mesh-opt-core/src/{analyze,ledstudio}.rs` | Tris/m² hotspots, khóa anim/skin, `<24` tris, LED/panel phẳng + `project_led_ref`; gợi ý tỷ lệ + gộp mesh |
-| Weld, Simplify & Meshopt Encode | ✅ | `crates/mesh-opt-core/src/{weld,merge,meshopt_facade,ledstudio}.rs` | QEM kiểm biên, `merge_static_by_material`, encode v0/v1 đa luồng; tối ưu `customCharacters18` (mặc định tắt) |
-| WebP Textures & GLB/.ledstudio Writer | ✅ | `crates/mesh-opt-core/src/{texture,glb_writer,pipeline,ledstudio}.rs` | Dedupe WebP, cap `64 MiB/view` & `256 MiB/GLB`, tái đóng gói `.ledstudio` giữ show/media hoặc xuất `.glb` |
+| Analyze & LED Protection | ✅ | `crates/mesh-opt-core/src/{analyze,ledstudio}.rs` | `is_led_display_surface` tách mặt LED (phẳng/cong) khỏi phụ kiện `LED_*`, khớp ngưỡng Web `250k/250/30MB/96MiB` |
+| Weld, Simplify & Meshopt Encode | ✅ | `crates/mesh-opt-core/src/{weld,merge,meshopt_facade,pipeline,ledstudio}.rs` | Vòng lặp `fit_web_budget` (QEM/sloppy), `merge_static_by_material_with_remap`, encode v0/v1 đa luồng |
+| WebP Textures & GLB/.ledstudio Writer | ✅ | `crates/mesh-opt-core/src/{texture,glb_writer,pipeline,ledstudio}.rs` | Dedupe WebP, đóng dấu `asset.extras.alphaMeshOptimizer`, cap `64 MiB/view` & `256 MiB/GLB`, tái đóng gói `.ledstudio` |
 | CLI & Tauri Desktop UI | ✅ | `crates/mesh-opt-cli/src/main.rs`, `src-tauri/src/lib.rs`, `src/{main,theme}.ts` | VI/EN, Light/Dark/System, AES-256 `.ledstudio`, `--optimize-characters`, `--merge-static`, `CancelToken` |
 | Build & Release B2 Skill + CI | ✅ | `.github/workflows/{ci,release}.yml`, `upload-b2.ps1` | CI (`windows-latest` + `macos-latest`); tag `v*.*.*` build Win ZIP + macOS Universal `.dmg`/CLI, GitHub Release & B2 (keep 3) |
 | Update Checker & Self-update | ✅ | `src-tauri/src/{updater.rs,update.ps1,lib.rs}` | `check_update` (`powershell` Win / `curl` macOS); `install_update` tự cập nhật `sha256` (Win) hoặc mở trang tải (macOS) |

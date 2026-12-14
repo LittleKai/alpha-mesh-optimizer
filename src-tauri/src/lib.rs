@@ -50,6 +50,8 @@ pub struct OptimizeRequest {
     pub strip_textures: bool,
     #[serde(default)]
     pub merge_static_by_material: bool,
+    #[serde(default = "default_true_ipc")]
+    pub fit_web_budget: bool,
     pub locked_meshes: Vec<usize>,
     pub memory_limit_mb: Option<usize>,
     #[serde(default)]
@@ -69,12 +71,17 @@ impl std::fmt::Debug for OptimizeRequest {
             .field("webp_quality", &self.webp_quality)
             .field("strip_textures", &self.strip_textures)
             .field("merge_static_by_material", &self.merge_static_by_material)
+            .field("fit_web_budget", &self.fit_web_budget)
             .field("locked_meshes", &self.locked_meshes)
             .field("memory_limit_mb", &self.memory_limit_mb)
             .field("password", &self.password.as_ref().map(|_| "<redacted>"))
             .field("optimize_characters", &self.optimize_characters)
             .finish()
     }
+}
+
+fn default_true_ipc() -> bool {
+    true
 }
 
 fn acquire_job_slot(
@@ -149,6 +156,7 @@ async fn optimize_stage(
         strip_textures: req.strip_textures,
         use_auto_locks: false, // UI passes explicit final lock set
         merge_static_by_material: req.merge_static_by_material,
+        fit_web_budget: req.fit_web_budget,
         locked_meshes: req.locked_meshes.into_iter().collect::<HashSet<_>>(),
         memory_limit_bytes: mem_bytes,
         password: req.password,

@@ -47,6 +47,7 @@ interface AnalysisReport {
   uniqueMeshCount: number;
   textureCount: number;
   maxTexDim: number;
+  estTexVramBytes?: number;
   surfaceAreaM2: number;
   footprintAreaM2: number;
   maxExtentM: number;
@@ -101,6 +102,10 @@ interface OptimizationReport {
   charactersOptimized: number;
   characterBytesBefore: number;
   characterBytesAfter: number;
+  webReady: boolean;
+  webBlockingReasons: string[];
+  decodedMeshoptBytes: number;
+  passesRun: number;
 }
 
 interface UpdateInfo {
@@ -181,6 +186,7 @@ const state = {
   targetError: 0.02,
   texMode: '2048' as '2048' | '1024' | 'keep' | 'strip',
   mergeStatic: false,
+  fitWebBudget: true,
   optimizeCharacters: false,
   projectPassword: null as string | null,
   passwordPrompt: null as { path: string; wrongPassword: boolean } | null,
@@ -377,6 +383,7 @@ async function runOptimize(mode: 'glb' | 'ledstudio' = 'glb') {
         webpQuality: 0.80,
         stripTextures,
         mergeStaticByMaterial: state.mergeStatic,
+        fitWebBudget: state.fitWebBudget,
         lockedMeshes: Array.from(state.lockedMeshes),
         memoryLimitMb: 2048,
         password: state.projectPassword,
@@ -671,18 +678,20 @@ function render() {
 
     ${
       state.result
-        ? `<div class="callout ${state.result.postHeavy ? 'warn' : 'ok'}">
-            ${state.result.postHeavy ? ICONS.warnTriangle : ICONS.checkCircle}
+        ? `<div class="callout ${!state.result.webReady || state.result.postHeavy ? 'warn' : 'ok'}">
+            ${!state.result.webReady || state.result.postHeavy ? ICONS.warnTriangle : ICONS.checkCircle}
             <div class="callout-body">
               <strong>
                 ${esc(
                   state.result.outputKind === 'ledstudio'
                     ? t(L, 'Xuất .LEDSTUDIO tối ưu thành công!', 'Optimized .LEDSTUDIO exported successfully!')
-                    : t(L, 'Xuất GLB tối ưu thành công!', 'Optimized GLB exported successfully!')
+                    : state.result.webReady
+                      ? t(L, 'Xuất GLB tối ưu thành công!', 'Optimized GLB exported successfully!')
+                      : t(L, 'Đã xuất GLB nhưng vẫn vượt chuẩn mượt Web', 'GLB exported, but still above smooth Web limits')
                 )}
                 ${
-                  !state.result.postHeavy
-                    ? `<span class="web-ready-pill">${esc(t(L, 'Đạt chuẩn Web · Sẵn sàng import', 'Web-ready · Clean import'))}</span>`
+                  state.result.webReady
+                    ? `<span class="web-ready-pill">${esc(t(L, 'Đạt chuẩn Web · Nhập 1 lần thành công', 'Web-ready · 1-pass clean import'))}</span>`
                     : ''
                 }
               </strong>
@@ -697,6 +706,11 @@ function render() {
                     ? `<span>· ${state.result.charactersOptimized} ${esc(t(L, 'nhân vật:', 'character(s):'))} ${esc(formatBytes(state.result.characterBytesBefore))} → <b>${esc(formatBytes(state.result.characterBytesAfter))}</b></span>`
                     : ''
                 }
+                ${
+                  state.result.passesRun > 1
+                    ? `<span>· ${state.result.passesRun} ${esc(t(L, 'vòng hội tụ', 'fit passes'))}</span>`
+                    : ''
+                }
                 <span>· ${state.result.elapsedMs.toLocaleString()} ms</span>
               </div>
               <div class="result-path">${esc(t(L, 'Đầu ra:', 'Output:'))} <code>${esc(state.result.outputPath)}</code> — ${esc(
@@ -705,13 +719,18 @@ function render() {
                   : t(L, 'Hãy mở ALPHA Creative LED Studio và Import file .glb này.', 'Import this .glb directly inside ALPHA Creative LED Studio.')
               )}</div>
               ${
-                state.result.postHeavy && state.result.postReasons.length
+                !state.result.webReady && state.result.webBlockingReasons.length
                   ? `<div class="post-warn-box">
-                      <strong>${esc(t(L, 'Web vẫn có thể cảnh báo hiệu năng:', 'Web Studio may still show a performance warning:'))}</strong>
-                      ${state.result.postReasons.map(esc).join(' · ')}
-                      <div style="margin-top:3px;">${esc(t(L, 'Gợi ý: thử hạ tỷ lệ tam giác xuống thấp hơn hoặc bật "Gộp mesh tĩnh cùng vật liệu" trước khi xuất lại.', 'Tip: lower the triangle ratio or enable "Merge static meshes by material" and re-export.'))}</div>
+                      <strong>${esc(t(L, 'Chưa đạt ngưỡng chuẩn mượt Web (<= 250k tris · <= 250 mesh · <= 30 MB):', 'Above smooth Web target (<= 250k tris · <= 250 meshes · <= 30 MB):'))}</strong>
+                      ${state.result.webBlockingReasons.map(esc).join(' · ')}
+                      <div style="margin-top:3px;">${esc(t(L, 'File đã được đóng dấu tối ưu để Web ưu tiên nạp trong vùng an toàn. Để mượt tối đa, hãy bật "Đảm bảo chuẩn Web 1 lần" + "Gộp mesh tĩnh" hoặc mở khóa bớt mesh.', 'File is stamped so Web allows import within safe WebGL2 limits. For best FPS, enable "Auto-Fit Web Budget (1-Pass)" + "Merge static meshes" or unlock extra meshes.'))}</div>
                     </div>`
-                  : ''
+                  : state.result.postHeavy && state.result.postReasons.length
+                    ? `<div class="post-warn-box">
+                        <strong>${esc(t(L, 'Lưu ý mật độ hiển thị trên Web:', 'Web rendering density note:'))}</strong>
+                        ${state.result.postReasons.map(esc).join(' · ')}
+                      </div>`
+                    : ''
               }
               ${
                 state.result.warnings.length
@@ -835,6 +854,17 @@ function render() {
               <option value="strip" ${state.texMode === 'strip' ? 'selected' : ''}>${esc(t(L, 'Loại bỏ toàn bộ texture', 'Strip all textures'))}</option>
             </select>
           </div>
+
+          <label class="toggle-card" for="fitWebBudgetCheck">
+            <input id="fitWebBudgetCheck" type="checkbox" ${state.fitWebBudget ? 'checked' : ''} ${state.busy ? 'disabled' : ''} />
+            <div class="toggle-card-body">
+              <div class="toggle-card-head">
+                <span>${esc(t(L, 'Đảm bảo chuẩn Web trong 1 lần (<= 250k tris · <= 250 mesh · <= 30 MB)', 'Auto-Fit Web Budget in 1 Pass (<= 250k tris · <= 250 meshes · <= 30 MB)'))}</span>
+                <span class="rec-badge">${esc(t(L, 'Khuyến nghị', 'Recommended'))}</span>
+              </div>
+              <div class="toggle-card-desc">${esc(t(L, 'Tự động gộp mesh tĩnh và lặp giảm lưới hội tụ về ngân sách ALPHA LED Studio Web trong 1 lần xuất, vẫn khóa nguyên mặt hiển thị LED.', 'Automatically merges static geometry and iteratively converges within ALPHA LED Studio Web caps in a single pass while keeping LED display faces locked.'))}</div>
+            </div>
+          </label>
 
           <label class="toggle-card" for="mergeStaticCheck">
             <input id="mergeStaticCheck" type="checkbox" ${state.mergeStatic ? 'checked' : ''} ${state.busy ? 'disabled' : ''} />
@@ -1016,6 +1046,11 @@ function wireEvents() {
   const texSelect = document.getElementById('texSelect') as HTMLSelectElement | null;
   texSelect?.addEventListener('change', () => {
     state.texMode = (texSelect.value as typeof state.texMode) || '2048';
+  });
+
+  const fitWebBudgetCheck = document.getElementById('fitWebBudgetCheck') as HTMLInputElement | null;
+  fitWebBudgetCheck?.addEventListener('change', () => {
+    state.fitWebBudget = fitWebBudgetCheck.checked;
   });
 
   const mergeStaticCheck = document.getElementById('mergeStaticCheck') as HTMLInputElement | null;

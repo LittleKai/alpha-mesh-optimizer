@@ -278,6 +278,107 @@ pub fn simplify_with_attributes_checked(
     }))
 }
 
+/// Checked sloppy QEM fallback (`meshopt_simplifySloppy`) used only as a final budget-convergence
+/// pass on non-LED static geometry when attribute/border-preserving QEM stalls above Web caps.
+pub fn simplify_sloppy_checked(
+    positions: &[[f32; 3]],
+    normals: &[[f32; 3]],
+    uvs: &[[f32; 2]],
+    indices: &[u32],
+    target_index_count: usize,
+    target_error: f32,
+) -> Result<Option<CompactOptimizedMesh>, OptError> {
+    let v_count = positions.len();
+    if v_count == 0 || indices.is_empty() || !indices.len().is_multiple_of(3) {
+        return Err(OptError::InvalidGeometry(
+            "Mesh must have non-empty positions and triangle indices divisible by 3.".to_string(),
+        ));
+    }
+    if normals.len() != v_count || uvs.len() != v_count {
+        return Err(OptError::InvalidGeometry(
+            "Normal and UV stream lengths must match position count.".to_string(),
+        ));
+    }
+    if indices.iter().any(|&i| (i as usize) >= v_count) {
+        return Err(OptError::InvalidMeshopt(
+            "Input index buffer contains out-of-bounds vertex index.".to_string(),
+        ));
+    }
+
+    let mut sim_indices = vec![0u32; indices.len()];
+    let mut actual_error: f32 = 0.0;
+    let sim_count = unsafe {
+        ffi::meshopt_simplifySloppy(
+            sim_indices.as_mut_ptr(),
+            indices.as_ptr(),
+            indices.len(),
+            positions.as_ptr().cast::<f32>(),
+            v_count,
+            mem::size_of::<[f32; 3]>(),
+            std::ptr::null(),
+            target_index_count,
+            target_error,
+            &mut actual_error,
+        )
+    };
+    sim_indices.truncate(sim_count);
+
+    if sim_indices.is_empty()
+        || sim_indices.len() >= indices.len()
+        || !sim_indices.len().is_multiple_of(3)
+    {
+        return Ok(None);
+    }
+
+    let mut remap = vec![u32::MAX; v_count];
+    let mut unique: usize = 0;
+    for &idx in &sim_indices {
+        let vi = idx as usize;
+        if vi >= v_count {
+            return Err(OptError::InvalidMeshopt(
+                "Sloppy simplifier produced out-of-bounds index.".to_string(),
+            ));
+        }
+        if remap[vi] == u32::MAX {
+            remap[vi] = unique as u32;
+            unique += 1;
+        }
+    }
+
+    let mut compact_pos = vec![[0.0f32; 3]; unique];
+    let mut compact_nrm = vec![[0.0f32; 3]; unique];
+    let mut compact_uv = vec![[0.0f32; 2]; unique];
+    for (old_v, &dst_raw) in remap.iter().enumerate() {
+        if dst_raw == u32::MAX || (dst_raw as usize) >= unique {
+            continue;
+        }
+        let dst = dst_raw as usize;
+        compact_pos[dst] = positions[old_v];
+        compact_nrm[dst] = normals[old_v];
+        compact_uv[dst] = uvs[old_v];
+    }
+    for idx in &mut sim_indices {
+        let mapped = remap[*idx as usize];
+        if mapped == u32::MAX || (mapped as usize) >= unique {
+            return Err(OptError::InvalidMeshopt(
+                "Unreferenced sentinel found in compacted sloppy index buffer.".to_string(),
+            ));
+        }
+        *idx = mapped;
+    }
+
+    let (opt_pos, opt_nrm, opt_uv, opt_idx) =
+        optimize_cache_and_fetch(&compact_pos, &compact_nrm, &compact_uv, &sim_indices)?;
+
+    Ok(Some(CompactOptimizedMesh {
+        positions: opt_pos,
+        normals: opt_nrm,
+        uvs: opt_uv,
+        indices: opt_idx,
+        actual_error: if actual_error.is_finite() { actual_error } else { 0.0 },
+    }))
+}
+
 /// Encodes vertex buffer with version 0 (matches JS `MeshoptEncoder.encodeGltfBuffer(..., "ATTRIBUTES", 0)`).
 pub fn encode_vertex_buffer_v0<T>(vertices: &[T]) -> Result<Vec<u8>, OptError> {
     init_meshopt_once();
@@ -577,6 +678,43 @@ mod tests {
             .unwrap()
             .expect("Dense grid should simplify");
         assert!(sim.indices.len() < idx.len());
+        assert!(sim.positions.len() <= pos.len());
+        assert!(sim.indices.iter().all(|&i| (i as usize) < sim.positions.len()));
+    }
+
+    #[test]
+    fn simplify_sloppy_reduces_dense_grid_and_compacts_cleanly() {
+        let n = 16usize;
+        let mut pos = Vec::new();
+        let mut nrm = Vec::new();
+        let mut uv = Vec::new();
+        for y in 0..=n {
+            for x in 0..=n {
+                let fx = x as f32 / n as f32;
+                let fy = y as f32 / n as f32;
+                let z = 0.08 * (fx * std::f32::consts::PI * 2.0).sin() * (fy * std::f32::consts::PI * 2.0).cos();
+                pos.push([fx * 4.0, fy * 4.0, z]);
+                nrm.push([0.0, 0.0, 1.0]);
+                uv.push([fx, fy]);
+            }
+        }
+        let mut idx = Vec::new();
+        let stride = (n + 1) as u32;
+        for y in 0..n as u32 {
+            for x in 0..n as u32 {
+                let a = y * stride + x;
+                let b = a + 1;
+                let c = a + stride;
+                let d = c + 1;
+                idx.extend_from_slice(&[a, b, d, a, d, c]);
+            }
+        }
+        let target = (idx.len() / 4) - ((idx.len() / 4) % 3);
+        let sim = simplify_sloppy_checked(&pos, &nrm, &uv, &idx, target, 0.35)
+            .unwrap()
+            .expect("Dense grid should simplify via sloppy pass");
+        assert!(sim.indices.len() < idx.len());
+        assert!(sim.indices.len().is_multiple_of(3));
         assert!(sim.positions.len() <= pos.len());
         assert!(sim.indices.iter().all(|&i| (i as usize) < sim.positions.len()));
     }

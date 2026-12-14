@@ -2,7 +2,7 @@ use crate::meshopt_facade::{
     convert_indices_checked, encode_index_buffer_v1, encode_vertex_buffer_v0,
 };
 use crate::types::{
-    AlphaMode, EncodedTexture, OptError, StageMaterial, StageMesh, StageScene,
+    AlphaMode, AlphaOptimizerStamp, EncodedTexture, OptError, StageMaterial, StageMesh, StageScene,
     MAX_MESHOPT_TOTAL_BYTES, MAX_MESHOPT_VIEW_BYTES,
 };
 use serde_json::{json, Value};
@@ -96,12 +96,37 @@ fn build_material_json(mat: &StageMaterial, tex_map: &HashMap<usize, usize>) -> 
     Value::Object(obj)
 }
 
+const IDENTITY_MAT4: [f32; 16] = [
+    1.0, 0.0, 0.0, 0.0,
+    0.0, 1.0, 0.0, 0.0,
+    0.0, 0.0, 1.0, 0.0,
+    0.0, 0.0, 0.0, 1.0,
+];
+
+fn is_identity_mat4(m: &[f32; 16]) -> bool {
+    m.iter()
+        .zip(IDENTITY_MAT4.iter())
+        .all(|(a, b)| (a - b).abs() <= 1e-6)
+}
+
 pub fn encode_glb(
     scene: &StageScene,
     encoded_textures: &[Option<EncodedTexture>],
     max_view_bytes: usize,
     max_total_bytes: usize,
 ) -> Result<Vec<u8>, OptError> {
+    let (bytes, _) =
+        encode_glb_with_stamp(scene, encoded_textures, max_view_bytes, max_total_bytes, None)?;
+    Ok(bytes)
+}
+
+pub fn encode_glb_with_stamp(
+    scene: &StageScene,
+    encoded_textures: &[Option<EncodedTexture>],
+    max_view_bytes: usize,
+    max_total_bytes: usize,
+    stamp: Option<&AlphaOptimizerStamp>,
+) -> Result<(Vec<u8>, usize), OptError> {
     if scene.meshes.is_empty() {
         return Err(OptError::InvalidGeometry(
             "No meshes available to encode into GLB.".to_string(),
@@ -325,7 +350,9 @@ pub fn encode_glb(
         for nd in &scene.nodes {
             let mut obj = serde_json::Map::new();
             obj.insert("name".to_string(), json!(nd.name));
-            obj.insert("matrix".to_string(), json!(nd.matrix));
+            if !is_identity_mat4(&nd.matrix) {
+                obj.insert("matrix".to_string(), json!(nd.matrix));
+            }
             if let Some(mi) = nd.mesh_index {
                 if mi < gltf_meshes.len() {
                     obj.insert("mesh".to_string(), json!(mi));
@@ -348,11 +375,23 @@ pub fn encode_glb(
         ext_used.push("EXT_texture_webp");
     }
 
+    let mut asset_obj = serde_json::Map::new();
+    asset_obj.insert("version".to_string(), json!("2.0"));
+    asset_obj.insert(
+        "generator".to_string(),
+        json!("ALPHA Mesh Optimizer (T1 Native)"),
+    );
+    if let Some(st) = stamp {
+        asset_obj.insert(
+            "extras".to_string(),
+            json!({
+                "alphaMeshOptimizer": st
+            }),
+        );
+    }
+
     let mut gltf_root = json!({
-        "asset": {
-            "version": "2.0",
-            "generator": "ALPHA Mesh Optimizer (T1 Native)"
-        },
+        "asset": Value::Object(asset_obj),
         "extensionsUsed": ext_used,
         "extensionsRequired": ["EXT_meshopt_compression"],
         "scene": 0,
@@ -415,7 +454,7 @@ pub fn encode_glb(
         out[bin_data_off + off..bin_data_off + off + bytes.len()].copy_from_slice(&bytes);
     }
 
-    Ok(out)
+    Ok((out, total_meshopt_decoded))
 }
 
 pub fn encode_scene_glb(
@@ -427,6 +466,20 @@ pub fn encode_scene_glb(
         encoded_textures,
         MAX_MESHOPT_VIEW_BYTES,
         MAX_MESHOPT_TOTAL_BYTES,
+    )
+}
+
+pub fn encode_scene_glb_with_stamp(
+    scene: &StageScene,
+    encoded_textures: &[Option<EncodedTexture>],
+    stamp: Option<&AlphaOptimizerStamp>,
+) -> Result<(Vec<u8>, usize), OptError> {
+    encode_glb_with_stamp(
+        scene,
+        encoded_textures,
+        MAX_MESHOPT_VIEW_BYTES,
+        MAX_MESHOPT_TOTAL_BYTES,
+        stamp,
     )
 }
 

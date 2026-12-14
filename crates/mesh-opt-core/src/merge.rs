@@ -1,7 +1,8 @@
-use crate::analyze::{classify_mesh_lock, is_led_named};
+use crate::analyze::{classify_mesh_lock_with_context, is_led_display_surface};
 use crate::meshopt_facade::optimize_cache_and_fetch;
 use crate::types::{
-    CancelToken, OptError, StageMesh, StageNode, StageScene, MAX_MESHOPT_TOTAL_BYTES,
+    CancelToken, OptError, StageMaterial, StageMesh, StageNode, StageScene,
+    MAX_MESHOPT_TOTAL_BYTES,
 };
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -117,17 +118,18 @@ fn is_protected_instance(
     mesh: &StageMesh,
     mesh_idx: usize,
     node_name: &str,
+    material: Option<&StageMaterial>,
     ancestor_animated: bool,
     locked_set: &HashSet<usize>,
 ) -> bool {
     if ancestor_animated || mesh.has_skin_or_morph {
         return true;
     }
-    if is_led_named(&mesh.name) || is_led_named(node_name) {
+    if is_led_display_surface(mesh, node_name, material) {
         return true;
     }
-    let (_, _, lock_reason) = classify_mesh_lock(mesh, false);
-    if lock_reason == "planar_panel" {
+    let (_, _, lock_reason) = classify_mesh_lock_with_context(mesh, node_name, material, false);
+    if lock_reason == "planar_panel" || lock_reason == "led_named_planar" {
         return true;
     }
     if locked_set.contains(&mesh_idx) && lock_reason != "small" {
@@ -164,8 +166,19 @@ pub fn merge_static_by_material(
     locked_set: &HashSet<usize>,
     cancel: &CancelToken,
 ) -> Result<usize, OptError> {
+    let (count, _) = merge_static_by_material_with_remap(scene, locked_set, cancel)?;
+    Ok(count)
+}
+
+/// Same as [`merge_static_by_material`], also returning the remapped `locked_set`
+/// aligned to the post-merge `scene.meshes` indices (newly merged static chunks are unlocked).
+pub(crate) fn merge_static_by_material_with_remap(
+    scene: &mut StageScene,
+    locked_set: &HashSet<usize>,
+    cancel: &CancelToken,
+) -> Result<(usize, HashSet<usize>), OptError> {
     if scene.meshes.len() < 2 && scene.nodes.len() < 2 {
-        return Ok(0);
+        return Ok((0, locked_set.clone()));
     }
 
     let mut groups: BTreeMap<Option<usize>, Vec<MergeInstance>> = BTreeMap::new();
@@ -173,7 +186,8 @@ pub fn merge_static_by_material(
 
     if scene.nodes.is_empty() {
         for (mi, mesh) in scene.meshes.iter().enumerate() {
-            if is_protected_instance(mesh, mi, &mesh.name, false, locked_set) {
+            let mat = mesh.material_index.and_then(|idx| scene.materials.get(idx));
+            if is_protected_instance(mesh, mi, &mesh.name, mat, false, locked_set) {
                 *kept_mesh_counts.entry(mi).or_default() += 1;
             } else {
                 groups
@@ -210,7 +224,8 @@ pub fn merge_static_by_material(
 
             if let Some(mi) = nd.mesh_index {
                 if let Some(mesh) = ctx.scene.meshes.get(mi) {
-                    if is_protected_instance(mesh, mi, &nd.name, animated, ctx.locked_set) {
+                    let mat = mesh.material_index.and_then(|idx| ctx.scene.materials.get(idx));
+                    if is_protected_instance(mesh, mi, &nd.name, mat, animated, ctx.locked_set) {
                         *ctx.kept_mesh_counts.entry(mi).or_default() += 1;
                     } else {
                         ctx.groups
@@ -257,7 +272,7 @@ pub fn merge_static_by_material(
     }
 
     if mergeable_groups.is_empty() {
-        return Ok(0);
+        return Ok((0, locked_set.clone()));
     }
 
     // Check Meshopt decoded 256 MiB budget before baking instanced copies.
@@ -296,7 +311,7 @@ pub fn merge_static_by_material(
         scene.warnings.push(
             "Skipped static mesh merge because baking instanced geometry would approach the 256 MiB Meshopt decoded cap.".to_string(),
         );
-        return Ok(0);
+        return Ok((0, locked_set.clone()));
     }
 
     let mut merged_source_nodes: HashSet<usize> = HashSet::new();
@@ -427,11 +442,16 @@ pub fn merge_static_by_material(
     // Clear mesh_index on merged source nodes, then prune empty non-animated subtrees.
     if scene.nodes.is_empty() {
         let mut next_meshes: Vec<StageMesh> = Vec::new();
+        let mut next_locked: HashSet<usize> = HashSet::new();
         let mut kept_ids: Vec<usize> = kept_mesh_counts.keys().copied().collect();
         kept_ids.sort_unstable();
         for old_idx in kept_ids {
             if let Some(mut m) = scene.meshes.get(old_idx).cloned() {
-                m.id = next_meshes.len();
+                let new_mi = next_meshes.len();
+                m.id = new_mi;
+                if locked_set.contains(&old_idx) {
+                    next_locked.insert(new_mi);
+                }
                 next_meshes.push(m);
             }
         }
@@ -440,7 +460,7 @@ pub fn merge_static_by_material(
             next_meshes.push(m);
         }
         scene.meshes = next_meshes;
-        return Ok(merged_instance_count);
+        return Ok((merged_instance_count, next_locked));
     }
 
     for &ni in &merged_source_nodes {
@@ -541,11 +561,18 @@ pub fn merge_static_by_material(
         next_roots.push(new_ni);
     }
 
+    let mut next_locked: HashSet<usize> = HashSet::new();
+    for (&old_mi, &new_mi) in &mesh_remap {
+        if locked_set.contains(&old_mi) {
+            next_locked.insert(new_mi);
+        }
+    }
+
     scene.nodes = next_nodes;
     scene.root_nodes = next_roots;
     scene.meshes = next_meshes;
 
-    Ok(merged_instance_count)
+    Ok((merged_instance_count, next_locked))
 }
 
 #[cfg(test)]

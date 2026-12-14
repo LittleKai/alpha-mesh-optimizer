@@ -6,7 +6,7 @@ license.workspace = true
 
 [lib]
 name = "alpha_mesh_optimizer_lib"
-crate-type = ["staticlib", "cdylib", "rlib"]
+crate-type = ["rlib"]
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }

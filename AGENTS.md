@@ -56,7 +56,7 @@ Bắt buộc trước khi kết thúc task có đụng code Rust, TypeScript/CSS
 |---|---|---|
 | Lỗi im lặng, dễ tái phát | `.claude/IMPORTANT_FIXED_BUGS.md` | Triệu chứng → nguyên nhân → Do Not Repeat + một dòng trong Bảng bẫy |
 | Bước kiểm tra mới trước khi phát hành | `.claude/SMOKE_TEST_CHECKLIST.md` | Một dòng checkbox |
-| Lỗ hổng code/CLI chưa vá xong (khi phát sinh `≥1` mục) | thư mục `.claude/` tệp `OPEN_GAPS.md` | Mục `GAP-NNN`; đóng bằng code+test mới chuyển archive |
+| Lỗ hổng code/CLI chưa vá xong (khi phát sinh `≥1` mục) | thư mục `.claude/` tệp `OPEN_GAPS.md` | **Fix-Now vs Log-Gap:** rõ+cục bộ hỏng đầu ra/lặp pipeline hoặc sửa rẻ ≤1–2 file có test nhanh (kể cả task nội dung) ⇒ vá+test ngay, **CẤM** workaround tay+ghi gap; chỉ ghi `GAP-NNN` khi nêu **`Lý do chưa vá ngay`** (ngoài quyền/kiến trúc rộng/chưa rõ gốc); đóng bằng code+test mới chuyển archive |
 | Hàm dùng chung giữa GUI & CLI | `crates/mesh-opt-core/src/lib.rs` (submodule core) | Không nhân bản logic xử lý giữa `src-tauri/` và `crates/mesh-opt-cli/` |
 
 Khi đã có rào chắn code + test `bug_<N>` khoá hoàn toàn một bẫy, rút văn xuôi xuống `.claude/archive/FIXED_BUGS_guarded.md` và giữ 1 dòng `✅` trong Bảng bẫy.
@@ -76,7 +76,7 @@ Khi đã có rào chắn code + test `bug_<N>` khoá hoàn toàn một bẫy, r�
 
 **1 · Đừng đoán.** Nêu giả định thành chữ. Yêu cầu nhiều cách hiểu thì liệt kê các phương án trước khi sửa.
 **2 · Ít nhất mà vẫn đúng.** Không thêm abstraction dùng một lần, không sửa ngoài phạm vi được giao.
-**3 · Chỉ đụng thứ cần đụng.** Giữ nguyên cấu trúc crate, entrypoint (`crates/mesh-opt-cli/src/main.rs`, `src-tauri/src/lib.rs`, `scripts/verify-led-studio-roundtrip.mjs`) và tài nguyên icon; file tạm thử nghiệm đặt trong scratchpad hoặc xóa trong khối `finally`.
+**3 · Chỉ đụng thứ cần đụng.** Giữ nguyên cấu trúc crate, entrypoint (`crates/mesh-opt-cli/src/main.rs`, `src-tauri/src/lib.rs`, `scripts/verify-led-studio-roundtrip.mjs`) và tài nguyên icon; file tạm thử nghiệm đặt trong scratchpad hoặc xóa trong khối `finally`. Ngoại lệ **Fix-Now**: bug code/CLI rõ+cục bộ làm hỏng đầu ra hiện tại hoặc sửa rẻ `≤ 1–2` file ⇒ vá+test ngay, cấm workaround tay+ghi `OPEN_GAPS.md`.
 **4 · Tiêu chí kiểm chứng rõ ràng.** Dịch yêu cầu thành lệnh đo được (`cargo test`, `clippy`, roundtrip script, curl CDN) và lặp tới khi xanh.
 **5 · Contract vận hành:**
 - **Môi trường & toolchain:** Windows Rust/Cargo (`MSVC`), Node/npm Windows (`win-exec`) cho `@esbuild/win32-x64` / Tauri build, PowerShell 5.1 (`[System.IO.File]::WriteAllText` UTF-8 no BOM); mọi path truyền vào Windows binary phải là path ổ Windows thật (không dùng `/tmp/...` của WSL).

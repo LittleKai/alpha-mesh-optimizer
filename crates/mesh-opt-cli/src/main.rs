@@ -46,6 +46,8 @@ enum Commands {
         #[arg(long, default_value_t = false)]
         merge_static: bool,
         #[arg(long, default_value_t = false)]
+        fit_web: bool,
+        #[arg(long, default_value_t = false)]
         optimize_characters: bool,
         #[arg(long)]
         password: Option<String>,
@@ -95,6 +97,7 @@ fn main() -> ExitCode {
             lock_meshes,
             unlock_auto,
             merge_static,
+            fit_web,
             optimize_characters,
             password,
             mem_limit_mb,
@@ -108,6 +111,7 @@ fn main() -> ExitCode {
                 strip_textures,
                 use_auto_locks: !unlock_auto,
                 merge_static_by_material: merge_static,
+                fit_web_budget: fit_web,
                 locked_meshes: lock_meshes.into_iter().collect::<HashSet<_>>(),
                 memory_limit_bytes: mem_limit_mb.saturating_mul(1024 * 1024),
                 password: resolved_pw,

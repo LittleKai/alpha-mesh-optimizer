@@ -1524,6 +1524,10 @@ where
             characters_optimized: 0,
             character_bytes_before: 0,
             character_bytes_after: 0,
+            web_ready: out.web_ready,
+            web_blocking_reasons: out.web_blocking_reasons,
+            decoded_meshopt_bytes: out.decoded_meshopt_bytes,
+            passes_run: out.passes_run,
         });
     }
 
@@ -1683,6 +1687,10 @@ where
         characters_optimized,
         character_bytes_before,
         character_bytes_after,
+        web_ready: out.web_ready,
+        web_blocking_reasons: out.web_blocking_reasons,
+        decoded_meshopt_bytes: out.decoded_meshopt_bytes,
+        passes_run: out.passes_run,
     })
 }
 

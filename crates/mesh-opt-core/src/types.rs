@@ -7,6 +7,16 @@ use thiserror::Error;
 pub const MAX_MESHOPT_VIEW_BYTES: usize = 67_108_864; // 64 MiB
 pub const MAX_MESHOPT_TOTAL_BYTES: usize = 268_435_456; // 256 MiB
 pub const WEB_IMPORT_MAX_TRIS: usize = 1_500_000;
+pub const WEB_STAGE_MAX_TRIS: usize = 250_000;
+pub const WEB_STAGE_TARGET_TRIS: usize = 235_000;
+pub const WEB_STAGE_MAX_MESHES: usize = 250;
+pub const WEB_STAGE_MAX_BYTES: u64 = 30 * 1024 * 1024;
+pub const WEB_STAGE_MAX_TEX_VRAM_BYTES: u64 = 128 * 1024 * 1024;
+pub const WEB_STAGE_MAX_MESHOPT_DECODED_BYTES: usize = 96 * 1024 * 1024;
+pub const WEB_STAGE_MAX_TEX_DIM: u32 = 2048;
+pub const WEB_STAGE_HARD_TEX_DIM: u32 = 4096;
+pub const WEB_STAGE_EXTREME_TRIS_PER_M2: f64 = 10_000.0;
+pub const WEB_STAGE_EXTREME_MIN_TRIS: usize = 100_000;
 pub const MAX_TEXTURE_DIMENSION: u32 = 16_384;
 pub const MAX_TEXTURE_RGBA_BYTES: u64 = 268_435_456; // 256 MiB
 
@@ -202,6 +212,8 @@ pub struct JobConfig {
     pub use_auto_locks: bool,
     #[serde(default)]
     pub merge_static_by_material: bool,
+    #[serde(default)]
+    pub fit_web_budget: bool,
     pub locked_meshes: HashSet<usize>,
     pub memory_limit_bytes: usize,
     #[serde(default, skip_serializing)]
@@ -220,6 +232,7 @@ impl std::fmt::Debug for JobConfig {
             .field("strip_textures", &self.strip_textures)
             .field("use_auto_locks", &self.use_auto_locks)
             .field("merge_static_by_material", &self.merge_static_by_material)
+            .field("fit_web_budget", &self.fit_web_budget)
             .field("locked_meshes", &self.locked_meshes)
             .field("memory_limit_bytes", &self.memory_limit_bytes)
             .field("password", &self.password.as_ref().map(|_| "<redacted>"))
@@ -242,6 +255,7 @@ impl Default for JobConfig {
             strip_textures: false,
             use_auto_locks: true,
             merge_static_by_material: false,
+            fit_web_budget: false,
             locked_meshes: HashSet::new(),
             memory_limit_bytes: 2 * 1024 * 1024 * 1024,
             password: None,
@@ -293,6 +307,8 @@ pub struct AnalysisReport {
     pub unique_mesh_count: usize,
     pub texture_count: usize,
     pub max_tex_dim: u32,
+    #[serde(default)]
+    pub est_tex_vram_bytes: u64,
     pub surface_area_m2: f64,
     pub footprint_area_m2: f64,
     pub max_extent_m: f64,
@@ -367,6 +383,27 @@ pub struct OptimizationReport {
     pub character_bytes_before: u64,
     #[serde(default)]
     pub character_bytes_after: u64,
+    #[serde(default)]
+    pub web_ready: bool,
+    #[serde(default)]
+    pub web_blocking_reasons: Vec<String>,
+    #[serde(default)]
+    pub decoded_meshopt_bytes: usize,
+    #[serde(default)]
+    pub passes_run: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AlphaOptimizerStamp {
+    pub schema: u32,
+    pub tool_version: String,
+    pub web_ready: bool,
+    pub fit_web_budget: bool,
+    pub expanded_tris: usize,
+    pub draw_calls: usize,
+    pub decoded_meshopt_bytes: usize,
+    pub max_tex_dim: u32,
 }
 
 pub fn fnv1a_64(bytes: &[u8]) -> u64 {

@@ -1,6 +1,6 @@
 # Important Fixed Bugs — ALPHA Mesh Optimizer
 
-**Last Updated:** 2026-11-28
+**Last Updated:** 2026-12-14
 
 ## Mục đích
 
@@ -48,6 +48,7 @@ Một dòng sai ở đây được đọc lại ở mọi session và có thể 
 | 3 | `ufbx` giữ mesh gốc chưa bake transform làm nhân đôi / lệch tam giác và panic khi sparse accessor cắt cụt | 🔶 một phần: `crates/mesh-opt-core/src/ingest/ufbx_reader.rs::bake_geometry_transform` | dưới đây |
 | 4 | Mismatched `@tauri-apps/api` `2.13+` với crate `tauri 2.12.x` gây gãy build / IPC | 🔶 một phần: `package.json` | dưới đây |
 | 5 | Gọi script `.ps1` in-process trong PowerShell giữ nguyên `$LASTEXITCODE` cũ của lệnh trước | 🔶 một phần: `.agents/skills/build-and-release/scripts/release.ps1` | dưới đây |
+| 6 | Khớp token `"led"` thô khóa nhầm phụ kiện kết cấu (`CAB`/`PSU`/`HANDLES`/`RAIL`/`BACK_MAST`) khỏi gộp & giảm lưới khiến số mesh kẹt vượt ngưỡng Web 250 | ✅ `analyze.rs::is_led_display_surface`, `pipeline.rs::optimize_loaded_scene` (`fit_web_budget`), test `distinguishes_led_display_surfaces_from_led_prefixed_hardware` | dưới đây |
 
 ---
 
@@ -87,3 +88,10 @@ Một dòng sai ở đây được đọc lại ở mọi session và có thể 
 - **Fix:** Reset `$global:LASTEXITCODE = 0` trước khi gọi `& $BuildScript` và `& $B2Script` trong `release.ps1`, và đặt `exit 0` tường minh ở cuối `build.ps1`, `upload-b2.ps1` và `release.ps1`.
 - **Do Not Repeat:** Mọi script `.ps1` được gọi bằng `& $SubScript` rồi kiểm `$LASTEXITCODE` đều phải có `exit 0` ở cuối và reset `$global:LASTEXITCODE = 0` trước khi gọi.
 - **Related Files:** `.agents/skills/build-and-release/scripts/release.ps1`, `.agents/skills/build-and-release/scripts/build.ps1`, `.agents/skills/build-and-release/scripts/upload-b2.ps1`
+
+### 2026-12-14 — #6 Khớp token `"led"` thô khóa nhầm phụ kiện kết cấu & pipeline 1 lượt không hội tụ ngân sách Web
+- **Symptom:** File sân khấu có cụm phụ kiện mang tiền tố `LED_*` (tủ cabinet, PSU, tay nắm, bracket, thanh rail, cột truss sau) bị kẹt số mesh ở >1,600 và >360k tris dù chạy tối ưu nhiều lần, dẫn đến bị ALPHA LED Studio Web chặn cứng lặp lại.
+- **Root Cause:** `is_led_named()` chỉ khớp token `"led"` không loại trừ phụ kiện cơ khí, khiến `merge_static_by_material` từ chối gộp hàng nghìn instance; đồng thời `pipeline.rs` chỉ chạy 1 lượt QEM vòng hở (`LockBorder = true`) và so ngưỡng sai lệch (`1.5M / 50 MB` thay vì `250k / 250 / 30 MB`).
+- **Fix:** Tách `analyze.rs::is_led_display_surface` loại trừ token kết cấu trừ khi có dấu hiệu mặt hiển thị (emissive/texture + face/art), thêm vòng lặp hội tụ `fit_web_budget` (QEM → mở biên → `simplify_sloppy_checked` + hạ texture khi >30 MB) và đóng dấu `asset.extras.alphaMeshOptimizer` trong `glb_writer.rs`.
+- **Do Not Repeat:** Không dùng `is_led_named()` thô để khóa merge/decimate; mọi kiểm tra ngưỡng Web trong phần mềm phải dùng chung hằng số `WEB_STAGE_*` khớp `IMPORT_HARD_LIMITS.stage` của `led-stage-studio`.
+- **Related Files:** `crates/mesh-opt-core/src/{types,analyze,merge,meshopt_facade,glb_writer,pipeline}.rs`, `src/main.ts`
