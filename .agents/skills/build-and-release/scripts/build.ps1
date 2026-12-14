@@ -213,7 +213,7 @@ if ($BuildWindows) {
     $BundledFfprobe = Join-Path $BundledBinDir "ffprobe.exe"
     if (-not $SkipFfmpeg) {
         Write-Step "Staging bundled Windows LGPL FFmpeg + FFprobe"
-        $StageFfmpegScript = Join-Path $ScriptDir "stage-ffmpeg-windows.ps1"
+        $StageFfmpegScript = Join-Path $PSScriptRoot "stage-ffmpeg-windows.ps1"
         $global:LASTEXITCODE = 0
         & $StageFfmpegScript
         if ($LASTEXITCODE -ne 0) {
