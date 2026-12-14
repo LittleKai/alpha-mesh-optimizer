@@ -33,8 +33,19 @@ if ($Phase -eq 'download') {
 try {
     Wait-Process -Id ([int]$env:AMO_PID) -Timeout 30 -ErrorAction SilentlyContinue
     $done = $false
+    $stagedBin = Join-Path $stage 'binaries'
+    $dstBin = Join-Path $env:AMO_APP_DIR 'binaries'
+    $backupBin = Join-Path $env:AMO_APP_DIR 'binaries.bak'
+    $movedBin = $false
     for ($i = 0; $i -lt 10 -and -not $done; $i++) {
         try {
+            if (-not $movedBin -and (Test-Path -LiteralPath $stagedBin) -and (Test-Path -LiteralPath $dstBin)) {
+                if (Test-Path -LiteralPath $backupBin) {
+                    Remove-Item -LiteralPath $backupBin -Recurse -Force
+                }
+                Move-Item -LiteralPath $dstBin -Destination $backupBin -Force
+                $movedBin = $true
+            }
             Copy-Item -Path (Join-Path $stage '*') -Destination $env:AMO_APP_DIR -Recurse -Force
             $done = $true
         } catch {
@@ -42,7 +53,16 @@ try {
             Start-Sleep -Seconds 1
         }
     }
-    if (-not $done) { throw 'Không ghi đè được file ứng dụng (mesh-opt-cli.exe đang chạy hoặc thư mục chỉ đọc). / Could not replace app files.' }
+    if (-not $done) {
+        if ($movedBin -and (Test-Path -LiteralPath $backupBin)) {
+            Remove-Item -LiteralPath $dstBin -Recurse -Force -ErrorAction SilentlyContinue
+            Move-Item -LiteralPath $backupBin -Destination $dstBin -Force -ErrorAction SilentlyContinue
+        }
+        throw 'Không ghi đè được file ứng dụng (mesh-opt-cli.exe đang chạy hoặc thư mục chỉ đọc). / Could not replace app files.'
+    }
+    if ($movedBin -and (Test-Path -LiteralPath $backupBin)) {
+        Remove-Item -LiteralPath $backupBin -Recurse -Force -ErrorAction SilentlyContinue
+    }
     Start-Process -FilePath (Join-Path $env:AMO_APP_DIR $env:AMO_EXE)
     Remove-Item -LiteralPath $env:AMO_WORK -Recurse -Force -ErrorAction SilentlyContinue
     exit 0

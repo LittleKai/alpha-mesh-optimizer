@@ -11,8 +11,8 @@ Build, verify, package, and publish **ALPHA Mesh Optimizer** (`tools/alpha-mesh-
 
 | Target | Output Artifact | Channel |
 |---|---|---|
-| `windows` *(default)* | `build/release/alpha-mesh-optimizer-windows-v<version>.zip` (`alpha-mesh-optimizer.exe` + `mesh-opt-cli.exe` + `THIRD_PARTY_NOTICES.md` + `README-QUICKSTART.txt`) | Backblaze B2 (`mesh-optimizer-app/releases/`) + GitHub Release |
-| `macos` *(GitHub Actions `macos-latest`)* | `alpha-mesh-optimizer-macos-v<version>.dmg` + `alpha-mesh-optimizer-macos-cli-v<version>.tar.gz` (Universal `arm64` + `x86_64`) | Backblaze B2 (`mesh-optimizer-app/releases/`) + GitHub Release |
+| `windows` *(default)* | `build/release/alpha-mesh-optimizer-windows-v<version>.zip` (`alpha-mesh-optimizer.exe` + `mesh-opt-cli.exe` + bundled LGPL `binaries/ffmpeg.exe` & `ffprobe.exe` + `THIRD_PARTY_NOTICES.md` + `README-QUICKSTART.txt`) | Backblaze B2 (`mesh-optimizer-app/releases/`) + GitHub Release |
+| `macos` *(GitHub Actions `macos-latest`)* | `alpha-mesh-optimizer-macos-v<version>.dmg` + `alpha-mesh-optimizer-macos-cli-v<version>.tar.gz` (Universal `arm64` + `x86_64`, with bundled Universal LGPL `ffmpeg` & `ffprobe`) | Backblaze B2 (`mesh-optimizer-app/releases/`) + GitHub Release |
 | `installer` | Same Windows ZIP + NSIS `.exe` / WiX `.msi` setup if installer toolchain (`makensis` / `candle`) is installed | Backblaze B2 + optional GitHub Release |
 | `cli` | Release check + `target/release/mesh-opt-cli.exe` verification only | Local target verification |
 

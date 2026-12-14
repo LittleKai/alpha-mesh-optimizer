@@ -322,4 +322,13 @@ mod tests {
                 .is_err()
         );
     }
+
+    #[cfg(windows)]
+    #[test]
+    fn update_script_has_no_embedded_bom() {
+        assert!(
+            !SCRIPT.starts_with('\u{feff}'),
+            "src-tauri/src/update.ps1 must be UTF-8 without BOM because download_and_stage prepends one BOM"
+        );
+    }
 }

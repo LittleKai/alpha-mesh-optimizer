@@ -1,0 +1,9 @@
+{
+  "bundle": {
+    "resources": {
+      "../binaries/ffmpeg": "binaries/ffmpeg",
+      "../binaries/ffprobe": "binaries/ffprobe",
+      "../binaries/LICENSE.txt": "binaries/LICENSE.txt"
+    }
+  }
+}

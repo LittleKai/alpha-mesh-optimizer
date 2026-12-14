@@ -1,4 +1,4 @@
-﻿<#
+<#
 .SYNOPSIS
     Build ALPHA Mesh Optimizer Windows Desktop & CLI release.
 
@@ -29,7 +29,9 @@ param(
 
     [switch]$SkipVersionUpdate,
 
-    [switch]$SkipChecks
+    [switch]$SkipChecks,
+
+    [switch]$SkipFfmpeg
 )
 
 $ErrorActionPreference = "Stop"
@@ -205,17 +207,28 @@ if ($BuildWindows) {
         Copy-Item $NoticesPath (Join-Path $StageDir "THIRD_PARTY_NOTICES.md") -Force
     }
 
-    # Optional bundled LGPL FFmpeg + FFprobe sidecar (copied when staged under binaries/)
+    # Bundled LGPL FFmpeg + FFprobe sidecar (auto-staged unless -SkipFfmpeg is passed)
     $BundledBinDir = Join-Path $ProjectRoot "binaries"
     $BundledFfmpeg = Join-Path $BundledBinDir "ffmpeg.exe"
     $BundledFfprobe = Join-Path $BundledBinDir "ffprobe.exe"
+    if (-not $SkipFfmpeg) {
+        Write-Step "Staging bundled Windows LGPL FFmpeg + FFprobe"
+        $StageFfmpegScript = Join-Path $ScriptDir "stage-ffmpeg-windows.ps1"
+        $global:LASTEXITCODE = 0
+        & $StageFfmpegScript
+        if ($LASTEXITCODE -ne 0) {
+            Write-Err "stage-ffmpeg-windows.ps1 failed (exit $LASTEXITCODE)."
+            exit 1
+        }
+        $global:LASTEXITCODE = 0
+    }
     $HasFfmpeg = Test-Path -LiteralPath $BundledFfmpeg
     $HasFfprobe = Test-Path -LiteralPath $BundledFfprobe
-    if ($HasFfmpeg -xor $HasFfprobe) {
-        Write-Err "Partial FFmpeg sidecar detected in binaries/: both ffmpeg.exe and ffprobe.exe are required."
+    if (-not $SkipFfmpeg -and (-not $HasFfmpeg -or -not $HasFfprobe)) {
+        Write-Err "Bundled FFmpeg sidecar missing in binaries/ (pass -SkipFfmpeg to build without FFmpeg)."
         exit 1
     }
-    if ($HasFfmpeg -and $HasFfprobe) {
+    if (-not $SkipFfmpeg -and $HasFfmpeg -and $HasFfprobe) {
         if (-not (Test-Path -LiteralPath $NoticesPath)) {
             Write-Err "THIRD_PARTY_NOTICES.md is required when bundling LGPL FFmpeg sidecar."
             exit 1

@@ -40,7 +40,10 @@ This desktop application incorporates open-source components under permissive li
 9. **Video Compression Architecture References** (clean-room internal Rust module in `crates/mesh-opt-core/src/video/`)
    - Inspired by `SamRonin/dropshrink` (`f750046cf70313ea6c5a1ae607185ef2ea25426d`, MIT) and `nathanbabcock/ffmpeg-sidecar` (`2fe66b3ce8da4ab75d00e241b10ee6f3fb3fee9f`, MIT).
 
-10. **FFmpeg / FFprobe Sidecar (Optional Bundled LGPL Build)**
-    - When distributed inside `binaries/` alongside this application, FFmpeg and FFprobe are built under **LGPL v2.1+** (`--disable-gpl`, without `libx264`/`libx265`) and invoked strictly as standalone external processes.
-    - System-installed FFmpeg (if present on the user's `PATH`) is preferred automatically at runtime.
+10. **FFmpeg / FFprobe Sidecar (Bundled LGPL Build)**
+    - Distributed inside `binaries/` (Windows portable ZIP, macOS CLI tarball) and `Contents/Resources/binaries/` (macOS `.app` bundle).
+    - Built strictly under **LGPL v2.1+** (`--disable-gpl`, `--disable-nonfree`, without `libx264`/`libx265`) and invoked strictly as standalone external processes.
+    - **Windows x64:** BtbN/FFmpeg-Builds `autobuild-2026-11-30-12-45` (`ffmpeg-n8.1.3-1018-g945159fc5b-win64-lgpl-shared-8.1.zip`, SHA-256 `ee25bbe9f737686b2184ff119cada3f3db3371e73d9a5839c63feaee84537d4e`).
+    - **macOS Universal (`arm64` + `x86_64`):** Official FFmpeg `7.1.1` (`ffmpeg-7.1.1.tar.xz`, SHA-256 `733984395e0dbbe5c046abda2dc49a5544e7e0e1e2366bba849222ae9e3a03b1`, LGPL v2.1+) + Cisco OpenH264 `2.6.0` (`v2.6.0.tar.gz`, SHA-256 `558544ad358283a7ab2930d69a9ceddf913f4a51ee9bf1bfb9e377322af81a69`, BSD-2-Clause) + Apple VideoToolbox/AudioToolbox.
+    - System-installed FFmpeg (if present on the user's `PATH`) is preferred automatically at runtime; otherwise the bundled LGPL sidecar works out of the box with zero manual installation.
     - FFmpeg is a trademark of Fabrice Bellard (<https://ffmpeg.org/>).
