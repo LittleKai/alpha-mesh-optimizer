@@ -144,9 +144,7 @@ build_arch() {
       --enable-videotoolbox \
       --enable-audiotoolbox \
       --enable-libopenh264 \
-      --enable-zlib \
-      --enable-bzlib \
-      --enable-iconv
+      --enable-zlib
     make -j"$CPU_COUNT" ffmpeg ffprobe
   )
 }
