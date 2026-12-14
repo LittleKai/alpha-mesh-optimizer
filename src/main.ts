@@ -172,6 +172,8 @@ const ICONS = {
   warnTriangle: `<svg class="icon callout-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3.8L21 19.5H3L12 3.8Z"/><path d="M12 9.5v4.2M12 16.5h.01"/></svg>`,
   errCircle: `<svg class="icon callout-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M15 9l-6 6M9 9l6 6"/></svg>`,
   download: `<svg class="icon icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 4v11M8.5 11.5L12 15l3.5-3.5"/><path d="M5 19h14"/></svg>`,
+  flagVn: `<svg class="flag-icon" viewBox="0 0 18 12" aria-hidden="true"><rect width="18" height="12" fill="#da251d"/><polygon points="9,2.2 10.05,5.25 13.25,5.25 10.65,7.15 11.65,10.2 9,8.3 6.35,10.2 7.35,7.15 4.75,5.25 7.95,5.25" fill="#ffcd00"/></svg>`,
+  flagEn: `<svg class="flag-icon" viewBox="0 0 18 12" aria-hidden="true"><rect width="18" height="12" fill="#012169"/><path d="M0 0L18 12M18 0L0 12" stroke="#fff" stroke-width="2.4"/><path d="M0 0L18 12M18 0L0 12" stroke="#c8102e" stroke-width="1.1"/><path d="M9 0V12M0 6H18" stroke="#fff" stroke-width="3.6"/><path d="M9 0V12M0 6H18" stroke="#c8102e" stroke-width="2"/></svg>`,
 };
 
 const state = {
@@ -198,6 +200,8 @@ const state = {
   result: null as OptimizationReport | null,
   update: null as UpdateInfo | null,
   updating: false,
+  updateDialogOpen: false,
+  updateDialogAutoShown: false,
 };
 
 function setThemePreference(pref: ThemePreference) {
@@ -244,6 +248,8 @@ function defaultOutPath(inPath: string, ext: 'glb' | 'ledstudio' = 'glb'): strin
 
 async function analyzePath(filePath: string, password?: string | null) {
   if (!filePath || state.busy || state.updating) return;
+  const updDlg = getUpdateDialog();
+  if (updDlg?.open) updDlg.close();
   const effectivePassword = password === undefined ? null : password;
   if (state.passwordPrompt && state.passwordPrompt.path !== filePath) {
     state.passwordPrompt = null;
@@ -304,6 +310,8 @@ async function analyzePath(filePath: string, password?: string | null) {
     render();
     if (state.passwordPrompt) {
       document.getElementById('projectPwdInput')?.focus();
+    } else {
+      maybeAutoShowUpdateDialog();
     }
   }
 }
@@ -340,6 +348,9 @@ async function runOptimize(mode: 'glb' | 'ledstudio' = 'glb') {
       : [{ name: 'glTF Binary (.glb)', extensions: ['glb'] }],
   });
   if (!outPath) return;
+  if (state.busy || state.updating) return;
+  const updDlg = getUpdateDialog();
+  if (updDlg?.open) updDlg.close();
 
   state.busy = true;
   state.errorMsg = '';
@@ -411,7 +422,147 @@ async function runOptimize(mode: 'glb' | 'ledstudio' = 'glb') {
     render();
     if (state.passwordPrompt) {
       document.getElementById('projectPwdInput')?.focus();
+    } else {
+      maybeAutoShowUpdateDialog();
     }
+  }
+}
+
+function getUpdateDialog(): HTMLDialogElement | null {
+  return document.getElementById('updateDialog') as HTMLDialogElement | null;
+}
+
+function supportsNativeDialog(dialog: HTMLDialogElement | null): dialog is HTMLDialogElement {
+  return Boolean(
+    dialog &&
+      typeof HTMLDialogElement !== 'undefined' &&
+      typeof dialog.showModal === 'function'
+  );
+}
+
+function syncUpdateDialog() {
+  const dialog = getUpdateDialog();
+  const u = state.update;
+  if (!supportsNativeDialog(dialog) || !u) return;
+  const L = state.lang;
+  const notes = u.notes.trim();
+  const selfUpdate = u.canSelfUpdate !== false;
+
+  dialog.dataset.renderedLang = L;
+  dialog.dataset.renderedVersion = u.latest;
+  dialog.innerHTML = `
+    <form method="dialog" class="update-dialog-form">
+      <div class="update-dialog-head">
+        <div class="update-dialog-icon" aria-hidden="true">${ICONS.download}</div>
+        <div class="update-dialog-title-wrap">
+          <h1 id="updateDialogTitle" class="update-dialog-title">${esc(
+            t(L, 'Đã có phiên bản mới', 'New Version Available')
+          )}</h1>
+          <div class="update-dialog-versions tabular">
+            <span class="version-badge">v${esc(u.current)}</span>
+            <span class="update-dialog-arrow" aria-hidden="true">→</span>
+            <span class="version-badge is-new">v${esc(u.latest)}</span>
+          </div>
+        </div>
+      </div>
+      <p id="updateDialogDesc" class="update-dialog-desc">${esc(
+        selfUpdate
+          ? t(
+              L,
+              'Phiên bản mới của ALPHA Mesh Optimizer đã sẵn sàng. Nhấn "Cập nhật ngay" để tự động tải về, kiểm tra toàn vẹn SHA-256 và khởi động lại ứng dụng.',
+              'A newer release of ALPHA Mesh Optimizer is ready. Click "Update Now" to download, verify SHA-256 integrity, and restart automatically.'
+            )
+          : t(
+              L,
+              'Phiên bản mới của ALPHA Mesh Optimizer đã sẵn sàng. Nhấn "Tải bản mới" để mở trang tải gói macOS Universal.',
+              'A newer release of ALPHA Mesh Optimizer is ready. Click "Download Update" to open the macOS Universal download page.'
+            )
+      )}</p>
+      ${
+        notes
+          ? `<div class="update-dialog-notes" tabindex="0" role="region" aria-label="${esc(
+              t(L, 'Ghi chú phát hành', 'Release notes')
+            )}">${esc(notes)}</div>`
+          : ''
+      }
+      <div class="update-dialog-actions">
+        <button type="submit" value="later" class="btn" autofocus>${esc(t(L, 'Để sau', 'Later'))}</button>
+        <button type="submit" value="update" class="btn primary">${ICONS.download}<span>${esc(
+          selfUpdate
+            ? t(L, 'Cập nhật ngay', 'Update Now')
+            : t(L, 'Tải bản mới', 'Download Update')
+        )}</span></button>
+      </div>
+    </form>
+  `;
+}
+
+function openUpdateDialog() {
+  const dialog = getUpdateDialog();
+  if (!state.update || state.busy || state.updating) return;
+  if (!supportsNativeDialog(dialog)) {
+    void installUpdate();
+    return;
+  }
+  state.updateDialogOpen = true;
+  syncUpdateDialog();
+  if (!dialog.open) {
+    dialog.showModal();
+  }
+}
+
+function maybeAutoShowUpdateDialog() {
+  const dialog = getUpdateDialog();
+  if (
+    !supportsNativeDialog(dialog) ||
+    !state.update ||
+    state.updateDialogAutoShown ||
+    state.busy ||
+    state.updating ||
+    state.passwordPrompt
+  ) {
+    return;
+  }
+  state.updateDialogAutoShown = true;
+  openUpdateDialog();
+}
+
+function wireUpdateDialog() {
+  const dialog = getUpdateDialog();
+  if (!supportsNativeDialog(dialog)) return;
+
+  dialog.addEventListener('close', () => {
+    const choice = dialog.returnValue;
+    dialog.returnValue = '';
+    state.updateDialogOpen = false;
+    if (choice === 'update') {
+      void installUpdate();
+    }
+  });
+
+  if (!('closedBy' in HTMLDialogElement.prototype)) {
+    const isOutside = (ev: PointerEvent): boolean => {
+      const r = dialog.getBoundingClientRect();
+      return (
+        ev.clientX < r.left ||
+        ev.clientX > r.right ||
+        ev.clientY < r.top ||
+        ev.clientY > r.bottom
+      );
+    };
+    let pressedOutside = false;
+    dialog.addEventListener('pointerdown', (ev) => {
+      pressedOutside = ev.isPrimary && ev.button === 0 && isOutside(ev);
+    });
+    dialog.addEventListener('pointerup', (ev) => {
+      if (pressedOutside && ev.isPrimary && ev.button === 0 && isOutside(ev)) {
+        dialog.close();
+      }
+      pressedOutside = false;
+    });
+    dialog.addEventListener('pointercancel', () => {
+      pressedOutside = false;
+    });
   }
 }
 
@@ -510,7 +661,7 @@ function renderThemeSwitcherHtml(L: Lang): string {
       ${options
         .map((opt) => {
           const active = state.theme === opt.id;
-          return `<button type="button" role="radio" aria-checked="${active ? 'true' : 'false'}" tabindex="${active ? '0' : '-1'}" class="seg-btn ${active ? 'is-active' : ''}" data-theme-choice="${opt.id}" title="${esc(opt.label)}">${opt.icon}<span class="seg-label">${esc(opt.label)}</span></button>`;
+          return `<button type="button" role="radio" aria-checked="${active ? 'true' : 'false'}" aria-label="${esc(opt.label)}" tabindex="${active ? '0' : '-1'}" class="seg-btn ${active ? 'is-active' : ''}" data-theme-choice="${opt.id}" title="${esc(opt.label)}">${opt.icon}<span class="seg-label">${esc(opt.label)}</span></button>`;
         })
         .join('')}
     </div>
@@ -602,31 +753,35 @@ function render() {
 
   app.innerHTML = `
     <header class="topbar">
-      <div class="brand">
-        <div class="brand-mark"><img src="./mesh-optimizer-logo.webp" alt="ALPHA Mesh Optimizer" width="38" height="38" /></div>
-        <div>
+      <div class="brand-mark"><img src="./mesh-optimizer-logo.webp" alt="ALPHA Mesh Optimizer" width="38" height="38" /></div>
+      <div class="topbar-main">
+        <div class="topbar-row">
           <div class="brand-title-row">
             <h1>ALPHA Mesh Optimizer</h1>
             <span class="version-badge tabular">v${esc(state.caps?.version ?? '1.0.1')}</span>
           </div>
-          <p class="brand-subtitle">${esc(t(L, 'Tối ưu sân khấu 3D cỡ lớn (80 MB – 2+ GB) · Xuất GLB Meshopt cho ALPHA LED Studio', 'Optimize large 3D stages (80 MB – 2+ GB) · Export Meshopt GLB for ALPHA LED Studio'))}</p>
+          <div class="topbar-actions">
+            ${
+              state.update
+                ? `<button id="updateBtn" type="button" class="btn primary small" title="${esc(state.update.notes)}" ${state.busy || state.updating ? 'disabled' : ''}>${ICONS.download}<span>${esc(
+                    state.update.canSelfUpdate === false
+                      ? t(L, `Tải bản v${state.update.latest}`, `Download v${state.update.latest}`)
+                      : state.updating
+                        ? t(L, 'Đang tải bản cập nhật...', 'Downloading update...')
+                        : t(L, `Cập nhật v${state.update.latest}`, `Update to v${state.update.latest}`)
+                  )}</span></button>`
+                : ''
+            }
+            <span class="status-pill tabular"><span class="status-dot" aria-hidden="true"></span>${esc(t(L, `Offline · ${state.caps?.cpuThreads ?? '-'} luồng`, `Offline · ${state.caps?.cpuThreads ?? '-'} threads`))}</span>
+            ${renderThemeSwitcherHtml(L)}
+            <button id="langToggle" type="button" class="btn small lang-btn" title="${esc(t(L, 'Chuyển sang tiếng Anh', 'Switch to Vietnamese'))}">${
+              L === 'vi'
+                ? `${ICONS.flagEn}<span>EN</span>`
+                : `${ICONS.flagVn}<span>VI</span>`
+            }</button>
+          </div>
         </div>
-      </div>
-      <div class="topbar-actions">
-        ${
-          state.update
-            ? `<button id="updateBtn" type="button" class="btn primary small" title="${esc(state.update.notes)}" ${state.busy || state.updating ? 'disabled' : ''}>${ICONS.download}<span>${esc(
-                state.update.canSelfUpdate === false
-                  ? t(L, `Tải bản v${state.update.latest}`, `Download v${state.update.latest}`)
-                  : state.updating
-                    ? t(L, 'Đang tải bản cập nhật...', 'Downloading update...')
-                    : t(L, `Cập nhật v${state.update.latest}`, `Update to v${state.update.latest}`)
-              )}</span></button>`
-            : ''
-        }
-        <span class="status-pill tabular"><span class="status-dot" aria-hidden="true"></span>${esc(t(L, `Offline · ${state.caps?.cpuThreads ?? '-'} luồng`, `Offline · ${state.caps?.cpuThreads ?? '-'} threads`))}</span>
-        ${renderThemeSwitcherHtml(L)}
-        <button id="langToggle" type="button" class="btn small" title="${esc(t(L, 'Chuyển sang tiếng Anh', 'Switch to Vietnamese'))}">${L === 'vi' ? 'EN' : 'VI'}</button>
+        <p class="brand-subtitle">${esc(t(L, 'Tối ưu sân khấu 3D cỡ lớn (80 MB – 2+ GB) · Xuất GLB Meshopt cho ALPHA LED Studio', 'Optimize large 3D stages (80 MB – 2+ GB) · Export Meshopt GLB for ALPHA LED Studio'))}</p>
       </div>
     </header>
 
@@ -913,6 +1068,15 @@ function render() {
   `;
 
   wireEvents();
+  const updDlg = getUpdateDialog();
+  if (
+    state.updateDialogOpen &&
+    updDlg?.open &&
+    (updDlg.dataset.renderedLang !== state.lang ||
+      updDlg.dataset.renderedVersion !== state.update?.latest)
+  ) {
+    syncUpdateDialog();
+  }
 }
 
 function wireEvents() {
@@ -956,7 +1120,7 @@ function wireEvents() {
     render();
   });
   document.getElementById('updateBtn')?.addEventListener('click', () => {
-    void installUpdate();
+    openUpdateDialog();
   });
   document.getElementById('openBtn')?.addEventListener('click', () => {
     void browseInputFile();
@@ -992,6 +1156,7 @@ function wireEvents() {
     state.passwordPrompt = null;
     render();
     document.getElementById('openBtn')?.focus();
+    maybeAutoShowUpdateDialog();
   });
 
   const search = document.getElementById('meshSearch') as HTMLInputElement | null;
@@ -1098,6 +1263,7 @@ function wireMeshCheckboxes() {
 async function boot() {
   bindSystemThemeListeners(() => state.theme);
   void syncNativeWindowTheme(state.theme, () => state.theme);
+  wireUpdateDialog();
 
   try {
     state.caps = await invoke<Capabilities>('get_capabilities');
@@ -1117,6 +1283,7 @@ async function boot() {
       if (u.available) {
         state.update = u;
         render();
+        maybeAutoShowUpdateDialog();
       }
     })
     .catch((err) => console.debug('check_update skipped:', err));
