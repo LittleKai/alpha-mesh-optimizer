@@ -1,6 +1,6 @@
 # PROJECT SUMMARY — ALPHA Mesh Optimizer
 
-**Last Updated:** 2026-12-14 · **Session:** 10 · **Setup baseline:** 2026-11-27 · **applied:** 2026-11-28 · **mode:** upgrade
+**Last Updated:** 2026-12-16 · **Session:** 11 · **Setup baseline:** 2026-11-27 · **applied:** 2026-11-28 · **mode:** upgrade
 
 > File này phản ánh **trạng thái hiện tại**. Không dùng làm changelog hay bug-fix log — lỗi im lặng ghi vào `.claude/IMPORTANT_FIXED_BUGS.md`; lỗi vặt không ghi đâu cả.
 
@@ -19,37 +19,38 @@
 
 | Hạng mục | Trạng thái | File liên quan | Ghi chú |
 |---|---|---|---|
-| Core Ingest (GLB/glTF/FBX/OBJ/.ledstudio) | ✅ | `crates/mesh-opt-core/src/{ingest/*,ledstudio.rs}` | `EXT_meshopt_compression`, `ufbx` streaming + `memory_limit_bytes`, `.ledstudio` (`plain`/`gzip`/`LUMIPAK1`/`LUMIENC1`), reject `.skp`/`.dae` |
-| Analyze & LED Protection | ✅ | `crates/mesh-opt-core/src/{analyze,ledstudio}.rs` | `is_led_display_surface` tách mặt LED khỏi phụ kiện `LED_*`, khớp ngưỡng Web `250k/250/30MB/96MiB` |
-| Weld, Simplify & Meshopt Encode | ✅ | `crates/mesh-opt-core/src/{weld,merge,meshopt_facade,pipeline,ledstudio}.rs` | Local-space `fit_web_budget` (`Permissive`/bounds guard) + selective merge `--preserve-instances` (`schema: 2`), encode v0/v1 |
-| WebP/Universal Textures & GLB/.ledstudio Writer | ✅ | `crates/mesh-opt-core/src/{texture,glb_writer,pipeline,ledstudio}.rs` | `ExportCompatMode` (`auto`/`universal` Pure glTF 2.0 + JPEG/PNG · `meshopt` + WebP), dấu `alphaMeshOptimizer`, cap `64/256 MiB` |
-| Offline Video Compression | ✅ | `crates/mesh-opt-core/src/video/*`, `ledstudio.rs`, `scripts/stage-ffmpeg-*` | Bundled LGPL FFmpeg+FFprobe (Win BtbN shared + macOS Universal 7.1.1+OpenH264), H.264/VP9 + `alphaVideoOptimizer/1`, rescale `screens[].crop` |
-| CLI & Tauri Desktop UI | ✅ | `crates/mesh-opt-cli/src/main.rs`, `src-tauri/src/lib.rs`, `src/{main,theme}.ts` | VI/EN, theme, AES-256 `.ledstudio`, `--compat`, `--preserve-instances`, `--optimize-{characters,videos}`, `video-*`, `CancelToken` |
-| Build & Release B2 + CI | ✅ | `.github/workflows/{ci,release}.yml`, `upload-b2.ps1` | CI Win+macOS; tag `v*.*.*` build Win ZIP + macOS Universal `.dmg`/CLI, GitHub Release & B2 (keep 3) |
-| Update Checker & Self-update | ✅ | `src-tauri/src/{updater.rs,update.ps1,lib.rs}` | `check_update` (`powershell`/`curl`); `install_update` tự cập nhật `sha256` (Win) / mở trang tải (macOS) |
+| Core Ingest (GLB/glTF/FBX/OBJ/.ledstudio) | ✅ | `crates/mesh-opt-core/src/{ingest/*,ledstudio.rs}` | `EXT_meshopt_compression`, `ufbx` + `memory_limit_bytes`, `.ledstudio` (`gzip`/`LUMIPAK1`/`LUMIENC1`), reject `.skp`/`.dae` |
+| Analyze & LED Protection | ✅ | `crates/mesh-opt-core/src/{analyze,ledstudio}.rs` | `is_led_display_surface` tách mặt LED khỏi phụ kiện `LED_*`, ngưỡng Web `250k/250/30MB/96MiB` |
+| Weld, Simplify & Meshopt Encode | ✅ | `crates/mesh-opt-core/src/{weld,merge,meshopt_facade,pipeline}.rs` | `fit_web_budget` (bounds guard) + merge `--preserve-instances` (`schema: 2`), encode v0/v1 |
+| WebP/Universal Textures & GLB/.ledstudio Writer | ✅ | `crates/mesh-opt-core/src/{texture,glb_writer,pipeline,ledstudio}.rs` | `ExportCompatMode` (`universal` glTF 2.0 + JPEG/PNG · `meshopt` + WebP), `alphaMeshOptimizer`, cap `64/256 MiB` |
+| Offline Video Compression | ✅ | `crates/mesh-opt-core/src/video/*`, `scripts/stage-ffmpeg-*` | Bundled LGPL FFmpeg+FFprobe (Win + macOS Universal), H.264/VP9 + `alphaVideoOptimizer/1`, rescale `screens[].crop` |
+| CLI & Tauri Desktop UI | ✅ | `crates/mesh-opt-cli/src/main.rs`, `src-tauri/src/lib.rs`, `src/{main,theme}.ts` | VI/EN, theme, AES-256 `.ledstudio`, `--compat`, `--optimize-{characters,videos}`, `video-*`, `CancelToken` |
+| Local Bridge & Protocol | ✅ | `crates/mesh-opt-core/src/{bridge,protocol,types}.rs` | `127.0.0.1:47821` HTTP/SSE, `JobSlot`, CLI `serve`, GUI toggle, HKCU `alpha-mesh-opt://serve` |
+| Build & Release B2 + CI | ✅ | `.github/workflows/{ci,release}.yml`, `upload-b2.ps1` | CI Win+macOS; tag `v*.*.*` ⇒ Win ZIP + macOS `.dmg`/CLI, GitHub Release & B2 (keep 3) |
+| Update Checker & Self-update | ✅ | `src-tauri/src/{updater.rs,update.ps1}` | `check_update`; `install_update` tự cập nhật `sha256` (Win) / mở trang tải (macOS) |
 
 ## 3. Giả định đang giữ
 
 | Giả định | Giá trị | Suy ra từ đâu |
 |---|---|---|
-| Giới hạn RAM WebView & ufbx | `memLimitMb = 2048` mặc định | `src/main.ts` & `src-tauri/src/lib.rs` |
-| Giới hạn Meshopt WebGL2 Importer | `64 MiB` / bufferView · `256 MiB` / GLB · cảnh báo `> 1.5M` tris | `glb_writer.rs` & LumiStage Web Importer |
+| Giới hạn RAM WebView & ufbx | `memLimitMb = 2048` mặc định | `src/main.ts`, `src-tauri/src/lib.rs` |
+| Giới hạn Meshopt WebGL2 Importer | `64 MiB` / bufferView · `256 MiB` / GLB · cảnh báo `> 1.5M` tris | `glb_writer.rs` & LumiStage Importer |
 | Nén Texture mặc định | `max_tex = 2048px`, `webp_quality = 0.80` | `crates/mesh-opt-cli/src/main.rs` & `src/main.ts` |
-| SketchUp `.skp` | Từ chối trực tiếp, yêu cầu export `.glb`/`.fbx` | `analyze.rs::rejects_skp_with_guided_error` |
+| SketchUp `.skp` | Từ chối, yêu cầu export `.glb`/`.fbx` | `analyze.rs::rejects_skp_with_guided_error` |
 | Kênh phát hành mặc định | Backblaze B2 `alpha-studio/mesh-optimizer-app/` | `.agents/skills/build-and-release/SKILL.md` |
-| Mạng của app | Chỉ updater (Rust) GET prefix B2 ghim sẵn, kiểm toàn vẹn `sha256` (chưa ký số); webview `connect-src 'none'` | `updater.rs::pick_update` |
+| Mạng của app | Updater GET B2 ghim sẵn (`sha256`); Bridge chỉ `127.0.0.1` (`Host`+`Origin` allowlist, DTO cấm `ffmpegDir`); webview `connect-src 'none'` | `updater.rs`, `bridge.rs::handle_request` |
 
 ## 4. Cấu trúc file
 
 ```text
 Cargo.toml · package.json · vite.config.ts    Workspace Rust, Vite TS UI
-crates/mesh-opt-core/src/                     Core Rust: ingest, ledstudio, analyze, weld, simplify, texture, glb_writer, pipeline, video/*
+crates/mesh-opt-core/src/                     Core Rust: ingest, ledstudio, analyze, weld, simplify, texture, glb_writer, pipeline, video/*, bridge, protocol
 crates/mesh-opt-core/vendor/ufbx/             C ufbx + ufbx_bridge.{h,c}
-crates/mesh-opt-cli/src/main.rs               Headless CLI (analyze, optimize)
+crates/mesh-opt-cli/src/main.rs               Headless CLI (analyze, optimize, video-*, serve)
 src-tauri/                                    Tauri v2 shell, commands IPC, icons, capabilities
 src/                                          Frontend Vite/TS song ngữ (main.ts, i18n.ts, styles.css)
-scripts/verify-led-studio-roundtrip.mjs       Kiểm tra roundtrip CLI <-> LumiStage decoder
-.agents/skills/build-and-release/             Skill & scripts PowerShell đóng gói / phát hành B2
+scripts/verify-led-studio-roundtrip.mjs       Roundtrip CLI <-> LumiStage decoder
+.agents/skills/build-and-release/             Skill & scripts đóng gói / phát hành B2
 .claude/{IMPORTANT_FIXED_BUGS,SMOKE_TEST_CHECKLIST}.md  Bẫy im lặng & checklist kiểm tay
 ```
 
@@ -68,9 +69,9 @@ flowchart LR
 
 | Sau khi đổi / ghi ở | Phải invalidate | Cơ chế | Quên thì bị |
 |---|---|---|---|
-| `Cargo.toml` / `package.json` / `tauri.conf.json` | Phiên bản giữa 3 file & B2 `version.json` | Tự động qua `build.ps1` + `upload-b2.ps1` (`thủ công` nếu sửa tay) | Lệch version giữa GUI, CLI và link tải web |
+| `Cargo.toml` / `package.json` / `tauri.conf.json` | Phiên bản giữa 3 file & B2 `version.json` | Tự động qua `build.ps1` + `upload-b2.ps1` | Lệch version GUI/CLI/link tải |
 | `crates/mesh-opt-core/` encoder hoặc GLB layout | Bản giải mã của LumiStage | **Thủ công** chạy `scripts/verify-led-studio-roundtrip.mjs` | LumiStage fail import dù `cargo test` xanh |
-| `.agents/skills/` hoặc worktree mới trên Windows | `.claude/skills` junction (gitignored) | **Thủ công** chạy `cmd /c mklink /J .claude\skills .agents\skills` | Claude Code trên worktree mới thiếu skill cục bộ |
+| `.agents/skills/` hoặc worktree mới trên Windows | `.claude/skills` junction (gitignored) | **Thủ công** `cmd /c mklink /J .claude\skills .agents\skills` | Worktree mới thiếu skill cục bộ |
 
 ## 6. Phụ thuộc & tài nguyên ngoài
 

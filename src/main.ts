@@ -31,12 +31,30 @@ interface FfmpegStatus {
   hwAccel: HwAccelStatus;
 }
 
+interface ActiveJobInfo {
+  id: string;
+  owner: 'gui' | 'bridge';
+  kind: string;
+  filename: string;
+}
+
+interface BridgeStatusSnapshot {
+  running: boolean;
+  port: number;
+  activeJob: ActiveJobInfo | null;
+  completedJobs: number;
+  protocolSupported: boolean;
+  protocolRegistered: boolean;
+  ffmpegAvailable: boolean;
+}
+
 interface Capabilities {
   version: string;
   supportedExtensions: string[];
   supportedVideoExtensions?: string[];
   cpuThreads: number;
   initialFile: string | null;
+  startedByBridgeUrl?: boolean;
 }
 
 interface VideoMediaInfo {
@@ -198,6 +216,23 @@ interface UpdateInfo {
 }
 
 const LANG_STORAGE_KEY = 'alpha-mesh-opt:lang';
+const BRIDGE_PREF_STORAGE_KEY = 'alpha-mesh-opt:web-bridge-enabled';
+
+function loadBridgePreference(): boolean {
+  try {
+    return localStorage.getItem(BRIDGE_PREF_STORAGE_KEY) === '1';
+  } catch {
+    return false;
+  }
+}
+
+function saveBridgePreference(enabled: boolean): void {
+  try {
+    localStorage.setItem(BRIDGE_PREF_STORAGE_KEY, enabled ? '1' : '0');
+  } catch {
+    // Ignore storage restriction.
+  }
+}
 
 function loadLangPreference(): Lang {
   try {
@@ -262,6 +297,8 @@ const state = {
   lang: initialLang as Lang,
   theme: initialTheme as ThemePreference,
   caps: null as Capabilities | null,
+  bridge: null as BridgeStatusSnapshot | null,
+  bridgeBusy: false,
   ffmpeg: null as FfmpegStatus | null,
   ffmpegChecked: false,
   inputPath: '',
@@ -1195,6 +1232,29 @@ function render() {
                   )}</span></button>`
                 : ''
             }
+            <button
+              id="webBridgeBtn"
+              type="button"
+              class="btn small bridge-pill tabular${state.bridge?.running ? ' is-on' : ''}"
+              ${state.bridgeBusy ? 'disabled' : ''}
+              title="${esc(
+                state.bridge?.running
+                  ? t(
+                      L,
+                      `Local Web Bridge đang bật trên 127.0.0.1:${state.bridge.port} cho ALPHA LED Studio Web. Bấm để tắt.`,
+                      `Local Web Bridge is active on 127.0.0.1:${state.bridge.port} for ALPHA LED Studio Web. Click to stop.`
+                    )
+                  : t(
+                      L,
+                      'Bật Local Web Bridge (127.0.0.1:47821) để ALPHA LED Studio Web tự động giảm mesh & nén video.',
+                      'Enable Local Web Bridge (127.0.0.1:47821) so ALPHA LED Studio Web can auto-optimize meshes & videos.'
+                    )
+              )}"
+            ><span class="bridge-dot" aria-hidden="true"></span><span>${esc(
+              state.bridge?.running
+                ? t(L, `Web Bridge :${state.bridge.port}`, `Web Bridge :${state.bridge.port}`)
+                : t(L, 'Web Bridge: Tắt', 'Web Bridge: Off')
+            )}</span></button>
             <span class="status-pill tabular"><span class="status-dot" aria-hidden="true"></span>${esc(t(L, `Offline · ${state.caps?.cpuThreads ?? '-'} luồng`, `Offline · ${state.caps?.cpuThreads ?? '-'} threads`))}</span>
             ${renderThemeSwitcherHtml(L)}
             <button id="langToggle" type="button" class="btn small lang-btn" title="${esc(t(L, 'Chuyển sang tiếng Anh', 'Switch to Vietnamese'))}">${
@@ -1207,6 +1267,21 @@ function render() {
         <p class="brand-subtitle">${esc(t(L, 'Tối ưu sân khấu 3D cỡ lớn (80 MB – 2+ GB) & Video LED · Xuất GLB Meshopt / .LEDSTUDIO / MP4 WebGL2', 'Optimize large 3D stages (80 MB – 2+ GB) & LED Videos · Export Meshopt GLB / .LEDSTUDIO / WebGL2 MP4'))}</p>
       </div>
     </header>
+    ${
+      state.bridge?.activeJob?.owner === 'bridge'
+        ? `<section class="bridge-activity-bar" role="status" aria-live="polite">
+            <span class="bridge-dot is-pulse" aria-hidden="true"></span>
+            <span>${esc(
+              t(
+                L,
+                `Web Bridge đang xử lý (${state.bridge.activeJob.kind}): ${state.bridge.activeJob.filename}`,
+                `Web Bridge optimizing (${state.bridge.activeJob.kind}): ${state.bridge.activeJob.filename}`
+              )
+            )}</span>
+            <button id="cancelBridgeJobBtn" type="button" class="btn small">${esc(t(L, 'Hủy job Web', 'Cancel Web Job'))}</button>
+          </section>`
+        : ''
+    }
 
     ${renderDropzoneHtml(L, a, v)}
 
@@ -1643,6 +1718,12 @@ function wireEvents() {
   document.getElementById('updateBtn')?.addEventListener('click', () => {
     openUpdateDialog();
   });
+  document.getElementById('webBridgeBtn')?.addEventListener('click', () => {
+    void toggleWebBridge();
+  });
+  document.getElementById('cancelBridgeJobBtn')?.addEventListener('click', () => {
+    void invoke<boolean>('cancel_bridge_job').then(() => refreshBridgeStatus());
+  });
   document.getElementById('openBtn')?.addEventListener('click', () => {
     void browseInputFile();
   });
@@ -1846,6 +1927,46 @@ function wireMeshCheckboxes() {
   });
 }
 
+async function refreshBridgeStatus(silent = true): Promise<void> {
+  try {
+    const next = await invoke<BridgeStatusSnapshot>('get_bridge_status');
+    const changed =
+      !state.bridge ||
+      state.bridge.running !== next.running ||
+      state.bridge.port !== next.port ||
+      state.bridge.activeJob?.id !== next.activeJob?.id;
+    state.bridge = next;
+    if (changed && !state.busy && !state.passwordPrompt) {
+      const active = document.activeElement as HTMLInputElement | null;
+      if (active?.id !== 'meshSearch') {
+        render();
+      }
+    }
+  } catch (err) {
+    if (!silent) console.debug('get_bridge_status skipped:', err);
+  }
+}
+
+async function toggleWebBridge(): Promise<void> {
+  if (state.bridgeBusy) return;
+  state.bridgeBusy = true;
+  render();
+  try {
+    if (state.bridge?.running) {
+      state.bridge = await invoke<BridgeStatusSnapshot>('stop_web_bridge');
+      saveBridgePreference(false);
+    } else {
+      state.bridge = await invoke<BridgeStatusSnapshot>('start_web_bridge', { port: null });
+      saveBridgePreference(true);
+    }
+  } catch (err) {
+    state.errorMsg = String(err);
+  } finally {
+    state.bridgeBusy = false;
+    render();
+  }
+}
+
 async function boot() {
   bindSystemThemeListeners(() => state.theme);
   void syncNativeWindowTheme(state.theme, () => state.theme);
@@ -1888,6 +2009,24 @@ async function boot() {
       }
     }
   };
+
+  // Sync Web Bridge status (auto-start only if user opted in previously or woken via alpha-mesh-opt://serve)
+  invoke<BridgeStatusSnapshot>('get_bridge_status')
+    .then(async (bs) => {
+      state.bridge = bs;
+      if (!bs.running && (loadBridgePreference() || state.caps?.startedByBridgeUrl)) {
+        try {
+          state.bridge = await invoke<BridgeStatusSnapshot>('start_web_bridge', { port: null });
+        } catch (err) {
+          console.debug('start_web_bridge auto-start skipped:', err);
+        }
+      }
+      render();
+    })
+    .catch((err) => console.debug('get_bridge_status skipped:', err));
+  window.setInterval(() => {
+    void refreshBridgeStatus(true);
+  }, 1800);
 
   // Probe FFmpeg & HW encoders asynchronously after first paint so startup UI is instant.
   invoke<FfmpegStatus>('get_ffmpeg_status')

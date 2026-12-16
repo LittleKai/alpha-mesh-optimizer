@@ -4,6 +4,18 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+default = []
+bridge = [
+  "dep:tokio",
+  "dep:hyper",
+  "dep:hyper-util",
+  "dep:http",
+  "dep:http-body-util",
+  "dep:bytes",
+  "dep:uuid",
+]
+
 [dependencies]
 gltf = { version = "1.4", default-features = false, features = ["names", "extensions", "extras"] }
 gltf-json = { version = "1.4", features = ["extensions", "extras", "names"] }
@@ -20,6 +32,19 @@ flate2 = "1.1"
 aes-gcm = { version = "0.10", features = ["getrandom"] }
 pbkdf2 = { version = "0.12", default-features = false, features = ["hmac"] }
 sha2 = "0.10"
+tokio = { version = "1", features = ["rt-multi-thread", "net", "fs", "io-util", "sync", "time"], optional = true }
+hyper = { version = "1", features = ["http1", "server"], optional = true }
+hyper-util = { version = "0.1", features = ["tokio"], optional = true }
+http = { version = "1", optional = true }
+http-body-util = { version = "0.1", optional = true }
+bytes = { version = "1", optional = true }
+uuid = { version = "1", features = ["v4"], optional = true }
+
+[target.'cfg(windows)'.dependencies]
+winreg = "0.56"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 [build-dependencies]
 cc = "1.2"

@@ -1,6 +1,10 @@
 use clap::{Parser, Subcommand, ValueEnum};
+use mesh_opt_core::bridge::{serve as serve_bridge, BridgeConfig, DEFAULT_BRIDGE_PORT};
 use mesh_opt_core::pipeline::{analyze_file_with_password, optimize_file};
-use mesh_opt_core::types::{CancelToken, ExportCompatMode, JobConfig};
+use mesh_opt_core::protocol::{
+    register_protocol_handler, unregister_protocol_handler, PROTOCOL_SCHEME,
+};
+use mesh_opt_core::types::{CancelToken, ExportCompatMode, JobConfig, JobSlot};
 use mesh_opt_core::video::{
     analyze_video_file, optimize_video_file, VideoCodec, VideoJobConfig,
 };
@@ -138,6 +142,32 @@ enum Commands {
         no_hw_accel: bool,
         #[arg(long)]
         ffmpeg_dir: Option<String>,
+    },
+    /// Run local loopback HTTP/SSE Bridge (127.0.0.1) for ALPHA LED Studio Web integration
+    Serve {
+        #[arg(long, default_value_t = DEFAULT_BRIDGE_PORT)]
+        port: u16,
+        /// Optional shared secret required in X-Alpha-Opt-Token (mandatory with --allow-null-origin)
+        #[arg(long)]
+        token: Option<String>,
+        /// Dev-only: allow Origin: null (file://) when paired with an explicit --token
+        #[arg(long, default_value_t = false)]
+        allow_null_origin: bool,
+        /// Additional exact origins allowed to call the bridge (e.g. preview deployments)
+        #[arg(long = "allow-origin")]
+        allow_origins: Vec<String>,
+        #[arg(long, default_value_t = 2048)]
+        mem_limit_mb: usize,
+        #[arg(long)]
+        ffmpeg_dir: Option<String>,
+    },
+    /// Register or unregister the alpha-mesh-opt:// OS URL protocol (Windows HKCU, no Admin needed)
+    RegisterProtocol {
+        /// Path to alpha-mesh-optimizer.exe (defaults to sibling executable next to mesh-opt-cli)
+        #[arg(long)]
+        exe: Option<PathBuf>,
+        #[arg(long, default_value_t = false)]
+        unregister: bool,
     },
 }
 
@@ -285,6 +315,100 @@ fn main() -> ExitCode {
                 Err(err) => {
                     eprintln!("Error: {err}");
                     ExitCode::FAILURE
+                }
+            }
+        }
+        Commands::Serve {
+            port,
+            token,
+            allow_null_origin,
+            allow_origins,
+            mem_limit_mb,
+            ffmpeg_dir,
+        } => {
+            let bridge_cfg = BridgeConfig {
+                port,
+                token: token.filter(|s| !s.trim().is_empty()),
+                allow_null_origin,
+                extra_origins: allow_origins,
+                default_mem_limit_mb: mem_limit_mb,
+                ffmpeg_dir,
+                ..Default::default()
+            };
+            if let Err(err) = bridge_cfg.validate() {
+                eprintln!("Error: {err}");
+                return ExitCode::FAILURE;
+            }
+            let rt = match tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+            {
+                Ok(rt) => rt,
+                Err(err) => {
+                    eprintln!("Error initializing async runtime: {err}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let res = rt.block_on(async move {
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                tokio::spawn(async move {
+                    if tokio::signal::ctrl_c().await.is_ok() {
+                        let _ = tx.send(());
+                    }
+                });
+                eprintln!(
+                    "ALPHA Mesh Optimizer Local Bridge listening on http://127.0.0.1:{} (token: {}, press Ctrl+C to stop)",
+                    bridge_cfg.port,
+                    if bridge_cfg.token.is_some() { "enabled" } else { "off" }
+                );
+                serve_bridge(bridge_cfg, JobSlot::new(), rx).await
+            });
+            // serve() cancelled the bridge job on stop; bound the wait for its blocking worker.
+            rt.shutdown_timeout(std::time::Duration::from_secs(10));
+            match res {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(err) => {
+                    eprintln!("Error: {err}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        Commands::RegisterProtocol { exe, unregister } => {
+            if unregister {
+                match unregister_protocol_handler() {
+                    Ok(()) => {
+                        println!(
+                            "{}",
+                            serde_json::json!({ "ok": true, "scheme": PROTOCOL_SCHEME, "registered": false })
+                        );
+                        ExitCode::SUCCESS
+                    }
+                    Err(err) => {
+                        eprintln!("Error: {err}");
+                        ExitCode::FAILURE
+                    }
+                }
+            } else {
+                // Only the GUI handles `--bridge-url`; never fall back to registering this CLI.
+                let target_exe = exe.or_else(|| {
+                    std::env::current_exe()
+                        .ok()
+                        .map(|cur| cur.with_file_name("alpha-mesh-optimizer.exe"))
+                        .filter(|sibling| sibling.is_file())
+                });
+                let Some(path) = target_exe else {
+                    eprintln!("Error: alpha-mesh-optimizer.exe not found next to mesh-opt-cli; pass --exe <path to GUI>.");
+                    return ExitCode::FAILURE;
+                };
+                match register_protocol_handler(&path) {
+                    Ok(status) => {
+                        println!("{}", serde_json::to_string_pretty(&status).unwrap());
+                        ExitCode::SUCCESS
+                    }
+                    Err(err) => {
+                        eprintln!("Error: {err}");
+                        ExitCode::FAILURE
+                    }
                 }
             }
         }

@@ -1,6 +1,14 @@
+use mesh_opt_core::bridge::{
+    is_bridge_alive_sync, spawn_bridge, BridgeConfig, BridgeHandle, BridgeStatusSnapshot,
+    DEFAULT_BRIDGE_PORT,
+};
 use mesh_opt_core::pipeline::{analyze_file_with_password, optimize_file};
+use mesh_opt_core::protocol::{
+    get_protocol_status, parse_bridge_url, read_running_gui_pid, register_protocol_handler,
+    remove_gui_pid, request_gui_bridge_wake, take_gui_bridge_wake, write_gui_pid, ProtocolStatus,
+};
 use mesh_opt_core::types::{
-    AnalysisReport, CancelToken, JobConfig, OptimizationReport, ProgressEvent,
+    AnalysisReport, JobConfig, JobOwner, JobSlot, OptimizationReport, ProgressEvent,
 };
 use mesh_opt_core::video::{
     analyze_video_file, detect_ffmpeg, optimize_video_file, FfmpegStatus, VideoAnalysisReport,
@@ -9,28 +17,18 @@ use mesh_opt_core::video::{
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
 use tauri::ipc::Channel;
-use tauri::State;
+use tauri::{Manager, State};
 
 mod updater;
 
 pub struct AppState {
-    pub active_cancel: Arc<Mutex<Option<Arc<AtomicBool>>>>,
+    pub job_slot: JobSlot,
+    pub bridge_handle: Arc<Mutex<Option<BridgeHandle>>>,
     pub initial_file: Option<String>,
-}
-
-struct ActiveJobGuard {
-    slot: Arc<Mutex<Option<Arc<AtomicBool>>>>,
-}
-
-impl Drop for ActiveJobGuard {
-    fn drop(&mut self) {
-        if let Ok(mut guard) = self.slot.lock() {
-            *guard = None;
-        }
-    }
+    pub started_by_bridge_url: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -41,6 +39,7 @@ pub struct Capabilities {
     pub supported_video_extensions: Vec<&'static str>,
     pub cpu_threads: usize,
     pub initial_file: Option<String>,
+    pub started_by_bridge_url: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -143,23 +142,80 @@ fn default_true_ipc() -> bool {
     true
 }
 
-fn acquire_job_slot(
-    slot: &Arc<Mutex<Option<Arc<AtomicBool>>>>,
-) -> Result<(CancelToken, ActiveJobGuard), String> {
-    let mut guard = slot
-        .lock()
-        .map_err(|_| "Internal job lock poisoned.".to_string())?;
-    if guard.is_some() {
-        return Err("Another analysis or optimization job is already running.".to_string());
+fn acquire_gui_slot(
+    slot: &JobSlot,
+    kind: &str,
+    filename: &str,
+) -> Result<(mesh_opt_core::types::CancelToken, mesh_opt_core::types::ActiveJobGuard), String> {
+    let job_id = format!("gui-{}", std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0));
+    slot.acquire(job_id, JobOwner::Gui, kind, filename)
+        .map_err(|existing| match existing {
+            Some(info) if info.owner == JobOwner::Bridge => format!(
+                "Web Bridge is currently optimizing '{}' ({}). Wait or cancel it first.",
+                info.filename, info.kind
+            ),
+            _ => "Another analysis or optimization job is already running.".to_string(),
+        })
+}
+
+fn current_exe_opt() -> Option<PathBuf> {
+    std::env::current_exe().ok()
+}
+
+fn build_bridge_status(
+    bridge_handle: &Arc<Mutex<Option<BridgeHandle>>>,
+    slot: &JobSlot,
+) -> BridgeStatusSnapshot {
+    let exe = current_exe_opt();
+    if let Ok(guard) = bridge_handle.lock() {
+        if let Some(handle) = guard.as_ref() {
+            return handle.status(exe.as_deref());
+        }
     }
-    let cancel = CancelToken::new();
-    *guard = Some(cancel.arc());
-    Ok((
-        cancel,
-        ActiveJobGuard {
-            slot: Arc::clone(slot),
-        },
-    ))
+    let proto = get_protocol_status(exe.as_deref());
+    // Cached: detect_ffmpeg skips its own cache when ALPHA_FFMPEG_DIR is set, and this runs per 1.8 s poll.
+    static FFMPEG_AVAILABLE: OnceLock<bool> = OnceLock::new();
+    let ffmpeg_available =
+        *FFMPEG_AVAILABLE.get_or_init(|| detect_ffmpeg(None).ffmpeg_path.is_some());
+    BridgeStatusSnapshot {
+        running: false,
+        port: DEFAULT_BRIDGE_PORT,
+        active_job: slot.snapshot(),
+        completed_jobs: 0,
+        protocol_supported: proto.supported,
+        protocol_registered: proto.registered,
+        ffmpeg_available,
+    }
+}
+
+async fn start_bridge_internal(
+    bridge_handle: &Arc<Mutex<Option<BridgeHandle>>>,
+    slot: &JobSlot,
+    port: Option<u16>,
+) -> Result<BridgeStatusSnapshot, String> {
+    let exe = current_exe_opt();
+    if let Ok(guard) = bridge_handle.lock() {
+        if let Some(existing) = guard.as_ref() {
+            return Ok(existing.status(exe.as_deref()));
+        }
+    }
+    let cfg = BridgeConfig {
+        port: port.unwrap_or(DEFAULT_BRIDGE_PORT),
+        ..Default::default()
+    };
+    let handle = spawn_bridge(cfg, slot.clone())
+        .await
+        .map_err(|e| e.to_string())?;
+    let status = handle.status(exe.as_deref());
+    if let Ok(mut guard) = bridge_handle.lock() {
+        if guard.is_none() {
+            *guard = Some(handle);
+        }
+    }
+    Ok(status)
 }
 
 #[tauri::command]
@@ -173,7 +229,46 @@ fn get_capabilities(state: State<'_, AppState>) -> Capabilities {
         supported_video_extensions: vec![".mp4", ".mov", ".webm", ".mkv", ".m4v", ".avi"],
         cpu_threads,
         initial_file: state.initial_file.clone(),
+        started_by_bridge_url: state.started_by_bridge_url,
     }
+}
+
+#[tauri::command]
+async fn get_bridge_status(state: State<'_, AppState>) -> Result<BridgeStatusSnapshot, String> {
+    let handle = Arc::clone(&state.bridge_handle);
+    let slot = state.job_slot.clone();
+    tauri::async_runtime::spawn_blocking(move || build_bridge_status(&handle, &slot))
+        .await
+        .map_err(|e| format!("Bridge status task panicked: {e}"))
+}
+
+#[tauri::command]
+async fn start_web_bridge(
+    port: Option<u16>,
+    state: State<'_, AppState>,
+) -> Result<BridgeStatusSnapshot, String> {
+    start_bridge_internal(&state.bridge_handle, &state.job_slot, port).await
+}
+
+#[tauri::command]
+fn stop_web_bridge(state: State<'_, AppState>) -> Result<BridgeStatusSnapshot, String> {
+    if let Ok(mut guard) = state.bridge_handle.lock() {
+        if let Some(handle) = guard.take() {
+            handle.stop();
+        }
+    }
+    Ok(build_bridge_status(&state.bridge_handle, &state.job_slot))
+}
+
+#[tauri::command]
+fn cancel_bridge_job(state: State<'_, AppState>) -> bool {
+    state.job_slot.cancel_by_owner(JobOwner::Bridge)
+}
+
+#[tauri::command]
+fn register_bridge_protocol() -> Result<ProtocolStatus, String> {
+    let exe = current_exe_opt().ok_or_else(|| "Unable to resolve executable path.".to_string())?;
+    register_protocol_handler(&exe).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -190,17 +285,20 @@ async fn analyze_stage(
     password: Option<String>,
     state: State<'_, AppState>,
 ) -> Result<AnalysisReport, String> {
-    let (cancel, _job_guard) = acquire_job_slot(&state.active_cancel)?;
+    let fname = PathBuf::from(&path)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("stage")
+        .to_string();
+    let (cancel, _job_guard) = acquire_gui_slot(&state.job_slot, "analyze", &fname)?;
     let mem_bytes = mem_limit_mb.unwrap_or(2048).saturating_mul(1024 * 1024);
 
-    let res = tauri::async_runtime::spawn_blocking(move || {
+    tauri::async_runtime::spawn_blocking(move || {
         analyze_file_with_password(&PathBuf::from(path), mem_bytes, password.as_deref(), &cancel)
             .map_err(|e| e.to_string())
     })
     .await
-    .map_err(|e| format!("Worker task panicked: {e}"))?;
-
-    res
+    .map_err(|e| format!("Worker task panicked: {e}"))?
 }
 
 #[tauri::command]
@@ -209,7 +307,12 @@ async fn optimize_stage(
     on_progress: Channel<ProgressEvent>,
     state: State<'_, AppState>,
 ) -> Result<OptimizationReport, String> {
-    let (cancel, _job_guard) = acquire_job_slot(&state.active_cancel)?;
+    let fname = PathBuf::from(&req.input_path)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("stage")
+        .to_string();
+    let (cancel, _job_guard) = acquire_gui_slot(&state.job_slot, "mesh", &fname)?;
     let mem_bytes = req
         .memory_limit_mb
         .unwrap_or(2048)
@@ -238,16 +341,14 @@ async fn optimize_stage(
     let in_path = PathBuf::from(req.input_path);
     let out_path = PathBuf::from(req.output_path);
 
-    let res = tauri::async_runtime::spawn_blocking(move || {
+    tauri::async_runtime::spawn_blocking(move || {
         optimize_file(&in_path, &out_path, &cfg, &cancel, |ev| {
             let _ = on_progress.send(ev);
         })
         .map_err(|e| e.to_string())
     })
     .await
-    .map_err(|e| format!("Worker task panicked: {e}"))?;
-
-    res
+    .map_err(|e| format!("Worker task panicked: {e}"))?
 }
 
 #[tauri::command]
@@ -256,7 +357,12 @@ async fn analyze_video(
     ffmpeg_dir: Option<String>,
     state: State<'_, AppState>,
 ) -> Result<VideoAnalysisReport, String> {
-    let (cancel, _job_guard) = acquire_job_slot(&state.active_cancel)?;
+    let fname = PathBuf::from(&path)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("video")
+        .to_string();
+    let (cancel, _job_guard) = acquire_gui_slot(&state.job_slot, "video-analyze", &fname)?;
     tauri::async_runtime::spawn_blocking(move || {
         analyze_video_file(&PathBuf::from(path), ffmpeg_dir.as_deref(), &cancel)
             .map_err(|e| e.to_string())
@@ -271,7 +377,12 @@ async fn optimize_video(
     on_progress: Channel<ProgressEvent>,
     state: State<'_, AppState>,
 ) -> Result<VideoOptimizationReport, String> {
-    let (cancel, _job_guard) = acquire_job_slot(&state.active_cancel)?;
+    let fname = PathBuf::from(&req.input_path)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("video")
+        .to_string();
+    let (cancel, _job_guard) = acquire_gui_slot(&state.job_slot, "video", &fname)?;
     let in_path = PathBuf::from(req.input_path);
     let out_path = PathBuf::from(req.output_path);
     let cfg = VideoJobConfig {
@@ -297,13 +408,7 @@ async fn optimize_video(
 
 #[tauri::command]
 fn cancel_optimization(state: State<'_, AppState>) -> bool {
-    if let Ok(guard) = state.active_cancel.lock() {
-        if let Some(flag) = guard.as_ref() {
-            flag.store(true, Ordering::SeqCst);
-            return true;
-        }
-    }
-    false
+    state.job_slot.cancel_by_owner(JobOwner::Gui)
 }
 
 #[tauri::command]
@@ -317,11 +422,16 @@ async fn check_update() -> Result<updater::UpdateInfo, String> {
 async fn install_update(app: tauri::AppHandle, state: State<'_, AppState>) -> Result<(), String> {
     #[cfg(windows)]
     {
-        // Hold the job slot so no optimization starts while the update is staged.
-        let (_cancel, _job_guard) = acquire_job_slot(&state.active_cancel)?;
+        let (_cancel, _job_guard) = acquire_gui_slot(&state.job_slot, "update", "update")?;
+        if let Ok(mut guard) = state.bridge_handle.lock() {
+            if let Some(handle) = guard.take() {
+                handle.stop();
+            }
+        }
         tauri::async_runtime::spawn_blocking(updater::download_and_stage)
             .await
             .map_err(|e| format!("Worker task panicked: {e}"))??;
+        remove_gui_pid();
         app.exit(0);
         Ok(())
     }
@@ -339,22 +449,115 @@ async fn install_update(app: tauri::AppHandle, state: State<'_, AppState>) -> Re
     }
 }
 
+fn parse_startup_args() -> (Option<String>, bool) {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut initial_file = None;
+    let mut bridge_url = None;
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] == "--bridge-url" && i + 1 < args.len() {
+            bridge_url = Some(args[i + 1].clone());
+            i += 2;
+            continue;
+        }
+        if args[i].to_ascii_lowercase().starts_with("alpha-mesh-opt://") {
+            bridge_url = Some(args[i].clone());
+            i += 1;
+            continue;
+        }
+        if initial_file.is_none() && PathBuf::from(&args[i]).is_file() {
+            initial_file = Some(args[i].clone());
+        }
+        i += 1;
+    }
+    let started_by_bridge_url = bridge_url
+        .as_deref()
+        .is_some_and(|raw| parse_bridge_url(raw).is_ok());
+    (initial_file, started_by_bridge_url)
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    let initial_file = std::env::args()
-        .nth(1)
-        .filter(|p| PathBuf::from(p).is_file());
+    let (initial_file, started_by_bridge_url) = parse_startup_args();
+
+    // Prevent duplicate GUI window when woken via alpha-mesh-opt://serve
+    if started_by_bridge_url {
+        if is_bridge_alive_sync(DEFAULT_BRIDGE_PORT) {
+            return;
+        }
+        if read_running_gui_pid().is_some() && request_gui_bridge_wake().is_ok() {
+            for _ in 0..10 {
+                std::thread::sleep(Duration::from_millis(200));
+                if is_bridge_alive_sync(DEFAULT_BRIDGE_PORT) {
+                    return;
+                }
+            }
+            // Wake consumed => live GUI is still binding its bridge: don't open a second window.
+            // Still pending => stale gui.pid (crash + PID reuse): drop it and launch normally.
+            if !take_gui_bridge_wake() {
+                return;
+            }
+        }
+    }
+
+    // Best-effort refresh Windows HKCU alpha-mesh-opt:// handler path (no Admin required)
+    #[cfg(windows)]
+    if let Some(exe) = current_exe_opt() {
+        let _ = register_protocol_handler(&exe);
+    }
+
+    // A wake left over from a crashed instance must not auto-start the bridge here.
+    // Clear it before publishing our PID so a real wake aimed at us is never swallowed.
+    let _ = take_gui_bridge_wake();
+    let _ = write_gui_pid();
+    let job_slot = JobSlot::new();
+    let bridge_handle: Arc<Mutex<Option<BridgeHandle>>> = Arc::new(Mutex::new(None));
+
+    let wake_handle = Arc::clone(&bridge_handle);
+    let wake_slot = job_slot.clone();
+    let auto_start_bridge = started_by_bridge_url;
 
     let app_state = AppState {
-        active_cancel: Arc::new(Mutex::new(None)),
+        job_slot,
+        bridge_handle,
         initial_file,
+        started_by_bridge_url,
     };
 
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .manage(app_state)
+        .setup(move |_app| {
+            // Auto-start Web Bridge if woken via alpha-mesh-opt://serve
+            if auto_start_bridge {
+                let h = Arc::clone(&wake_handle);
+                let s = wake_slot.clone();
+                tauri::async_runtime::spawn(async move {
+                    let _ = start_bridge_internal(&h, &s, None).await;
+                });
+            }
+            // Lightweight watcher to wake Web Bridge in this existing instance if protocol is triggered while Bridge is OFF
+            let wh = Arc::clone(&wake_handle);
+            let ws = wake_slot.clone();
+            std::thread::spawn(move || loop {
+                std::thread::sleep(Duration::from_millis(300));
+                if take_gui_bridge_wake() {
+                    let h = Arc::clone(&wh);
+                    let s = ws.clone();
+                    tauri::async_runtime::spawn(async move {
+                        let _ = start_bridge_internal(&h, &s, None).await;
+                    });
+                }
+            });
+            Ok(())
+        })
         .invoke_handler(tauri::generate_handler![
             get_capabilities,
+            get_bridge_status,
+            start_web_bridge,
+            stop_web_bridge,
+            cancel_bridge_job,
+            register_bridge_protocol,
             get_ffmpeg_status,
             analyze_stage,
             optimize_stage,
@@ -364,6 +567,17 @@ pub fn run() {
             check_update,
             install_update
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while building tauri application")
+        .run(|app_handle, event| {
+            if let tauri::RunEvent::Exit = event {
+                let st = app_handle.state::<AppState>();
+                if let Ok(mut guard) = st.bridge_handle.lock() {
+                    if let Some(handle) = guard.take() {
+                        handle.stop();
+                    }
+                }
+                remove_gui_pid();
+            }
+        });
 }

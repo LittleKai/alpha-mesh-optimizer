@@ -1464,3 +1464,48 @@ dialog.update-dialog::backdrop {
     animation: none !important;
   }
 }
+
+
+/* Local Web Bridge topbar toggle & activity bar */
+.bridge-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  border-radius: 999px;
+}
+.bridge-pill.is-on {
+  background: var(--ok-soft);
+  color: var(--ok-text);
+  border-color: var(--ok-border);
+}
+.bridge-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  background: var(--text-muted, #8892a6);
+  display: inline-block;
+  flex-shrink: 0;
+}
+.bridge-pill.is-on .bridge-dot,
+.bridge-dot.is-pulse {
+  background: var(--ok-text, #22c55e);
+}
+.bridge-activity-bar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 12px;
+  margin-bottom: 12px;
+  border-radius: 10px;
+  background: var(--ok-soft);
+  border: 1px solid var(--ok-border);
+  color: var(--text-primary);
+  font-size: 13px;
+}
+.bridge-activity-bar > span:nth-child(2) {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}

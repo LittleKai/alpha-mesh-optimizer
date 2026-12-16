@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use thiserror::Error;
 
 pub const MAX_MESHOPT_VIEW_BYTES: usize = 67_108_864; // 64 MiB
@@ -73,6 +73,8 @@ pub enum OptError {
     LedStudio(String),
     #[error("Video optimization error: {0}")]
     Video(String),
+    #[error("Bridge error: {0}")]
+    Bridge(String),
     #[error("IO error: {0}")]
     Io(#[from] std::io::Error),
 }
@@ -111,6 +113,116 @@ impl CancelToken {
         } else {
             Ok(())
         }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum JobOwner {
+    Gui,
+    Bridge,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ActiveJobInfo {
+    pub id: String,
+    pub owner: JobOwner,
+    pub kind: String,
+    pub filename: String,
+}
+
+struct ActiveJobEntry {
+    info: ActiveJobInfo,
+    cancel: CancelToken,
+}
+
+#[derive(Clone, Default)]
+pub struct JobSlot {
+    inner: Arc<Mutex<Option<ActiveJobEntry>>>,
+}
+
+pub struct ActiveJobGuard {
+    slot: Arc<Mutex<Option<ActiveJobEntry>>>,
+    id: String,
+}
+
+impl Drop for ActiveJobGuard {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.slot.lock() {
+            if guard.as_ref().is_some_and(|e| e.info.id == self.id) {
+                *guard = None;
+            }
+        }
+    }
+}
+
+impl JobSlot {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn acquire(
+        &self,
+        id: impl Into<String>,
+        owner: JobOwner,
+        kind: impl Into<String>,
+        filename: impl Into<String>,
+    ) -> Result<(CancelToken, ActiveJobGuard), Option<ActiveJobInfo>> {
+        let mut guard = self.inner.lock().map_err(|_| None)?;
+        if let Some(existing) = guard.as_ref() {
+            return Err(Some(existing.info.clone()));
+        }
+        let job_id = id.into();
+        let cancel = CancelToken::new();
+        let info = ActiveJobInfo {
+            id: job_id.clone(),
+            owner,
+            kind: kind.into(),
+            filename: filename.into(),
+        };
+        *guard = Some(ActiveJobEntry {
+            info,
+            cancel: cancel.clone(),
+        });
+        Ok((
+            cancel,
+            ActiveJobGuard {
+                slot: Arc::clone(&self.inner),
+                id: job_id,
+            },
+        ))
+    }
+
+    pub fn cancel_by_owner(&self, owner: JobOwner) -> bool {
+        if let Ok(guard) = self.inner.lock() {
+            if let Some(entry) = guard.as_ref() {
+                if entry.info.owner == owner {
+                    entry.cancel.cancel();
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    pub fn cancel_by_id(&self, id: &str, owner: JobOwner) -> bool {
+        if let Ok(guard) = self.inner.lock() {
+            if let Some(entry) = guard.as_ref() {
+                if entry.info.id == id && entry.info.owner == owner {
+                    entry.cancel.cancel();
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    pub fn snapshot(&self) -> Option<ActiveJobInfo> {
+        self.inner
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().map(|e| e.info.clone()))
     }
 }
 
