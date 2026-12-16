@@ -4,10 +4,8 @@ use mesh_opt_core::bridge::{
 };
 use mesh_opt_core::pipeline::{analyze_file_with_password, optimize_file};
 use mesh_opt_core::protocol::{
-    get_autostart_status, get_protocol_status, parse_bridge_url, read_running_gui_pid,
-    register_protocol_handler, remove_gui_pid, request_gui_bridge_wake, request_gui_show,
-    set_autostart_enabled, take_gui_bridge_wake, take_gui_show, write_gui_pid, AutostartStatus,
-    ProtocolStatus,
+    get_autostart_status, get_protocol_status, parse_bridge_url, register_protocol_handler,
+    set_autostart_enabled, AutostartStatus, ProtocolStatus,
 };
 #[cfg(windows)]
 use mesh_opt_core::protocol::register_protocol_handler_auto;
@@ -22,7 +20,6 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Duration;
 use tauri::ipc::Channel;
 use tauri::menu::{CheckMenuItem, CheckMenuItemBuilder, MenuBuilder, MenuItemBuilder};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
@@ -33,11 +30,40 @@ const LED_STUDIO_WEB_BRIDGE_URL: &str =
 
 mod updater;
 
+#[derive(Debug, Default)]
+struct PendingOpenFile {
+    frontend_ready: bool,
+    path: Option<String>,
+}
+
+impl PendingOpenFile {
+    fn new(initial_file: Option<String>) -> Self {
+        Self {
+            frontend_ready: false,
+            path: initial_file,
+        }
+    }
+
+    fn queue_or_emit(&mut self, path: String) -> Option<String> {
+        if self.frontend_ready {
+            Some(path)
+        } else {
+            self.path = Some(path);
+            None
+        }
+    }
+
+    fn mark_ready_and_take(&mut self) -> Option<String> {
+        self.frontend_ready = true;
+        self.path.take()
+    }
+}
+
 pub struct AppState {
     pub job_slot: JobSlot,
     pub bridge_handle: Arc<Mutex<Option<BridgeHandle>>>,
     pub autostart_menu: Mutex<Option<CheckMenuItem<tauri::Wry>>>,
-    pub initial_file: Option<String>,
+    pending_open_file: Mutex<PendingOpenFile>,
     pub started_by_bridge_url: bool,
 }
 
@@ -233,12 +259,17 @@ fn get_capabilities(state: State<'_, AppState>) -> Capabilities {
     let cpu_threads = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(4);
+    let initial_file = state
+        .pending_open_file
+        .lock()
+        .ok()
+        .and_then(|mut pending| pending.mark_ready_and_take());
     Capabilities {
         version: mesh_opt_core::core_version(),
         supported_extensions: vec![".glb", ".gltf", ".fbx", ".obj", ".ledstudio"],
         supported_video_extensions: vec![".mp4", ".mov", ".webm", ".mkv", ".m4v", ".avi", ".m2ts"],
         cpu_threads,
-        initial_file: state.initial_file.clone(),
+        initial_file,
         started_by_bridge_url: state.started_by_bridge_url,
     }
 }
@@ -385,8 +416,10 @@ fn open_led_studio_web() -> Result<(), String> {
 
 fn show_main_window(app: &tauri::AppHandle) {
     if let Some(win) = app.get_webview_window("main") {
-        let _ = win.unminimize();
         let _ = win.show();
+        if win.is_minimized().unwrap_or(false) {
+            let _ = win.unminimize();
+        }
         let _ = win.set_focus();
     }
 }
@@ -551,7 +584,7 @@ async fn install_update(app: tauri::AppHandle, state: State<'_, AppState>) -> Re
         tauri::async_runtime::spawn_blocking(updater::download_and_stage)
             .await
             .map_err(|e| format!("Worker task panicked: {e}"))??;
-        remove_gui_pid();
+        // Let app.exit(0) -> cleanup_before_exit() drop the single-instance lock on the main thread.
         app.exit(0);
         Ok(())
     }
@@ -569,8 +602,20 @@ async fn install_update(app: tauri::AppHandle, state: State<'_, AppState>) -> Re
     }
 }
 
-fn parse_startup_args() -> (Option<String>, bool, bool) {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct LaunchArgs {
+    initial_file: Option<String>,
+    started_by_bridge_url: bool,
+    started_in_tray: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SecondInstanceAction {
+    ShowWindow { open_file: Option<String> },
+    WakeBridgeOnly,
+}
+
+fn parse_launch_args(args: &[String], cwd: Option<&str>) -> LaunchArgs {
     let mut initial_file = None;
     let mut bridge_url = None;
     let mut started_in_tray = false;
@@ -591,78 +636,104 @@ fn parse_startup_args() -> (Option<String>, bool, bool) {
             i += 1;
             continue;
         }
-        if initial_file.is_none() && PathBuf::from(&args[i]).is_file() {
-            initial_file = Some(args[i].clone());
+        if initial_file.is_none() && !args[i].starts_with('-') {
+            let candidate = PathBuf::from(&args[i]);
+            let resolved = if candidate.is_relative() {
+                cwd.filter(|d| !d.is_empty())
+                    .map(|d| PathBuf::from(d).join(&candidate))
+                    .unwrap_or(candidate)
+            } else {
+                candidate
+            };
+            if resolved.is_file() {
+                initial_file = Some(resolved.to_string_lossy().into_owned());
+            }
         }
         i += 1;
     }
     let started_by_bridge_url = bridge_url
         .as_deref()
         .is_some_and(|raw| parse_bridge_url(raw).is_ok());
-    (initial_file, started_by_bridge_url, started_in_tray)
+    LaunchArgs {
+        initial_file,
+        started_by_bridge_url,
+        started_in_tray,
+    }
+}
+
+fn classify_second_instance(args: &[String], cwd: &str) -> SecondInstanceAction {
+    let parsed = parse_launch_args(args.get(1..).unwrap_or(&[]), Some(cwd));
+    if parsed.initial_file.is_none()
+        && (parsed.started_by_bridge_url || parsed.started_in_tray)
+    {
+        SecondInstanceAction::WakeBridgeOnly
+    } else {
+        SecondInstanceAction::ShowWindow {
+            open_file: parsed.initial_file,
+        }
+    }
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    let (initial_file, started_by_bridge_url, started_in_tray) = parse_startup_args();
+    let raw_args: Vec<String> = std::env::args().skip(1).collect();
+    let launch = parse_launch_args(&raw_args, None);
 
-    // Prevent duplicate GUI window when woken via alpha-mesh-opt://serve, --bridge-tray, or shortcut
-    if started_by_bridge_url || started_in_tray {
-        if is_bridge_alive_sync(DEFAULT_BRIDGE_PORT) {
-            return;
-        }
-        if read_running_gui_pid().is_some() && request_gui_bridge_wake().is_ok() {
-            for _ in 0..10 {
-                std::thread::sleep(Duration::from_millis(200));
-                if is_bridge_alive_sync(DEFAULT_BRIDGE_PORT) {
-                    return;
-                }
-            }
-            // Wake consumed => live GUI is still binding its bridge: don't open a second window.
-            // Still pending => stale gui.pid (crash + PID reuse): drop it and launch normally.
-            if !take_gui_bridge_wake() {
-                return;
-            }
-        }
-    } else if initial_file.is_none() && read_running_gui_pid().is_some() && request_gui_show().is_ok() {
-        for _ in 0..8 {
-            std::thread::sleep(Duration::from_millis(120));
-            if !mesh_opt_core::protocol::gui_show_req_path().is_file() {
-                return;
-            }
-        }
-        // Still pending => stale gui.pid: clear and launch normally.
-        let _ = take_gui_show();
+    // Fast exit when woken solely for the background bridge (e.g. alpha-mesh-opt://serve or
+    // --bridge-tray) and the bridge port is already served by an active GUI or CLI instance.
+    if launch.initial_file.is_none()
+        && (launch.started_by_bridge_url || launch.started_in_tray)
+        && is_bridge_alive_sync(DEFAULT_BRIDGE_PORT)
+    {
+        return;
     }
 
-    // Best-effort refresh Windows HKCU alpha-mesh-opt:// handler path without hijacking an active NSIS install
-    #[cfg(windows)]
-    if let Some(exe) = current_exe_opt() {
-        let _ = register_protocol_handler_auto(&exe);
-    }
-
-    // A wake/show left over from a crashed instance must not trigger spuriously here.
-    let _ = take_gui_bridge_wake();
-    let _ = take_gui_show();
-    let _ = write_gui_pid();
     let job_slot = JobSlot::new();
     let bridge_handle: Arc<Mutex<Option<BridgeHandle>>> = Arc::new(Mutex::new(None));
 
     let wake_handle = Arc::clone(&bridge_handle);
     let wake_slot = job_slot.clone();
-    let auto_start_bridge = started_by_bridge_url || started_in_tray;
+    let auto_start_bridge = launch.started_by_bridge_url || launch.started_in_tray;
+    let started_in_tray = launch.started_in_tray;
 
     let app_state = AppState {
         job_slot,
         bridge_handle,
         autostart_menu: Mutex::new(None),
-        initial_file,
-        started_by_bridge_url: started_by_bridge_url || started_in_tray,
+        pending_open_file: Mutex::new(PendingOpenFile::new(launch.initial_file)),
+        started_by_bridge_url: auto_start_bridge,
     };
 
     tauri::Builder::default()
-        .plugin(tauri_plugin_dialog::init())
         .manage(app_state)
+        // Register single-instance first so secondary launches hand off args and exit before any window/tray setup.
+        .plugin(tauri_plugin_single_instance::init(|app, args, cwd| {
+            match classify_second_instance(&args, &cwd) {
+                SecondInstanceAction::WakeBridgeOnly => {
+                    let st = app.state::<AppState>();
+                    let h = Arc::clone(&st.bridge_handle);
+                    let s = st.job_slot.clone();
+                    tauri::async_runtime::spawn(async move {
+                        let _ = start_bridge_internal(&h, &s, None).await;
+                    });
+                }
+                SecondInstanceAction::ShowWindow { open_file } => {
+                    show_main_window(app);
+                    if let Some(path) = open_file {
+                        let emit_now = app
+                            .state::<AppState>()
+                            .pending_open_file
+                            .lock()
+                            .ok()
+                            .and_then(|mut pending| pending.queue_or_emit(path));
+                        if let Some(path) = emit_now {
+                            let _ = app.emit("open-file", path);
+                        }
+                    }
+                }
+            }
+        }))
+        .plugin(tauri_plugin_dialog::init())
         .on_window_event(|window, event| {
             if let WindowEvent::CloseRequested { api, .. } = event {
                 let bridge_running = window
@@ -679,6 +750,12 @@ pub fn run() {
             }
         })
         .setup(move |app| {
+            // Best-effort refresh Windows HKCU alpha-mesh-opt:// handler path without hijacking an active NSIS install
+            #[cfg(windows)]
+            if let Some(exe) = current_exe_opt() {
+                let _ = register_protocol_handler_auto(&exe);
+            }
+
             if started_in_tray {
                 if let Some(win) = app.get_webview_window("main") {
                     let _ = win.hide();
@@ -758,7 +835,6 @@ pub fn run() {
                                 handle.stop();
                             }
                         }
-                        remove_gui_pid();
                         app_handle.exit(0);
                     }
                     _ => {}
@@ -790,23 +866,6 @@ pub fn run() {
                     let _ = start_bridge_internal(&h, &s, None).await;
                 });
             }
-            // Lightweight watcher to wake Web Bridge or show hidden tray window from secondary invocations
-            let wh = Arc::clone(&wake_handle);
-            let ws = wake_slot.clone();
-            let app_handle_watch = app.handle().clone();
-            std::thread::spawn(move || loop {
-                std::thread::sleep(Duration::from_millis(300));
-                if take_gui_bridge_wake() {
-                    let h = Arc::clone(&wh);
-                    let s = ws.clone();
-                    tauri::async_runtime::spawn(async move {
-                        let _ = start_bridge_internal(&h, &s, None).await;
-                    });
-                }
-                if take_gui_show() {
-                    show_main_window(&app_handle_watch);
-                }
-            });
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -831,14 +890,20 @@ pub fn run() {
         .build(tauri::generate_context!())
         .expect("error while building tauri application")
         .run(|app_handle, event| {
-            if let tauri::RunEvent::Exit = event {
-                let st = app_handle.state::<AppState>();
-                if let Ok(mut guard) = st.bridge_handle.lock() {
-                    if let Some(handle) = guard.take() {
-                        handle.stop();
-                    }
+            match event {
+                #[cfg(target_os = "macos")]
+                tauri::RunEvent::Reopen { .. } => {
+                    show_main_window(app_handle);
                 }
-                remove_gui_pid();
+                tauri::RunEvent::Exit => {
+                    let st = app_handle.state::<AppState>();
+                    if let Ok(mut guard) = st.bridge_handle.lock() {
+                        if let Some(handle) = guard.take() {
+                            handle.stop();
+                        }
+                    };
+                }
+                _ => {}
             }
         });
 }
@@ -863,5 +928,94 @@ mod tests {
         assert!(validate_external_https_url("https://example.com/a b").is_err());
         assert!(validate_external_https_url("https://example.com/\nwhoami").is_err());
         assert!(validate_external_https_url("https://").is_err());
+    }
+
+    #[test]
+    fn classify_second_instance_shows_window_and_ignores_exe_argv0() {
+        let dir = std::env::temp_dir().join(format!(
+            "amo-si-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let fake_exe = dir.join("alpha-mesh-optimizer.exe");
+        let fake_glb = dir.join("stage.glb");
+        std::fs::write(&fake_exe, b"exe").unwrap();
+        std::fs::write(&fake_glb, b"glb").unwrap();
+
+        let exe_s = fake_exe.to_string_lossy().into_owned();
+        let cwd_s = dir.to_string_lossy().into_owned();
+
+        // Normal relaunch (shortcut / exe click): must show window and NOT treat argv[0] as open_file
+        assert_eq!(
+            classify_second_instance(std::slice::from_ref(&exe_s), &cwd_s),
+            SecondInstanceAction::ShowWindow { open_file: None }
+        );
+
+        // Relaunch with relative file path: resolves against secondary instance's cwd
+        assert_eq!(
+            classify_second_instance(&[exe_s.clone(), "stage.glb".into()], &cwd_s),
+            SecondInstanceAction::ShowWindow {
+                open_file: Some(fake_glb.to_string_lossy().into_owned()),
+            }
+        );
+
+        // Relaunch with --bridge-tray or valid alpha-mesh-opt://serve: wake bridge without stealing focus
+        assert_eq!(
+            classify_second_instance(&[exe_s.clone(), "--bridge-tray".into()], &cwd_s),
+            SecondInstanceAction::WakeBridgeOnly
+        );
+        assert_eq!(
+            classify_second_instance(
+                &[
+                    exe_s.clone(),
+                    "--bridge-url".into(),
+                    "alpha-mesh-opt://serve".into(),
+                ],
+                &cwd_s
+            ),
+            SecondInstanceAction::WakeBridgeOnly
+        );
+        assert_eq!(
+            classify_second_instance(
+                &[exe_s.clone(), "alpha-mesh-opt://serve".into()],
+                &cwd_s
+            ),
+            SecondInstanceAction::WakeBridgeOnly
+        );
+
+        // Invalid protocol action falls back to harmless window focus
+        assert_eq!(
+            classify_second_instance(
+                &[
+                    exe_s,
+                    "--bridge-url".into(),
+                    "alpha-mesh-opt://exec".into(),
+                ],
+                &cwd_s
+            ),
+            SecondInstanceAction::ShowWindow { open_file: None }
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pending_open_file_buffers_cold_start_and_emits_when_ready() {
+        let mut slot = PendingOpenFile::new(Some("first.glb".into()));
+
+        // Cold-start second instance before frontend calls get_capabilities: buffers latest path.
+        assert_eq!(slot.queue_or_emit("second.glb".into()), None);
+        assert_eq!(slot.mark_ready_and_take().as_deref(), Some("second.glb"));
+        assert_eq!(slot.mark_ready_and_take(), None);
+
+        // Warm-start second instance after frontend is ready: emits immediately without buffering.
+        assert_eq!(
+            slot.queue_or_emit("third.glb".into()).as_deref(),
+            Some("third.glb")
+        );
+        assert_eq!(slot.mark_ready_and_take(), None);
     }
 }

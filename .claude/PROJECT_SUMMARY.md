@@ -1,6 +1,6 @@
 # PROJECT SUMMARY — ALPHA Mesh Optimizer
 
-**Last Updated:** 2026-12-16 · **Session:** 13 · **Setup baseline:** 2026-11-27 · **applied:** 2026-11-28 · **mode:** upgrade
+**Last Updated:** 2026-12-17 · **Session:** 14 · **Setup baseline:** 2026-11-27 · **applied:** 2026-11-28 · **mode:** upgrade
 
 > File này phản ánh **trạng thái hiện tại**. Không dùng làm changelog hay bug-fix log — lỗi im lặng ghi vào `.claude/IMPORTANT_FIXED_BUGS.md`; lỗi vặt không ghi đâu cả.
 
@@ -11,8 +11,8 @@
 ## 1. Tổng quan
 
 - **Loại:** Desktop App (Tauri v2, Windows x64 + macOS Universal) + Native Headless CLI (`mesh-opt-cli`).
-- **Artifact bàn giao:** Windows NSIS Installer (`alpha-mesh-optimizer-setup-v<ver>.exe`, chính) + Windows Portable ZIP (`alpha-mesh-optimizer-windows-v<ver>.zip`, phụ/self-updater), macOS Universal `.dmg` + CLI tarball, và `mesh-optimizer-app/version.json` trên B2 CDN.
-- **Bằng chứng "xong":** `cargo test --workspace`, `cargo clippy --workspace --all-targets -- -D warnings`, `npm run build` pass + roundtrip `scripts/verify-led-studio-roundtrip.mjs` + kiểm tra artifact `.exe`/`.zip` hoặc HTTP 200 CDN khi release.
+- **Artifact bàn giao:** Windows NSIS (`alpha-mesh-optimizer-setup-v<ver>.exe`) + Portable ZIP (`alpha-mesh-optimizer-windows-v<ver>.zip`), macOS Universal `.dmg` + CLI tarball, và B2 `mesh-optimizer-app/version.json`.
+- **Bằng chứng "xong":** `cargo test --workspace`, `cargo clippy --workspace --all-targets -- -D warnings`, `npm run build` + `verify-led-studio-roundtrip.mjs` + smoke artifact/CDN 200 khi release.
 - **Tech stack:** Rust (`mesh-opt-core`, `mesh-opt-cli`, Tauri v2), C bridge (`ufbx`), TypeScript + Vite (`src/`), PowerShell (`build-and-release`) · **Package manager:** `cargo` + `npm` · **Phân phối:** Backblaze B2 (`mesh-optimizer-app/`).
 
 ## 2. Trạng thái
@@ -25,7 +25,7 @@
 | WebP/Universal Textures & GLB/.ledstudio Writer | ✅ | `crates/mesh-opt-core/src/{texture,glb_writer,pipeline,ledstudio}.rs` | `ExportCompatMode` (`universal` glTF 2.0 + JPEG/PNG · `meshopt` + WebP), `alphaMeshOptimizer`, cap `64/256 MiB` |
 | Offline Video Compression | ✅ | `crates/mesh-opt-core/src/video/*`, `scripts/stage-ffmpeg-*` | Bundled LGPL FFmpeg+FFprobe (Win + macOS Universal), H.264/VP9 + `alphaVideoOptimizer/1`, rescale `screens[].crop` |
 | CLI & Tauri Desktop UI | ✅ | `crates/mesh-opt-cli/src/main.rs`, `src-tauri/src/lib.rs`, `src/{main,theme,tour}.ts` | VI/EN, theme, Web Bridge Default ON, 2-col Empty State + SVG/HW/Recent, Spotlight Tour 4 bước (`?`), `.m2ts`, AES-256 `.ledstudio`, `CancelToken` |
-| Local Bridge, Tray & NSIS Installer | ✅ | `crates/mesh-opt-core/src/{bridge,protocol}.rs`, `src-tauri/{lib,updater}.rs`, `src-tauri/nsis/{hooks.nsh,bridge-setup.ps1}` | `127.0.0.1:47821`, System Tray + `--bridge-tray` (`HKCU\...\Run`), `bin/mesh-opt-cli.cmd` (`REG_EXPAND_SZ`), NSIS self-update |
+| Local Bridge, Tray & NSIS Installer | ✅ | `crates/mesh-opt-core/src/{bridge,protocol}.rs`, `src-tauri/{lib,updater}.rs`, `src-tauri/nsis/{hooks.nsh,bridge-setup.ps1}` | `127.0.0.1:47821`, Tray + `--bridge-tray`, `single-instance` (focus + `open-file`), `bin/mesh-opt-cli.cmd`, NSIS self-update |
 | Build & Release B2 + CI | ✅ | `.github/workflows/{ci,release}.yml`, `upload-b2.ps1` | CI Win+macOS; tag `v*.*.*` ⇒ Win ZIP + macOS `.dmg`/CLI, GitHub Release & B2 (keep 3) |
 | Update Checker & Self-update | ✅ | `src-tauri/src/{updater.rs,update.ps1}` | `check_update`; `install_update` tự cập nhật `sha256` (Win) / mở trang tải (macOS) |
 
@@ -75,7 +75,7 @@ flowchart LR
 
 ## 6. Phụ thuộc & tài nguyên ngoài
 
-- **Crates chính:** `meshopt`, `gltf` (`names, extensions, extras`), `image`, `webp`, `fast_image_resize`, `rayon`, `clap`, `tauri` (`2.x`).
+- **Crates chính:** `meshopt`, `gltf` (`names, extensions, extras`), `image`, `webp`, `fast_image_resize`, `rayon`, `clap`, `tauri` (`2.x`), `tauri-plugin-single-instance`.
 - **JS/Tauri:** `@tauri-apps/api` (`~2.12.0`), `@tauri-apps/plugin-dialog` (`~2.8.0`), `vite`, `typescript`.
 - **Release secrets:** `upload-b2.ps1` đọc `B2_*` & `CDN_BASE_URL` từ env hoặc `.env` backend ngoài repo (không lưu giá trị).
 

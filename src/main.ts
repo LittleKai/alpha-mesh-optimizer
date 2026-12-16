@@ -356,7 +356,11 @@ const ICONS = {
   download: `<svg class="icon icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 4v11M8.5 11.5L12 15l3.5-3.5"/><path d="M5 19h14"/></svg>`,
   helpCircle: `<svg class="icon icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M9.6 9.5a2.6 2.6 0 0 1 4.9 1.1c0 1.8-2.5 2.2-2.5 3.6"/><circle cx="12" cy="17.2" r="0.6" fill="currentColor" stroke="none"/></svg>`,
   plug: `<svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 3v4M15 3v4M6 7h12v4a6 6 0 0 1-12 0V7Z"/><path d="M12 17v4"/></svg>`,
+  plugSm: `<svg class="icon icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 3v4M15 3v4M6 7h12v4a6 6 0 0 1-12 0V7Z"/><path d="M12 17v4"/></svg>`,
+  power: `<svg class="icon icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3.5v7.5"/><path d="M7.05 6.8a7.5 7.5 0 1 0 9.9 0"/></svg>`,
   externalLink: `<svg class="icon icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 5h5v5M10 14L19 5"/><path d="M19 14v4a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2h4"/></svg>`,
+  globe: `<svg class="icon icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M3.2 12h17.6M12 3a13.5 13.5 0 0 1 3.6 9 13.5 13.5 0 0 1-3.6 9 13.5 13.5 0 0 1-3.6-9A13.5 13.5 0 0 1 12 3Z"/></svg>`,
+  externalArrow: `<svg class="icon ext-arrow" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 17L17 7M9 7h8v8"/></svg>`,
   cpu: `<svg class="icon icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="6" y="6" width="12" height="12" rx="2"/><rect x="9.5" y="9.5" width="5" height="5" rx="0.8"/><path d="M9 2.5V6M15 2.5V6M9 18v3.5M15 18v3.5M2.5 9H6M2.5 15H6M18 9h3.5M18 15h3.5"/></svg>`,
   layers: `<svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3L3 8l9 5 9-5-9-5Z"/><path d="M3 13l9 5 9-5"/><path d="M3 17.5l9 5 9-5"/></svg>`,
   flagVn: `<svg class="flag-icon" viewBox="0 0 18 12" aria-hidden="true"><rect width="18" height="12" fill="#da251d"/><polygon points="9,2.2 10.05,5.25 13.25,5.25 10.65,7.15 11.65,10.2 9,8.3 6.35,10.2 7.35,7.15 4.75,5.25 7.95,5.25" fill="#ffcd00"/></svg>`,
@@ -1577,92 +1581,100 @@ function render() {
 
   app.innerHTML = `
     <header class="topbar">
-      <div class="brand-mark"><img src="./mesh-optimizer-logo.webp" alt="ALPHA Mesh Optimizer" width="38" height="38" /></div>
-      <div class="topbar-main">
-        <div class="topbar-row">
-          <div class="brand-title-row">
-            <h1>ALPHA Mesh Optimizer</h1>
-            <span class="version-badge tabular">v${esc(state.caps?.version ?? '1.7.0')}</span>
-          </div>
-          <div class="topbar-actions">
-            ${
-              state.update
-                ? `<button id="updateBtn" type="button" class="btn primary small" title="${esc(state.update.notes)}" ${state.busy || state.updating ? 'disabled' : ''}>${ICONS.download}<span>${esc(
-                    state.update.canSelfUpdate === false
-                      ? t(L, `Tải bản v${state.update.latest}`, `Download v${state.update.latest}`)
-                      : state.updating
-                        ? t(L, 'Đang tải bản cập nhật...', 'Downloading update...')
-                        : t(L, `Cập nhật v${state.update.latest}`, `Update to v${state.update.latest}`)
-                  )}</span></button>`
-                : ''
-            }
-            <button
-              id="webBridgeBtn"
-              type="button"
-              class="btn small bridge-pill tabular${state.bridge?.running ? ' is-on' : ''}"
-              ${state.bridgeBusy ? 'disabled' : ''}
-              title="${esc(
-                state.bridge?.running
-                  ? t(
-                      L,
-                      `Local Web Bridge đang bật trên 127.0.0.1:${state.bridge.port}. Đóng cửa sổ sẽ thu gọn xuống khay hệ thống để giữ kết nối Web. Bấm để tắt.`,
-                      `Local Web Bridge is active on 127.0.0.1:${state.bridge.port}. Closing the window minimizes to System Tray to keep Web Bridge alive. Click to stop.`
-                    )
-                  : t(
-                      L,
-                      'Bật Local Web Bridge (127.0.0.1:47821) để ALPHA LED Studio Web tự động giảm mesh & nén video.',
-                      'Enable Local Web Bridge (127.0.0.1:47821) so ALPHA LED Studio Web can auto-optimize meshes & videos.'
-                    )
-              )}"
-            ><span class="bridge-dot" aria-hidden="true"></span><span>${esc(
-              state.bridge?.running
-                ? t(L, `Web Bridge :${state.bridge.port}`, `Web Bridge :${state.bridge.port}`)
-                : t(L, 'Web Bridge: Tắt', 'Web Bridge: Off')
-            )}</span></button>
-            ${
-              state.autostart?.supported
-                ? `<button
-                    id="autostartBtn"
-                    type="button"
-                    class="btn small bridge-pill${state.autostart.enabled ? ' is-on' : ''}"
-                    ${state.autostartBusy ? 'disabled' : ''}
-                    title="${esc(
-                      t(
-                        L,
-                        'Tự khởi động ngầm Local Bridge ở khay hệ thống khi mở Windows để ALPHA LED Studio Web kết nối tức thì.',
-                        'Auto-start Local Bridge quietly in the System Tray with Windows for instant ALPHA LED Studio Web connection.'
-                      )
-                    )}"
-                  ><span>${esc(
-                    state.autostart.enabled
-                      ? t(L, 'Chạy nền: Bật', 'Auto-run: On')
-                      : t(L, 'Chạy nền: Tắt', 'Auto-run: Off')
-                  )}</span></button>`
-                : ''
-            }
-            <button
-              id="openWebStudioBtn"
-              type="button"
-              class="btn small"
-              title="${esc(
-                t(
-                  L,
-                  'Mở Alpha LED Studio Web và tự động kết nối Local Bridge',
-                  'Open Alpha LED Studio Web and connect Local Bridge automatically'
-                )
-              )}"
-            ><span>${esc(t(L, 'Mở LED Studio Web', 'Open LED Studio Web'))}</span></button>
-            <span class="status-pill tabular"><span class="status-dot" aria-hidden="true"></span>${esc(t(L, `Offline · ${state.caps?.cpuThreads ?? '-'} luồng`, `Offline · ${state.caps?.cpuThreads ?? '-'} threads`))}</span>
-            ${renderThemeSwitcherHtml(L)}
-            <button id="langToggle" type="button" class="btn small lang-btn" title="${esc(t(L, 'Chuyển sang tiếng Anh', 'Switch to Vietnamese'))}">${
-              L === 'vi'
-                ? `${ICONS.flagEn}<span>EN</span>`
-                : `${ICONS.flagVn}<span>VI</span>`
-            }</button>
-            <button id="tourHelpBtn" type="button" class="btn small icon-btn" aria-label="${esc(t(L, 'Xem hướng dẫn nhanh (Tour)', 'Quick Guided Tour'))}" title="${esc(t(L, 'Xem hướng dẫn nhanh (Tour)', 'Quick Guided Tour'))}">${ICONS.helpCircle}</button>
+      <div class="topbar-head">
+        <div class="topbar-brand">
+          <div class="brand-mark"><img src="./mesh-optimizer-logo.webp" alt="ALPHA Mesh Optimizer" width="38" height="38" /></div>
+          <div class="brand-copy">
+            <div class="brand-title-row">
+              <h1>ALPHA Mesh Optimizer</h1>
+              <span class="version-badge tabular">v${esc(state.caps?.version ?? '1.7.0')}</span>
+            </div>
+            <p class="brand-subtitle">${esc(t(L, 'Tối ưu sân khấu 3D cỡ lớn (80 MB – 2+ GB) & Video LED · Xuất GLB Meshopt / .LEDSTUDIO / MP4 WebGL2', 'Optimize large 3D stages (80 MB – 2+ GB) & LED Videos · Export Meshopt GLB / .LEDSTUDIO / WebGL2 MP4'))}</p>
           </div>
         </div>
-        <p class="brand-subtitle">${esc(t(L, 'Tối ưu sân khấu 3D cỡ lớn (80 MB – 2+ GB) & Video LED · Xuất GLB Meshopt / .LEDSTUDIO / MP4 WebGL2', 'Optimize large 3D stages (80 MB – 2+ GB) & LED Videos · Export Meshopt GLB / .LEDSTUDIO / WebGL2 MP4'))}</p>
+        <div class="topbar-prefs">
+          ${
+            state.update
+              ? `<button id="updateBtn" type="button" class="btn primary small" title="${esc(state.update.notes)}" ${state.busy || state.updating ? 'disabled' : ''}>${ICONS.download}<span>${esc(
+                  state.update.canSelfUpdate === false
+                    ? t(L, `Tải bản v${state.update.latest}`, `Download v${state.update.latest}`)
+                    : state.updating
+                      ? t(L, 'Đang tải bản cập nhật...', 'Downloading update...')
+                      : t(L, `Cập nhật v${state.update.latest}`, `Update to v${state.update.latest}`)
+                )}</span></button>`
+              : ''
+          }
+          ${renderThemeSwitcherHtml(L)}
+          <button id="langToggle" type="button" class="btn small lang-btn" title="${esc(t(L, 'Chuyển sang tiếng Anh', 'Switch to Vietnamese'))}">${
+            L === 'vi'
+              ? `${ICONS.flagEn}<span>EN</span>`
+              : `${ICONS.flagVn}<span>VI</span>`
+          }</button>
+          <button id="tourHelpBtn" type="button" class="btn small icon-btn" aria-label="${esc(t(L, 'Xem hướng dẫn nhanh (Tour)', 'Quick Guided Tour'))}" title="${esc(t(L, 'Xem hướng dẫn nhanh (Tour)', 'Quick Guided Tour'))}">${ICONS.helpCircle}</button>
+        </div>
+      </div>
+      <div class="topbar-bar">
+        <div class="topbar-status-group">
+          <button
+            id="webBridgeBtn"
+            type="button"
+            class="btn small bridge-pill tabular${state.bridge?.running ? ' is-on' : ''}"
+            ${state.bridgeBusy ? 'disabled' : ''}
+            title="${esc(
+              state.bridge?.running
+                ? t(
+                    L,
+                    `Local Web Bridge đang bật trên 127.0.0.1:${state.bridge.port}. Đóng cửa sổ sẽ thu gọn xuống khay hệ thống để giữ kết nối Web. Bấm để tắt.`,
+                    `Local Web Bridge is active on 127.0.0.1:${state.bridge.port}. Closing the window minimizes to System Tray to keep Web Bridge alive. Click to stop.`
+                  )
+                : t(
+                    L,
+                    'Bật Local Web Bridge (127.0.0.1:47821) để ALPHA LED Studio Web tự động giảm mesh & nén video.',
+                    'Enable Local Web Bridge (127.0.0.1:47821) so ALPHA LED Studio Web can auto-optimize meshes & videos.'
+                  )
+            )}"
+          >${ICONS.plugSm}<span>${esc(
+            state.bridge?.running
+              ? t(L, `Web Bridge :${state.bridge.port}`, `Web Bridge :${state.bridge.port}`)
+              : t(L, 'Web Bridge: Tắt', 'Web Bridge: Off')
+          )}</span><span class="bridge-dot" aria-hidden="true"></span></button>
+          ${
+            state.autostart?.supported
+              ? `<button
+                  id="autostartBtn"
+                  type="button"
+                  class="btn small bridge-pill${state.autostart.enabled ? ' is-on' : ''}"
+                  ${state.autostartBusy ? 'disabled' : ''}
+                  title="${esc(
+                    t(
+                      L,
+                      'Tự khởi động ngầm Local Bridge ở khay hệ thống khi mở Windows để ALPHA LED Studio Web kết nối tức thì.',
+                      'Auto-start Local Bridge quietly in the System Tray with Windows for instant ALPHA LED Studio Web connection.'
+                    )
+                  )}"
+                >${ICONS.power}<span>${esc(
+                  state.autostart.enabled
+                    ? t(L, 'Chạy nền: Bật', 'Auto-run: On')
+                    : t(L, 'Chạy nền: Tắt', 'Auto-run: Off')
+                )}</span></button>`
+              : ''
+          }
+          <span class="status-pill tabular"><span class="status-dot" aria-hidden="true"></span>${esc(t(L, `Offline · ${state.caps?.cpuThreads ?? '-'} luồng`, `Offline · ${state.caps?.cpuThreads ?? '-'} threads`))}</span>
+        </div>
+        <div class="topbar-launch-group">
+          <button
+            id="openWebStudioBtn"
+            type="button"
+            class="btn small btn-external-web"
+            title="${esc(
+              t(
+                L,
+                'Mở Alpha LED Studio Web trên trình duyệt ngoài và tự động kết nối Local Bridge',
+                'Open Alpha LED Studio Web in your external browser and connect Local Bridge automatically'
+              )
+            )}"
+          >${ICONS.globe}<span>${esc(t(L, 'Mở LED Studio Web', 'Open LED Studio Web'))}</span>${ICONS.externalArrow}</button>
+        </div>
       </div>
     </header>
     ${
@@ -2410,6 +2422,26 @@ async function boot() {
   bindSystemThemeListeners(() => state.theme);
   void syncNativeWindowTheme(state.theme, () => state.theme);
   wireUpdateDialog();
+
+  // Attach open-file listener before get_capabilities flips frontend_ready on the Rust side.
+  try {
+    await listen<string>('open-file', (ev) => {
+      if (!ev.payload) return;
+      if (state.busy || state.updating) {
+        const fileName = ev.payload.split(/[/\\]/).pop() || ev.payload;
+        state.errorMsg = t(
+          state.lang,
+          `Đang xử lý tác vụ hiện tại — hãy chờ xong hoặc hủy trước khi mở "${fileName}".`,
+          `A task is currently in progress — wait for it to finish or cancel before opening "${fileName}".`
+        );
+        render();
+        return;
+      }
+      void analyzePath(ev.payload);
+    });
+  } catch (err) {
+    console.debug('open-file listener skipped:', err);
+  }
 
   try {
     state.caps = await invoke<Capabilities>('get_capabilities');

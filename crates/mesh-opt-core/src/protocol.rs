@@ -1,4 +1,4 @@
-//! OS Custom URL Protocol (`alpha-mesh-opt://`) registration & single-instance GUI wake helpers.
+//! OS Custom URL Protocol (`alpha-mesh-opt://`) & autostart registration helpers.
 //!
 //! Security boundary:
 //! - Only accepts exact no-path action `alpha-mesh-opt://serve` (rejects query, path, or arguments).
@@ -71,79 +71,6 @@ pub fn bridge_root_dir() -> PathBuf {
     std::env::temp_dir().join("alpha-mesh-opt-bridge")
 }
 
-pub fn gui_pid_path() -> PathBuf {
-    bridge_root_dir().join("gui.pid")
-}
-
-pub fn gui_wake_req_path() -> PathBuf {
-    bridge_root_dir().join("gui-wake.req")
-}
-
-pub fn gui_show_req_path() -> PathBuf {
-    bridge_root_dir().join("gui-show.req")
-}
-
-pub fn write_gui_pid() -> Result<(), OptError> {
-    let dir = bridge_root_dir();
-    fs::create_dir_all(&dir)?;
-    fs::write(gui_pid_path(), std::process::id().to_string())?;
-    Ok(())
-}
-
-pub fn remove_gui_pid() {
-    let path = gui_pid_path();
-    if let Ok(raw) = fs::read_to_string(&path) {
-        if raw.trim().parse::<u32>().ok() == Some(std::process::id()) {
-            let _ = fs::remove_file(&path);
-        }
-    }
-}
-
-pub fn read_running_gui_pid() -> Option<u32> {
-    let raw = fs::read_to_string(gui_pid_path()).ok()?;
-    let pid = raw.trim().parse::<u32>().ok()?;
-    if pid == 0 || pid == std::process::id() {
-        return None;
-    }
-    if is_pid_alive(pid) {
-        Some(pid)
-    } else {
-        None
-    }
-}
-
-pub fn request_gui_bridge_wake() -> Result<(), OptError> {
-    let dir = bridge_root_dir();
-    fs::create_dir_all(&dir)?;
-    fs::write(gui_wake_req_path(), b"serve")?;
-    Ok(())
-}
-
-pub fn take_gui_bridge_wake() -> bool {
-    let path = gui_wake_req_path();
-    if path.is_file() {
-        let _ = fs::remove_file(&path);
-        return true;
-    }
-    false
-}
-
-pub fn request_gui_show() -> Result<(), OptError> {
-    let dir = bridge_root_dir();
-    fs::create_dir_all(&dir)?;
-    fs::write(gui_show_req_path(), b"show")?;
-    Ok(())
-}
-
-pub fn take_gui_show() -> bool {
-    let path = gui_show_req_path();
-    if path.is_file() {
-        let _ = fs::remove_file(&path);
-        return true;
-    }
-    false
-}
-
 /// Returns true when the executable resides inside a Tauri NSIS installation directory.
 pub fn is_nsis_installed_exe(exe_path: &Path) -> bool {
     exe_path
@@ -199,37 +126,6 @@ pub fn should_auto_register_protocol(current_exe: &Path, existing_cmd: Option<&s
     }
     // Current exe is portable; do not hijack an active NSIS-installed copy.
     !is_nsis_installed_exe(&existing_exe)
-}
-
-#[cfg(windows)]
-fn is_pid_alive(pid: u32) -> bool {
-    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
-    #[link(name = "kernel32")]
-    extern "system" {
-        fn OpenProcess(access: u32, inherit: i32, process_id: u32) -> *mut core::ffi::c_void;
-        fn CloseHandle(handle: *mut core::ffi::c_void) -> i32;
-    }
-    // SAFETY: Standard Win32 OpenProcess + CloseHandle probe; handle is closed immediately.
-    unsafe {
-        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
-        if handle.is_null() {
-            false
-        } else {
-            let _ = CloseHandle(handle);
-            true
-        }
-    }
-}
-
-#[cfg(unix)]
-fn is_pid_alive(pid: u32) -> bool {
-    // SAFETY: kill(pid, 0) checks process existence without delivering a signal.
-    unsafe { libc::kill(pid as libc::pid_t, 0) == 0 }
-}
-
-#[cfg(not(any(windows, unix)))]
-fn is_pid_alive(_pid: u32) -> bool {
-    false
 }
 
 #[cfg(windows)]
