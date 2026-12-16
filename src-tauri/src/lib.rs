@@ -5,10 +5,12 @@ use mesh_opt_core::bridge::{
 use mesh_opt_core::pipeline::{analyze_file_with_password, optimize_file};
 use mesh_opt_core::protocol::{
     get_autostart_status, get_protocol_status, parse_bridge_url, read_running_gui_pid,
-    register_protocol_handler, register_protocol_handler_auto, remove_gui_pid,
-    request_gui_bridge_wake, request_gui_show, set_autostart_enabled, take_gui_bridge_wake,
-    take_gui_show, write_gui_pid, AutostartStatus, ProtocolStatus,
+    register_protocol_handler, remove_gui_pid, request_gui_bridge_wake, request_gui_show,
+    set_autostart_enabled, take_gui_bridge_wake, take_gui_show, write_gui_pid, AutostartStatus,
+    ProtocolStatus,
 };
+#[cfg(windows)]
+use mesh_opt_core::protocol::register_protocol_handler_auto;
 use mesh_opt_core::types::{
     AnalysisReport, JobConfig, JobOwner, JobSlot, OptimizationReport, ProgressEvent,
 };
