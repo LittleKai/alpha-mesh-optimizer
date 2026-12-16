@@ -55,7 +55,7 @@ pub const BRIDGE_CONFIG_HEADER: &str = "x-alpha-opt-config";
 
 const ALLOWED_MESH_EXTS: &[&str] = &["glb", "gltf", "fbx", "obj"];
 const ALLOWED_VIDEO_EXTS: &[&str] = &[
-    "mp4", "mov", "webm", "mkv", "m4v", "avi", "ogv", "ts", "flv", "wmv",
+    "mp4", "mov", "webm", "mkv", "m4v", "avi", "ogv", "ts", "m2ts", "flv", "wmv",
 ];
 const MAX_CONFIG_HEADER_BYTES: usize = 8192;
 const OUTPUT_STREAM_CHUNK_BYTES: usize = 64 * 1024;

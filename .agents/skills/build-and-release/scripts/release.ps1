@@ -12,7 +12,7 @@
     Path to markdown release notes file.
 
 .PARAMETER Targets
-    Comma-separated build targets forwarded to build.ps1 (default: "windows").
+    Comma-separated build targets forwarded to build.ps1 (default: "windows,installer").
 
 .PARAMETER SkipBuild
     Skip build.ps1 and use existing build/release/ artifacts.
@@ -41,7 +41,7 @@ param(
 
     [string]$NotesFile = "",
 
-    [string]$Targets = "windows",
+    [string]$Targets = "windows,installer",
 
     [switch]$SkipBuild,
 
@@ -111,6 +111,14 @@ $ZipFile = Join-Path $ReleaseDir "alpha-mesh-optimizer-windows-v$SemVer.zip"
 if (-not (Test-Path $ZipFile)) {
     Write-Err "Expected release ZIP not found at $ZipFile"
     exit 1
+}
+$TargetList = $Targets.Split(',') | ForEach-Object { $_.Trim().ToLowerInvariant() } | Where-Object { $_ }
+if ($TargetList -contains "installer") {
+    $SetupFile = Join-Path $ReleaseDir "alpha-mesh-optimizer-setup-v$SemVer.exe"
+    if (-not (Test-Path $SetupFile) -or (Get-Item $SetupFile).Length -le 0) {
+        Write-Err "Expected NSIS installer not found or empty at $SetupFile"
+        exit 1
+    }
 }
 
 $Artifacts = Get-ChildItem $ReleaseDir -File

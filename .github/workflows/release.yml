@@ -33,10 +33,10 @@ jobs:
       is_prerelease: ${{ steps.resolve.outputs.is_prerelease }}
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Setup Node.js 22
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 22
 
@@ -104,21 +104,21 @@ jobs:
       RELEASE_VERSION: ${{ needs.verify-version.outputs.version }}
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Setup Node.js 22
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 22
           cache: npm
 
       - name: Setup Rust stable
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           components: clippy
 
       - name: Cache Rust build
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
       - name: Install dependencies and verify checks
         run: |
@@ -142,15 +142,20 @@ jobs:
           powershell -NoProfile -ExecutionPolicy Bypass -File .agents/skills/build-and-release/scripts/stage-ffmpeg-windows.ps1
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
 
-      - name: Build Windows portable package
+      - name: Build Windows NSIS installer and portable package
         run: |
-          powershell -NoProfile -ExecutionPolicy Bypass -File .agents/skills/build-and-release/scripts/build.ps1 -Version "$env:RELEASE_VERSION" -SkipVersionUpdate -SkipChecks
+          powershell -NoProfile -ExecutionPolicy Bypass -File .agents/skills/build-and-release/scripts/build.ps1 -Version "$env:RELEASE_VERSION" -Targets "windows,installer" -SkipVersionUpdate -SkipChecks
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
 
-      - name: Smoke verify Windows CLI, bundled FFmpeg, and ZIP contents
+      - name: Smoke verify Windows CLI, bundled FFmpeg, NSIS installer, and ZIP contents
         run: |
+          .\target\release\mesh-opt-cli.exe --version
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
           .\target\release\mesh-opt-cli.exe --help | Out-Null
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $setupPath = "build/release/alpha-mesh-optimizer-setup-v$env:RELEASE_VERSION.exe"
+          if (-not (Test-Path $setupPath) -or (Get-Item $setupPath).Length -le 0) { throw "Missing or empty $setupPath" }
+          Write-Host "Verified NSIS installer: $setupPath ($((Get-Item $setupPath).Length) bytes)"
           Add-Type -AssemblyName System.IO.Compression.FileSystem
           $zipPath = "build/release/alpha-mesh-optimizer-windows-v$env:RELEASE_VERSION.zip"
           if (-not (Test-Path $zipPath)) { throw "Missing $zipPath" }
@@ -172,11 +177,13 @@ jobs:
             $zip.Dispose()
           }
 
-      - name: Upload Windows artifact
-        uses: actions/upload-artifact@v4
+      - name: Upload Windows artifacts
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: release-windows
-          path: build/release/alpha-mesh-optimizer-windows-v*.zip
+          path: |
+            build/release/alpha-mesh-optimizer-setup-v*.exe
+            build/release/alpha-mesh-optimizer-windows-v*.zip
           if-no-files-found: error
 
   build-macos:
@@ -187,22 +194,22 @@ jobs:
       RELEASE_VERSION: ${{ needs.verify-version.outputs.version }}
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Setup Node.js 22
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 22
           cache: npm
 
       - name: Setup Rust stable (arm64 + x86_64)
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           targets: aarch64-apple-darwin,x86_64-apple-darwin
           components: clippy
 
       - name: Cache Rust build
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
       - name: Install dependencies and verify checks
         run: |
@@ -333,7 +340,7 @@ jobs:
           fi
 
       - name: Upload macOS artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: release-macos
           path: build/release/*
@@ -355,10 +362,10 @@ jobs:
       SKIP_B2: ${{ inputs.skip_b2 }}
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Download build artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           pattern: release-*
           merge-multiple: true
@@ -367,6 +374,7 @@ jobs:
       - name: Verify expected release artifacts
         run: |
           $expected = @(
+            "build/release/alpha-mesh-optimizer-setup-v$env:RELEASE_VERSION.exe",
             "build/release/alpha-mesh-optimizer-windows-v$env:RELEASE_VERSION.zip",
             "build/release/alpha-mesh-optimizer-macos-v$env:RELEASE_VERSION.dmg",
             "build/release/alpha-mesh-optimizer-macos-cli-v$env:RELEASE_VERSION.tar.gz"
@@ -386,6 +394,7 @@ jobs:
           GITHUB_SHA: ${{ github.sha }}
         run: |
           $files = @(
+            "build/release/alpha-mesh-optimizer-setup-v$env:RELEASE_VERSION.exe",
             "build/release/alpha-mesh-optimizer-windows-v$env:RELEASE_VERSION.zip",
             "build/release/alpha-mesh-optimizer-macos-v$env:RELEASE_VERSION.dmg",
             "build/release/alpha-mesh-optimizer-macos-cli-v$env:RELEASE_VERSION.tar.gz"
@@ -447,6 +456,7 @@ jobs:
           }
 
           $expectedNames = @(
+            "alpha-mesh-optimizer-setup-v$env:RELEASE_VERSION.exe",
             "alpha-mesh-optimizer-windows-v$env:RELEASE_VERSION.zip",
             "alpha-mesh-optimizer-macos-v$env:RELEASE_VERSION.dmg",
             "alpha-mesh-optimizer-macos-cli-v$env:RELEASE_VERSION.tar.gz"
@@ -457,6 +467,10 @@ jobs:
             $localSize = (Get-Item "build/release/$name").Length
             if ([int64]$asset.size -ne $localSize) {
               throw "CDN size mismatch for ${name}: manifest=$($asset.size), local=$localSize"
+            }
+            $localSha = (Get-FileHash -LiteralPath "build/release/$name" -Algorithm SHA256).Hash.ToLowerInvariant()
+            if (([string]$asset.sha256).ToLowerInvariant() -ne $localSha) {
+              throw "CDN sha256 mismatch for ${name}: manifest=$($asset.sha256), local=$localSha"
             }
             $head = Invoke-WebRequest -UseBasicParsing -Method Head -Uri $asset.browser_download_url -TimeoutSec 30
             if ($head.StatusCode -ne 200) {

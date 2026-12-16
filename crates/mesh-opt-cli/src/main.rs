@@ -45,7 +45,7 @@ impl From<CliVideoCodec> for VideoCodec {
 }
 
 #[derive(Parser)]
-#[command(name = "mesh-opt-cli", about = "ALPHA Mesh Optimizer headless CLI")]
+#[command(name = "mesh-opt-cli", version, about = "ALPHA Mesh Optimizer headless CLI")]
 struct Cli {
     #[command(subcommand)]
     command: Commands,

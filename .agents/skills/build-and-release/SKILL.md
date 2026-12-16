@@ -11,9 +11,9 @@ Build, verify, package, and publish **ALPHA Mesh Optimizer** (`tools/alpha-mesh-
 
 | Target | Output Artifact | Channel |
 |---|---|---|
-| `windows` *(default)* | `build/release/alpha-mesh-optimizer-windows-v<version>.zip` (`alpha-mesh-optimizer.exe` + `mesh-opt-cli.exe` + bundled LGPL `binaries/ffmpeg.exe` & `ffprobe.exe` + `THIRD_PARTY_NOTICES.md` + `README-QUICKSTART.txt`) | Backblaze B2 (`mesh-optimizer-app/releases/`) + GitHub Release |
+| `windows,installer` *(default)* | `build/release/alpha-mesh-optimizer-setup-v<version>.exe` (per-user NSIS Installer: GUI + CLI + `bin/mesh-opt-cli.cmd` on User `PATH` (`REG_EXPAND_SZ`) + `alpha-mesh-opt://serve` + `HKCU\...\Run` `--bridge-tray` + LGPL `binaries/ffmpeg.exe` & `ffprobe.exe`) **AND** `build/release/alpha-mesh-optimizer-windows-v<version>.zip` (Portable fallback + self-update payload for existing portable installs) | Backblaze B2 (`mesh-optimizer-app/releases/`) + GitHub Release |
+| `windows` | Portable ZIP only (`build/release/alpha-mesh-optimizer-windows-v<version>.zip`) | Local portable packaging |
 | `macos` *(GitHub Actions `macos-latest`)* | `alpha-mesh-optimizer-macos-v<version>.dmg` + `alpha-mesh-optimizer-macos-cli-v<version>.tar.gz` (Universal `arm64` + `x86_64`, with bundled Universal LGPL `ffmpeg` & `ffprobe`) | Backblaze B2 (`mesh-optimizer-app/releases/`) + GitHub Release |
-| `installer` | Same Windows ZIP + NSIS `.exe` / WiX `.msi` setup if installer toolchain (`makensis` / `candle`) is installed | Backblaze B2 + optional GitHub Release |
 | `cli` | Release check + `target/release/mesh-opt-cli.exe` verification only | Local target verification |
 
 ## Credentials & Environment
@@ -32,16 +32,16 @@ Before packaging (unless `-SkipChecks` is explicitly passed on `build.ps1`):
 
 ## Quick Start Commands
 
-### 1. Build Release Binary + Portable ZIP Only
+### 1. Build Release Binary + NSIS Installer + Portable ZIP
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass `
   -File ".\.agents\skills\build-and-release\scripts\build.ps1" `
-  -Version "1.0.0"
+  -Version "1.7.0"
 ```
 
 Options:
-- `-Targets "windows"` (default) or `"windows,installer"` or `"cli"`
+- `-Targets "windows,installer"` (default: NSIS `.exe` + Portable `.zip`), `"windows"` (ZIP only), or `"cli"`
 - `-SkipVersionUpdate` — keep current versions in `Cargo.toml`, `package.json`, `src-tauri/tauri.conf.json`
 - `-SkipChecks` — skip `cargo test`, `cargo clippy`, and `npm run build` (not recommended for releases)
 
@@ -78,13 +78,14 @@ powershell -NoProfile -ExecutionPolicy Bypass `
 - **Flow:**
   1. Bump `Cargo.toml`, `Cargo.lock`, `package.json`, and `src-tauri/tauri.conf.json` to `X.Y.Z` (e.g. run `build.ps1 -Version "X.Y.Z" -Targets "cli"` or update manifests + `cargo check`), commit, and push `main`.
   2. Create and push tag `vX.Y.Z` (`git tag vX.Y.Z && git push origin vX.Y.Z`).
-  3. `release.yml` verifies manifest version parity -> builds Windows x64 ZIP + macOS Universal `.dmg` & CLI `.tar.gz` -> publishes GitHub Release -> runs `upload-b2.ps1` on `windows-latest` (skipped automatically for prerelease tags containing `-` or `skip_b2=true`).
+  3. `release.yml` verifies manifest version parity -> builds Windows x64 NSIS Installer `.exe` & Portable `.zip` + macOS Universal `.dmg` & CLI `.tar.gz` -> publishes GitHub Release -> runs `upload-b2.ps1` on `windows-latest` (skipped automatically for prerelease tags containing `-` or `skip_b2=true`).
 - **macOS Gatekeeper note:** Builds without Apple Developer ID use ad-hoc signing (`signingIdentity: "-"`). macOS users run `xattr -cr "/Applications/ALPHA Mesh Optimizer.app"` once in Terminal if Gatekeeper warns.
 
 ## Storage & Retention on Backblaze B2
 
 - Remote manifest key on B2: `mesh-optimizer-app/version.json` (`https://download.giaiphapsangtao.com/file/alpha-studio/mesh-optimizer-app/version.json`, UTF-8 without BOM, `assets` array with `browser_download_url` + `size` + `sha256`). `browser_download_url` MUST start with `updater.rs::RELEASE_PREFIX` (`https://download.giaiphapsangtao.com/file/alpha-studio/mesh-optimizer-app/releases/`) and include a valid `sha256`, or installed clients will reject the update; always publish via `upload-b2.ps1` without overriding `CDN_BASE_URL`.
-- Binaries: `mesh-optimizer-app/releases/alpha-mesh-optimizer-windows-v<version>.zip` (and optional setup executable)
+- Binaries: `mesh-optimizer-app/releases/alpha-mesh-optimizer-setup-v<version>.exe` (primary NSIS Installer) + `mesh-optimizer-app/releases/alpha-mesh-optimizer-windows-v<version>.zip` (Portable & legacy self-updater) + macOS `.dmg` & CLI `.tar.gz`
+- NSIS Hooks (`src-tauri/nsis/hooks.nsh` + `bridge-setup.ps1`): `PREINSTALL` stops only `$INSTDIR`-scoped processes; `POSTINSTALL` writes `bin/mesh-opt-cli.cmd`, preserves `REG_EXPAND_SZ` when appending `$INSTDIR\bin` to `HKCU\Environment\Path`, registers `HKCU\Software\Classes\alpha-mesh-opt`, and registers `HKCU\...\Run\AlphaMeshOptimizer --bridge-tray`; `POSTUNINSTALL` cleans owned entries safely only after uninstall succeeds.
 - Retention: `upload-b2.ps1` keeps the **`KeepVersions` (default `3`)** newest semantic versions in `mesh-optimizer-app/releases/` and deletes older ones.
 - Backend B2 orphan cleanup (`alpha-studio-backend/server/routes/admin.js` `APP_RELEASE_PREFIXES`) allowlists `mesh-optimizer-app/` so release files are protected.
 
@@ -92,7 +93,8 @@ powershell -NoProfile -ExecutionPolicy Bypass `
 
 ```bash
 curl -s "https://download.giaiphapsangtao.com/file/alpha-studio/mesh-optimizer-app/version.json?t=$(date +%s)"
-curl -sI "https://download.giaiphapsangtao.com/file/alpha-studio/mesh-optimizer-app/releases/alpha-mesh-optimizer-windows-v1.0.0.zip"
+curl -sI "https://download.giaiphapsangtao.com/file/alpha-studio/mesh-optimizer-app/releases/alpha-mesh-optimizer-setup-v1.7.0.exe"
+curl -sI "https://download.giaiphapsangtao.com/file/alpha-studio/mesh-optimizer-app/releases/alpha-mesh-optimizer-windows-v1.7.0.zip"
 ```
 
-Confirm both return `HTTP/2 200` and `version.json` reports the released version and matching `size`.
+Confirm all return `HTTP/2 200` and `version.json` reports the released version, matching `size`, and valid 64-hex `sha256`.

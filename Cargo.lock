@@ -69,7 +69,7 @@ dependencies = [
 
 [[package]]
 name = "alpha-mesh-optimizer"
-version = "1.6.0"
+version = "1.7.0"
 dependencies = [
  "mesh-opt-core",
  "semver",
@@ -2309,7 +2309,7 @@ dependencies = [
 
 [[package]]
 name = "mesh-opt-cli"
-version = "1.6.0"
+version = "1.7.0"
 dependencies = [
  "clap",
  "mesh-opt-core",
@@ -2319,7 +2319,7 @@ dependencies = [
 
 [[package]]
 name = "mesh-opt-core"
-version = "1.6.0"
+version = "1.7.0"
 dependencies = [
  "aes-gcm",
  "base64 0.23.1",

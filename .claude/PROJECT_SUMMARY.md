@@ -1,6 +1,6 @@
 # PROJECT SUMMARY — ALPHA Mesh Optimizer
 
-**Last Updated:** 2026-12-16 · **Session:** 11 · **Setup baseline:** 2026-11-27 · **applied:** 2026-11-28 · **mode:** upgrade
+**Last Updated:** 2026-12-16 · **Session:** 13 · **Setup baseline:** 2026-11-27 · **applied:** 2026-11-28 · **mode:** upgrade
 
 > File này phản ánh **trạng thái hiện tại**. Không dùng làm changelog hay bug-fix log — lỗi im lặng ghi vào `.claude/IMPORTANT_FIXED_BUGS.md`; lỗi vặt không ghi đâu cả.
 
@@ -11,7 +11,7 @@
 ## 1. Tổng quan
 
 - **Loại:** Desktop App (Tauri v2, Windows x64 + macOS Universal) + Native Headless CLI (`mesh-opt-cli`).
-- **Artifact bàn giao:** Windows portable ZIP (`alpha-mesh-optimizer-windows-v<ver>.zip`), macOS Universal `.dmg` + CLI tarball (`alpha-mesh-optimizer-macos-v<ver>.dmg`, `alpha-mesh-optimizer-macos-cli-v<ver>.tar.gz`), và `mesh-optimizer-app/version.json` trên B2 CDN.
+- **Artifact bàn giao:** Windows NSIS Installer (`alpha-mesh-optimizer-setup-v<ver>.exe`, chính) + Windows Portable ZIP (`alpha-mesh-optimizer-windows-v<ver>.zip`, phụ/self-updater), macOS Universal `.dmg` + CLI tarball, và `mesh-optimizer-app/version.json` trên B2 CDN.
 - **Bằng chứng "xong":** `cargo test --workspace`, `cargo clippy --workspace --all-targets -- -D warnings`, `npm run build` pass + roundtrip `scripts/verify-led-studio-roundtrip.mjs` + kiểm tra artifact `.exe`/`.zip` hoặc HTTP 200 CDN khi release.
 - **Tech stack:** Rust (`mesh-opt-core`, `mesh-opt-cli`, Tauri v2), C bridge (`ufbx`), TypeScript + Vite (`src/`), PowerShell (`build-and-release`) · **Package manager:** `cargo` + `npm` · **Phân phối:** Backblaze B2 (`mesh-optimizer-app/`).
 
@@ -24,8 +24,8 @@
 | Weld, Simplify & Meshopt Encode | ✅ | `crates/mesh-opt-core/src/{weld,merge,meshopt_facade,pipeline}.rs` | `fit_web_budget` (bounds guard) + merge `--preserve-instances` (`schema: 2`), encode v0/v1 |
 | WebP/Universal Textures & GLB/.ledstudio Writer | ✅ | `crates/mesh-opt-core/src/{texture,glb_writer,pipeline,ledstudio}.rs` | `ExportCompatMode` (`universal` glTF 2.0 + JPEG/PNG · `meshopt` + WebP), `alphaMeshOptimizer`, cap `64/256 MiB` |
 | Offline Video Compression | ✅ | `crates/mesh-opt-core/src/video/*`, `scripts/stage-ffmpeg-*` | Bundled LGPL FFmpeg+FFprobe (Win + macOS Universal), H.264/VP9 + `alphaVideoOptimizer/1`, rescale `screens[].crop` |
-| CLI & Tauri Desktop UI | ✅ | `crates/mesh-opt-cli/src/main.rs`, `src-tauri/src/lib.rs`, `src/{main,theme}.ts` | VI/EN, theme, AES-256 `.ledstudio`, `--compat`, `--optimize-{characters,videos}`, `video-*`, `CancelToken` |
-| Local Bridge & Protocol | ✅ | `crates/mesh-opt-core/src/{bridge,protocol,types}.rs` | `127.0.0.1:47821` HTTP/SSE, `JobSlot`, CLI `serve`, GUI toggle, HKCU `alpha-mesh-opt://serve` |
+| CLI & Tauri Desktop UI | ✅ | `crates/mesh-opt-cli/src/main.rs`, `src-tauri/src/lib.rs`, `src/{main,theme,tour}.ts` | VI/EN, theme, Web Bridge Default ON, 2-col Empty State + SVG/HW/Recent, Spotlight Tour 4 bước (`?`), `.m2ts`, AES-256 `.ledstudio`, `CancelToken` |
+| Local Bridge, Tray & NSIS Installer | ✅ | `crates/mesh-opt-core/src/{bridge,protocol}.rs`, `src-tauri/{lib,updater}.rs`, `src-tauri/nsis/{hooks.nsh,bridge-setup.ps1}` | `127.0.0.1:47821`, System Tray + `--bridge-tray` (`HKCU\...\Run`), `bin/mesh-opt-cli.cmd` (`REG_EXPAND_SZ`), NSIS self-update |
 | Build & Release B2 + CI | ✅ | `.github/workflows/{ci,release}.yml`, `upload-b2.ps1` | CI Win+macOS; tag `v*.*.*` ⇒ Win ZIP + macOS `.dmg`/CLI, GitHub Release & B2 (keep 3) |
 | Update Checker & Self-update | ✅ | `src-tauri/src/{updater.rs,update.ps1}` | `check_update`; `install_update` tự cập nhật `sha256` (Win) / mở trang tải (macOS) |
 
@@ -48,7 +48,7 @@ crates/mesh-opt-core/src/                     Core Rust: ingest, ledstudio, anal
 crates/mesh-opt-core/vendor/ufbx/             C ufbx + ufbx_bridge.{h,c}
 crates/mesh-opt-cli/src/main.rs               Headless CLI (analyze, optimize, video-*, serve)
 src-tauri/                                    Tauri v2 shell, commands IPC, icons, capabilities
-src/                                          Frontend Vite/TS song ngữ (main.ts, i18n.ts, styles.css)
+src/                                          Frontend Vite/TS song ngữ (main.ts, tour.ts, theme.ts, i18n.ts, styles.css)
 scripts/verify-led-studio-roundtrip.mjs       Roundtrip CLI <-> LumiStage decoder
 .agents/skills/build-and-release/             Skill & scripts đóng gói / phát hành B2
 .claude/{IMPORTANT_FIXED_BUGS,SMOKE_TEST_CHECKLIST}.md  Bẫy im lặng & checklist kiểm tay
@@ -88,5 +88,4 @@ flowchart LR
 - Chưa có mục mở.
 
 ### 🟢 Thấp
-- [ ] Bộ cài NSIS/MSI: mới phát hành Portable ZIP trên Windows (chưa cấu hình `makensis`/`candle`).
 - [ ] Ký Apple Developer + notarization macOS `.dmg` (hiện ad-hoc `signingIdentity: "-"` + `xattr -cr`).

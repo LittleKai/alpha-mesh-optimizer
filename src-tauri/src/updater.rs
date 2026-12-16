@@ -55,6 +55,9 @@ pub struct UpdateInfo {
     #[serde(skip)]
     #[cfg_attr(not(windows), allow(dead_code))]
     sha256: String,
+    #[serde(skip)]
+    #[cfg_attr(not(windows), allow(dead_code))]
+    kind: String,
 }
 
 /// Validates the manifest against the pinned CDN prefix and compares versions.
@@ -64,6 +67,7 @@ fn pick_update_for(
     platform: &str,
     ext: &str,
     can_self_update: bool,
+    kind: &str,
 ) -> Result<UpdateInfo, String> {
     let m: Manifest = serde_json::from_str(manifest_json.trim_start_matches('\u{feff}'))
         .map_err(|e| format!("Invalid update manifest: {e}"))?;
@@ -78,6 +82,7 @@ fn pick_update_for(
         url: String::new(),
         size: 0,
         sha256: String::new(),
+        kind: kind.to_string(),
     };
     if latest <= cur {
         return Ok(info);
@@ -101,15 +106,26 @@ fn pick_update_for(
     Ok(info)
 }
 
+#[cfg(windows)]
+fn is_current_exe_nsis() -> bool {
+    std::env::current_exe()
+        .ok()
+        .is_some_and(|exe| mesh_opt_core::protocol::is_nsis_installed_exe(&exe))
+}
+
 #[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
 fn pick_update(manifest_json: &str, current: &str) -> Result<UpdateInfo, String> {
     #[cfg(windows)]
     {
-        pick_update_for(manifest_json, current, "windows", "zip", true)
+        if is_current_exe_nsis() {
+            pick_update_for(manifest_json, current, "setup", "exe", true, "nsis")
+        } else {
+            pick_update_for(manifest_json, current, "windows", "zip", true, "zip")
+        }
     }
     #[cfg(target_os = "macos")]
     {
-        pick_update_for(manifest_json, current, "macos", "dmg", false)
+        pick_update_for(manifest_json, current, "macos", "dmg", false, "dmg")
     }
     #[cfg(not(any(windows, target_os = "macos")))]
     {
@@ -221,6 +237,7 @@ pub fn download_and_stage() -> Result<(), String> {
             .env("AMO_URL", &info.url)
             .env("AMO_SIZE", info.size.to_string())
             .env("AMO_SHA256", &info.sha256)
+            .env("AMO_KIND", &info.kind)
             .env("AMO_EXE", GUI_EXE)
             .env("AMO_APP_DIR", app_dir)
             .env("AMO_PID", std::process::id().to_string());
@@ -259,18 +276,31 @@ mod tests {
     fn newer_official_release_is_available() {
         let name = "alpha-mesh-optimizer-windows-v1.1.0.zip";
         let url = format!("{RELEASE_PREFIX}{name}");
-        let info = pick_update_for(&manifest(name, "1.1.0", &url, SHA), "1.0.0", "windows", "zip", true)
+        let info = pick_update_for(&manifest(name, "1.1.0", &url, SHA), "1.0.0", "windows", "zip", true, "zip")
             .unwrap();
         assert!(info.available);
         assert!(info.can_self_update);
+        assert_eq!(info.kind, "zip");
         assert_eq!((info.url.as_str(), info.size), (url.as_str(), 10));
+    }
+
+    #[test]
+    fn nsis_install_selects_setup_exe_with_sha256() {
+        let name = "alpha-mesh-optimizer-setup-v1.7.0.exe";
+        let url = format!("{RELEASE_PREFIX}{name}");
+        let info = pick_update_for(&manifest(name, "1.7.0", &url, SHA), "1.6.0", "setup", "exe", true, "nsis")
+            .unwrap();
+        assert!(info.available);
+        assert!(info.can_self_update);
+        assert_eq!(info.kind, "nsis");
+        assert_eq!(info.url, url);
     }
 
     #[test]
     fn macos_dmg_release_is_available_without_self_update() {
         let name = "alpha-mesh-optimizer-macos-v1.3.0.dmg";
         let url = format!("{RELEASE_PREFIX}{name}");
-        let info = pick_update_for(&manifest(name, "1.3.0", &url, SHA), "1.2.0", "macos", "dmg", false)
+        let info = pick_update_for(&manifest(name, "1.3.0", &url, SHA), "1.2.0", "macos", "dmg", false, "dmg")
             .unwrap();
         assert!(info.available);
         assert!(!info.can_self_update);
@@ -282,12 +312,12 @@ mod tests {
         let name = "alpha-mesh-optimizer-windows-v1.0.0.zip";
         let url = format!("{RELEASE_PREFIX}{name}");
         assert!(
-            !pick_update_for(&manifest(name, "1.0.0", &url, ""), "1.0.0", "windows", "zip", true)
+            !pick_update_for(&manifest(name, "1.0.0", &url, ""), "1.0.0", "windows", "zip", true, "zip")
                 .unwrap()
                 .available
         );
         assert!(
-            !pick_update_for(&manifest(name, "0.9.0", &url, ""), "1.0.0", "windows", "zip", true)
+            !pick_update_for(&manifest(name, "0.9.0", &url, ""), "1.0.0", "windows", "zip", true, "zip")
                 .unwrap()
                 .available
         );
@@ -298,12 +328,12 @@ mod tests {
         let name = "alpha-mesh-optimizer-windows-v1.1.0.zip";
         let evil = "https://evil.example/alpha-mesh-optimizer-windows-v1.1.0.zip";
         assert!(
-            pick_update_for(&manifest(name, "1.1.0", evil, SHA), "1.0.0", "windows", "zip", true)
+            pick_update_for(&manifest(name, "1.1.0", evil, SHA), "1.0.0", "windows", "zip", true, "zip")
                 .is_err()
         );
         let url = format!("{RELEASE_PREFIX}{name}");
         assert!(
-            pick_update_for(&manifest(name, "1.1.0", &url, ""), "1.0.0", "windows", "zip", true)
+            pick_update_for(&manifest(name, "1.1.0", &url, ""), "1.0.0", "windows", "zip", true, "zip")
                 .is_err()
         );
     }
@@ -313,12 +343,12 @@ mod tests {
         let name = "alpha-mesh-optimizer-macos-v1.3.0.dmg";
         let evil = "https://evil.example/alpha-mesh-optimizer-macos-v1.3.0.dmg";
         assert!(
-            pick_update_for(&manifest(name, "1.3.0", evil, SHA), "1.2.0", "macos", "dmg", false)
+            pick_update_for(&manifest(name, "1.3.0", evil, SHA), "1.2.0", "macos", "dmg", false, "dmg")
                 .is_err()
         );
         let url = format!("{RELEASE_PREFIX}{name}");
         assert!(
-            pick_update_for(&manifest(name, "1.3.0", &url, ""), "1.2.0", "macos", "dmg", false)
+            pick_update_for(&manifest(name, "1.3.0", &url, ""), "1.2.0", "macos", "dmg", false, "dmg")
                 .is_err()
         );
     }

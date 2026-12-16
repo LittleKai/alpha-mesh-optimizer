@@ -12,7 +12,7 @@
     Semantic version string (e.g. "1.0.0" or "v1.0.0").
 
 .PARAMETER Targets
-    Comma-separated build targets: "windows" (default), "installer", "cli".
+    Comma-separated build targets: "windows,installer" (default: Portable ZIP + NSIS setup), "windows" (ZIP only), "cli".
 
 .PARAMETER SkipVersionUpdate
     Skip updating version fields in project manifests.
@@ -25,7 +25,7 @@ param(
     [Parameter(Mandatory = $true)]
     [string]$Version,
 
-    [string]$Targets = "windows",
+    [string]$Targets = "windows,installer",
 
     [switch]$SkipVersionUpdate,
 
@@ -179,35 +179,8 @@ if (Test-Path $ReleaseDir) {
 New-Item -ItemType Directory -Path $ReleaseDir -Force | Out-Null
 
 if ($BuildWindows) {
-    $BundleFlag = if ($BuildInstaller) { "" } else { " --no-bundle" }
-    Write-Step "Building Windows Desktop (release$BundleFlag)"
-
-    & cmd /c "npx tauri build$BundleFlag"
-    if ($LASTEXITCODE -ne 0) {
-        Write-Err "npx tauri build failed!"
-        exit 1
-    }
-
-    $GuiExe = Join-Path $ProjectRoot "target\release\alpha-mesh-optimizer.exe"
-    if (-not (Test-Path $GuiExe)) {
-        Write-Err "Desktop binary not found at $GuiExe"
-        exit 1
-    }
-
-    # --- Package portable ZIP (GUI + CLI + notices + quickstart) ---
-
-    $StageDir = Join-Path $ReleaseDir "portable-staging"
-    New-Item -ItemType Directory -Path $StageDir -Force | Out-Null
-
-    Copy-Item $GuiExe (Join-Path $StageDir "alpha-mesh-optimizer.exe") -Force
-    Copy-Item $CliExe (Join-Path $StageDir "mesh-opt-cli.exe") -Force
-
+    # --- Stage & verify bundled LGPL FFmpeg BEFORE Tauri NSIS bundle so both NSIS and Portable ZIP include it ---
     $NoticesPath = Join-Path $ProjectRoot "THIRD_PARTY_NOTICES.md"
-    if (Test-Path $NoticesPath) {
-        Copy-Item $NoticesPath (Join-Path $StageDir "THIRD_PARTY_NOTICES.md") -Force
-    }
-
-    # Bundled LGPL FFmpeg + FFprobe sidecar (auto-staged unless -SkipFfmpeg is passed)
     $BundledBinDir = Join-Path $ProjectRoot "binaries"
     $BundledFfmpeg = Join-Path $BundledBinDir "ffmpeg.exe"
     $BundledFfprobe = Join-Path $BundledBinDir "ffprobe.exe"
@@ -244,38 +217,113 @@ if ($BuildWindows) {
             Write-Err "Refusing to bundle GPL/nonfree FFmpeg build (found --enable-gpl or --enable-nonfree in -buildconf). Stage an LGPL build instead."
             exit 1
         }
+        $FfmpegSha = (Get-FileHash -LiteralPath $BundledFfmpeg -Algorithm SHA256).Hash.ToLowerInvariant()
+        $FfprobeSha = (Get-FileHash -LiteralPath $BundledFfprobe -Algorithm SHA256).Hash.ToLowerInvariant()
+        Write-Success "Verified LGPL FFmpeg sidecar (ffmpeg=$FfmpegSha, ffprobe=$FfprobeSha)"
+    } else {
+        Write-Host "[INFO] No binaries/ffmpeg.exe + ffprobe.exe staged; app will use system FFmpeg or user --ffmpeg-dir." -ForegroundColor Yellow
+    }
+
+    if ($BuildInstaller) {
+        $NsisOutDir = Join-Path $ProjectRoot "target\release\bundle\nsis"
+        if (Test-Path -LiteralPath $NsisOutDir) {
+            Remove-Item -LiteralPath $NsisOutDir -Recurse -Force
+        }
+        $NsisConfig = Join-Path $ProjectRoot "src-tauri\tauri.windows-nsis.conf.json"
+        if (-not (Test-Path -LiteralPath $NsisConfig)) {
+            Write-Err "Missing NSIS bundle config: $NsisConfig"
+            exit 1
+        }
+        $IncludeBundledFfmpeg = (-not $SkipFfmpeg -and $HasFfmpeg -and $HasFfprobe)
+        $TempNsisConfig = $null
+        $ConfigArg = "src-tauri/tauri.windows-nsis.conf.json"
+        if (-not $IncludeBundledFfmpeg) {
+            $TempNsisConfig = Join-Path $ProjectRoot "src-tauri\.tauri.windows-nsis.no-ffmpeg.conf.json"
+            $NoFfmpegJson = @"
+{
+  "bundle": {
+    "targets": ["nsis"],
+    "resources": {
+      "../target/release/mesh-opt-cli.exe": "mesh-opt-cli.exe",
+      "../THIRD_PARTY_NOTICES.md": "THIRD_PARTY_NOTICES.md"
+    },
+    "windows": {
+      "nsis": {
+        "installMode": "currentUser",
+        "installerHooks": "./nsis/hooks.nsh"
+      }
+    }
+  }
+}
+"@
+            Write-Utf8NoBom -FilePath $TempNsisConfig -Text $NoFfmpegJson
+            $ConfigArg = "src-tauri/.tauri.windows-nsis.no-ffmpeg.conf.json"
+        }
+        Write-Step "Building Windows Desktop + NSIS Installer (release)"
+        try {
+            & cmd /c "npx tauri build --bundles nsis --config $ConfigArg"
+            $TauriBuildExit = $LASTEXITCODE
+        } finally {
+            if ($TempNsisConfig -and (Test-Path -LiteralPath $TempNsisConfig)) {
+                Remove-Item -LiteralPath $TempNsisConfig -Force -ErrorAction SilentlyContinue
+            }
+        }
+        $global:LASTEXITCODE = $TauriBuildExit
+    } else {
+        Write-Step "Building Windows Desktop (release --no-bundle)"
+        & cmd /c "npx tauri build --no-bundle"
+    }
+    if ($LASTEXITCODE -ne 0) {
+        Write-Err "npx tauri build failed!"
+        exit 1
+    }
+
+    $GuiExe = Join-Path $ProjectRoot "target\release\alpha-mesh-optimizer.exe"
+    if (-not (Test-Path $GuiExe)) {
+        Write-Err "Desktop binary not found at $GuiExe"
+        exit 1
+    }
+
+    # --- Package portable ZIP (GUI + CLI + notices + quickstart) ---
+
+    $StageDir = Join-Path $ReleaseDir "portable-staging"
+    New-Item -ItemType Directory -Path $StageDir -Force | Out-Null
+
+    Copy-Item $GuiExe (Join-Path $StageDir "alpha-mesh-optimizer.exe") -Force
+    Copy-Item $CliExe (Join-Path $StageDir "mesh-opt-cli.exe") -Force
+
+    if (Test-Path $NoticesPath) {
+        Copy-Item $NoticesPath (Join-Path $StageDir "THIRD_PARTY_NOTICES.md") -Force
+    }
+
+    if (-not $SkipFfmpeg -and $HasFfmpeg -and $HasFfprobe) {
         $StageBinDir = Join-Path $StageDir "binaries"
         New-Item -ItemType Directory -Path $StageBinDir -Force | Out-Null
         Copy-Item -LiteralPath $BundledFfmpeg -Destination (Join-Path $StageBinDir "ffmpeg.exe") -Force
         Copy-Item -LiteralPath $BundledFfprobe -Destination (Join-Path $StageBinDir "ffprobe.exe") -Force
-        # Copy sibling shared LGPL DLLs and license notices when present.
         Get-ChildItem -LiteralPath $BundledBinDir -File | Where-Object {
             $_.Name -like "*.dll" -or $_.Name -like "LICENSE*" -or $_.Name -like "COPYING*"
         } | ForEach-Object {
             Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $StageBinDir $_.Name) -Force
         }
-        $FfmpegSha = (Get-FileHash -LiteralPath $BundledFfmpeg -Algorithm SHA256).Hash.ToLowerInvariant()
-        $FfprobeSha = (Get-FileHash -LiteralPath $BundledFfprobe -Algorithm SHA256).Hash.ToLowerInvariant()
-        Write-Success "Bundled LGPL FFmpeg sidecar staged (ffmpeg=$FfmpegSha, ffprobe=$FfprobeSha)"
-    } else {
-        Write-Host "[INFO] No binaries/ffmpeg.exe + ffprobe.exe staged; app will use system FFmpeg or user --ffmpeg-dir." -ForegroundColor Yellow
     }
 
     $QuickStart = @"
-ALPHA Mesh Optimizer v$SemVer — Portable Windows Package
+ALPHA Mesh Optimizer v$SemVer $([char]0x2014) Portable Windows Package
 ======================================================
 
-1. GUI Desktop App:
+1. GUI Desktop App & Local Web Bridge:
    Run 'alpha-mesh-optimizer.exe' (requires Windows 10/11 64-bit + Microsoft Edge WebView2 Runtime).
-   Drag & drop '.glb', '.gltf', '.fbx', '.obj', '.ledstudio' project files (plain, gzip, LUMIPAK1,
-   or AES-256-GCM LUMIENC1 with local unlock), or standalone video files ('.mp4', '.mov', '.webm',
-   '.mkv', '.m4v', '.avi') to analyze & optimize for ALPHA Creative LED Studio (LumiStage).
+   Turn on 'Web Bridge' in the top bar (127.0.0.1:47821) to connect with ALPHA Creative LED Studio Web.
+   (For 1-click install with automatic protocol registration, PATH CLI, and Windows autostart tray,
+   use 'alpha-mesh-optimizer-setup-v$SemVer.exe'.)
 
-2. Batch CLI:
-   mesh-opt-cli.exe optimize <input.fbx|.glb|.gltf|.obj> -o <output.glb> --ratio 0.5 --max-tex 2048
-   mesh-opt-cli.exe optimize <project.ledstudio> -o <project-optimized.ledstudio> --ratio 0.5 [--optimize-characters] [--optimize-videos]
-   mesh-opt-cli.exe video-analyze <clip.mp4>
-   mesh-opt-cli.exe video-optimize <clip.mp4> -o <clip-optimized.mp4> --max-height 1080 --max-fps 30 --crf 24 [--strip-audio]
+2. Batch CLI & Headless Local Bridge:
+   .\mesh-opt-cli.exe serve --port 47821
+   .\mesh-opt-cli.exe optimize <input.fbx|.glb|.gltf|.obj> -o <output.glb> --ratio 0.5 --max-tex 2048
+   .\mesh-opt-cli.exe optimize <project.ledstudio> -o <project-optimized.ledstudio> --ratio 0.5 [--optimize-characters] [--optimize-videos]
+   .\mesh-opt-cli.exe video-analyze <clip.mp4>
+   .\mesh-opt-cli.exe video-optimize <clip.mp4> -o <clip-optimized.mp4> --max-height 1080 --max-fps 30 --crf 24 [--strip-audio]
    (For encrypted .ledstudio files, set LEDSTUDIO_PASSWORD in environment or pass --password)
 
 3. Download & Documentation:
@@ -292,18 +340,17 @@ ALPHA Mesh Optimizer v$SemVer — Portable Windows Package
     Write-Success "Windows Portable ZIP: $ZipDest ($ZipSize MB)"
 
     if ($BuildInstaller) {
-        $NsisExe = Get-ChildItem -Path (Join-Path $ProjectRoot "target\release\bundle\nsis") -Filter "*.exe" -File -ErrorAction SilentlyContinue | Select-Object -First 1
-        if ($NsisExe) {
-            $SetupDest = Join-Path $ReleaseDir "alpha-mesh-optimizer-setup-v$SemVer.exe"
-            Copy-Item $NsisExe.FullName $SetupDest -Force
-            Write-Success "NSIS Installer: $SetupDest"
+        $NsisOutDir = Join-Path $ProjectRoot "target\release\bundle\nsis"
+        $NsisPattern = "*_${SemVer}_x64-setup.exe"
+        $NsisMatches = @(Get-ChildItem -Path $NsisOutDir -Filter $NsisPattern -File -ErrorAction SilentlyContinue)
+        if ($NsisMatches.Count -ne 1) {
+            Write-Err "Expected exactly 1 NSIS installer matching '$NsisPattern' in $NsisOutDir, found $($NsisMatches.Count)."
+            exit 1
         }
-        $MsiFile = Get-ChildItem -Path (Join-Path $ProjectRoot "target\release\bundle\msi") -Filter "*.msi" -File -ErrorAction SilentlyContinue | Select-Object -First 1
-        if ($MsiFile) {
-            $MsiDest = Join-Path $ReleaseDir "alpha-mesh-optimizer-setup-v$SemVer.msi"
-            Copy-Item $MsiFile.FullName $MsiDest -Force
-            Write-Success "MSI Installer: $MsiDest"
-        }
+        $SetupDest = Join-Path $ReleaseDir "alpha-mesh-optimizer-setup-v$SemVer.exe"
+        Copy-Item -LiteralPath $NsisMatches[0].FullName -Destination $SetupDest -Force
+        $SetupSize = [math]::Round((Get-Item $SetupDest).Length / 1MB, 2)
+        Write-Success "NSIS Installer: $SetupDest ($SetupSize MB)"
     }
 }
 

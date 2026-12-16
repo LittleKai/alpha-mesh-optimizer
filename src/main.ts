@@ -1,4 +1,5 @@
 import { Channel, invoke } from '@tauri-apps/api/core';
+import { listen } from '@tauri-apps/api/event';
 import { getCurrentWebview } from '@tauri-apps/api/webview';
 import { open, save } from '@tauri-apps/plugin-dialog';
 import { formatBytes, Lang, t } from './i18n';
@@ -11,6 +12,14 @@ import {
   syncNativeWindowTheme,
   ThemePreference,
 } from './theme';
+import {
+  closeOnboardingTour,
+  hasSeenTour,
+  isTourActive,
+  startOnboardingTour,
+  syncTourOverlay,
+  TourStepDef,
+} from './tour';
 
 interface HwAccelStatus {
   available: boolean;
@@ -36,6 +45,12 @@ interface ActiveJobInfo {
   owner: 'gui' | 'bridge';
   kind: string;
   filename: string;
+}
+
+interface AutostartStatus {
+  supported: boolean;
+  enabled: boolean;
+  command: string | null;
 }
 
 interface BridgeStatusSnapshot {
@@ -217,12 +232,62 @@ interface UpdateInfo {
 
 const LANG_STORAGE_KEY = 'alpha-mesh-opt:lang';
 const BRIDGE_PREF_STORAGE_KEY = 'alpha-mesh-opt:web-bridge-enabled';
+const RECENT_JOBS_STORAGE_KEY = 'alpha-mesh-opt:recent-jobs-v1';
+
+interface RecentJobEntry {
+  fileName: string;
+  kind: 'glb' | 'ledstudio' | 'video';
+  beforeBytes: number;
+  afterBytes: number;
+  savingsPct: number;
+  timestamp: number;
+}
 
 function loadBridgePreference(): boolean {
   try {
-    return localStorage.getItem(BRIDGE_PREF_STORAGE_KEY) === '1';
+    return localStorage.getItem(BRIDGE_PREF_STORAGE_KEY) !== '0';
   } catch {
-    return false;
+    return true;
+  }
+}
+
+function loadRecentJobs(): RecentJobEntry[] {
+  try {
+    const raw = localStorage.getItem(RECENT_JOBS_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed
+      .filter(
+        (item): item is RecentJobEntry =>
+          Boolean(item) &&
+          typeof item.fileName === 'string' &&
+          (item.kind === 'glb' || item.kind === 'ledstudio' || item.kind === 'video') &&
+          typeof item.beforeBytes === 'number' &&
+          Number.isFinite(item.beforeBytes) &&
+          typeof item.afterBytes === 'number' &&
+          Number.isFinite(item.afterBytes) &&
+          typeof item.savingsPct === 'number' &&
+          Number.isFinite(item.savingsPct) &&
+          typeof item.timestamp === 'number' &&
+          Number.isFinite(item.timestamp)
+      )
+      .slice(0, 3);
+  } catch {
+    return [];
+  }
+}
+
+function recordRecentJob(entry: RecentJobEntry): void {
+  const existing = loadRecentJobs().filter(
+    (item) => !(item.fileName === entry.fileName && item.kind === entry.kind)
+  );
+  const next = [entry, ...existing].slice(0, 3);
+  state.recentJobs = next;
+  try {
+    localStorage.setItem(RECENT_JOBS_STORAGE_KEY, JSON.stringify(next));
+  } catch {
+    // Ignore storage restriction.
   }
 }
 
@@ -289,6 +354,11 @@ const ICONS = {
   warnTriangle: `<svg class="icon callout-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3.8L21 19.5H3L12 3.8Z"/><path d="M12 9.5v4.2M12 16.5h.01"/></svg>`,
   errCircle: `<svg class="icon callout-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M15 9l-6 6M9 9l6 6"/></svg>`,
   download: `<svg class="icon icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 4v11M8.5 11.5L12 15l3.5-3.5"/><path d="M5 19h14"/></svg>`,
+  helpCircle: `<svg class="icon icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M9.6 9.5a2.6 2.6 0 0 1 4.9 1.1c0 1.8-2.5 2.2-2.5 3.6"/><circle cx="12" cy="17.2" r="0.6" fill="currentColor" stroke="none"/></svg>`,
+  plug: `<svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 3v4M15 3v4M6 7h12v4a6 6 0 0 1-12 0V7Z"/><path d="M12 17v4"/></svg>`,
+  externalLink: `<svg class="icon icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 5h5v5M10 14L19 5"/><path d="M19 14v4a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2h4"/></svg>`,
+  cpu: `<svg class="icon icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="6" y="6" width="12" height="12" rx="2"/><rect x="9.5" y="9.5" width="5" height="5" rx="0.8"/><path d="M9 2.5V6M15 2.5V6M9 18v3.5M15 18v3.5M2.5 9H6M2.5 15H6M18 9h3.5M18 15h3.5"/></svg>`,
+  layers: `<svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3L3 8l9 5 9-5-9-5Z"/><path d="M3 13l9 5 9-5"/><path d="M3 17.5l9 5 9-5"/></svg>`,
   flagVn: `<svg class="flag-icon" viewBox="0 0 18 12" aria-hidden="true"><rect width="18" height="12" fill="#da251d"/><polygon points="9,2.2 10.05,5.25 13.25,5.25 10.65,7.15 11.65,10.2 9,8.3 6.35,10.2 7.35,7.15 4.75,5.25 7.95,5.25" fill="#ffcd00"/></svg>`,
   flagEn: `<svg class="flag-icon" viewBox="0 0 18 12" aria-hidden="true"><rect width="18" height="12" fill="#012169"/><path d="M0 0L18 12M18 0L0 12" stroke="#fff" stroke-width="2.4"/><path d="M0 0L18 12M18 0L0 12" stroke="#c8102e" stroke-width="1.1"/><path d="M9 0V12M0 6H18" stroke="#fff" stroke-width="3.6"/><path d="M9 0V12M0 6H18" stroke="#c8102e" stroke-width="2"/></svg>`,
 };
@@ -299,6 +369,8 @@ const state = {
   caps: null as Capabilities | null,
   bridge: null as BridgeStatusSnapshot | null,
   bridgeBusy: false,
+  autostart: null as AutostartStatus | null,
+  autostartBusy: false,
   ffmpeg: null as FfmpegStatus | null,
   ffmpegChecked: false,
   inputPath: '',
@@ -335,7 +407,81 @@ const state = {
   updating: false,
   updateDialogOpen: false,
   updateDialogAutoShown: false,
+  recentJobs: loadRecentJobs() as RecentJobEntry[],
 };
+
+const TOUR_STEPS: TourStepDef[] = [
+  {
+    id: 'bridge',
+    selector: '#webBridgeBtn',
+    titleVi: 'Web Bridge tự bật sẵn (:47821)',
+    titleEn: 'Web Bridge Auto-Enabled (:47821)',
+    bodyVi:
+      'Cổng cục bộ 127.0.0.1:47821 giúp Alpha LED Studio Web gửi model 3D nặng & video về máy xử lý 100% offline. Khi bấm × đóng cửa sổ, ứng dụng sẽ thu gọn xuống khay hệ thống (System Tray) để giữ kết nối Web luôn sống.',
+    bodyEn:
+      'Localhost port 127.0.0.1:47821 lets Alpha LED Studio Web offload heavy 3D stages & videos to your machine 100% offline. Closing the window (×) minimizes to the System Tray so Web Bridge stays connected.',
+  },
+  {
+    id: 'autostart',
+    selector: '#autostartBtn',
+    titleVi: 'Chạy nền cùng Windows',
+    titleEn: 'Auto-Run in System Tray',
+    bodyVi:
+      'Bật tùy chọn này để mỗi lần khởi động Windows, Local Bridge tự sẵn sàng gọn nhẹ ở khay hệ thống — bạn chỉ cần mở thẳng trình duyệt mà không cần nhớ mở lại ứng dụng.',
+    bodyEn:
+      'Enable this so Local Bridge quietly starts in your System Tray when Windows boots — open the web studio anytime without having to launch the desktop app manually.',
+  },
+  {
+    id: 'open-web',
+    selector: '#openWebStudioBtn',
+    titleVi: 'Mở Alpha LED Studio Web 1 chạm',
+    titleEn: 'One-Click Alpha LED Studio Web',
+    bodyVi:
+      'Bấm nút này để mở thẳng sân khấu 3D trên trình duyệt và tự kích hoạt nhận diện Local Bridge tức thì. Nếu trình duyệt hỏi quyền Local Network Access lần đầu, chỉ cần chọn Cho phép (Allow).',
+    bodyEn:
+      'Click here to open the 3D stage in your browser and trigger instant Local Bridge detection. On first connection, click Allow if Chrome/Edge/Brave prompts for Local Network Access.',
+  },
+  {
+    id: 'dropzone',
+    selector: '#dropZone',
+    titleVi: 'Hoặc kéo thả trực tiếp tại đây',
+    titleEn: 'Or Drag & Drop Directly Here',
+    bodyVi:
+      'Kéo thả .FBX, .GLB, .OBJ, dự án .LEDSTUDIO hoặc Video 4K vào đây để xử lý thủ công hoàn toàn offline, tự kiểm tra và khóa từng bề mặt màn LED trước khi xuất.',
+    bodyEn:
+      'Drop .FBX, .GLB, .OBJ, .LEDSTUDIO projects, or 4K videos here for full manual offline optimization with per-mesh LED lock control before exporting.',
+  },
+];
+
+function launchOnboardingTour(restoreFocusTo?: HTMLElement | null): boolean {
+  if (state.busy || state.updating || state.passwordPrompt || state.updateDialogOpen) {
+    return false;
+  }
+  return startOnboardingTour({
+    getLang: () => state.lang,
+    steps: TOUR_STEPS,
+    restoreFocusTo: restoreFocusTo ?? null,
+  });
+}
+
+function maybeStartOnboardingTour(): void {
+  if (
+    hasSeenTour() ||
+    isTourActive() ||
+    state.caps?.startedByBridgeUrl ||
+    state.caps?.initialFile ||
+    state.analysis ||
+    state.videoAnalysis ||
+    state.busy ||
+    state.updating ||
+    state.passwordPrompt ||
+    state.updateDialogOpen ||
+    getUpdateDialog()?.open
+  ) {
+    return;
+  }
+  launchOnboardingTour();
+}
 
 function setThemePreference(pref: ThemePreference) {
   state.theme = pref;
@@ -384,7 +530,7 @@ function defaultOutPath(inPath: string, ext: 'glb' | 'ledstudio' | 'mp4' | 'webm
 }
 
 function isVideoFilePath(filePath: string): boolean {
-  return /\.(mp4|mov|webm|mkv|m4v|avi|ogv|ts|flv|wmv)$/i.test(filePath.trim());
+  return /\.(mp4|mov|webm|mkv|m4v|avi|ogv|ts|m2ts|flv|wmv)$/i.test(filePath.trim());
 }
 
 function formatDuration(secs: number): string {
@@ -398,6 +544,7 @@ function formatDuration(secs: number): string {
 
 async function analyzePath(filePath: string, password?: string | null) {
   if (!filePath || state.busy || state.updating) return;
+  closeOnboardingTour(false);
   const updDlg = getUpdateDialog();
   if (updDlg?.open) updDlg.close();
 
@@ -552,11 +699,12 @@ async function browseInputFile() {
           'mkv',
           'm4v',
           'avi',
+          'm2ts',
         ],
       },
       {
-        name: 'Video (.mp4, .mov, .webm, .mkv)',
-        extensions: ['mp4', 'mov', 'webm', 'mkv', 'm4v', 'avi'],
+        name: 'Video (.mp4, .mov, .webm, .mkv, .m2ts)',
+        extensions: ['mp4', 'mov', 'webm', 'mkv', 'm4v', 'avi', 'm2ts'],
       },
       { name: 'All Files', extensions: ['*'] },
     ],
@@ -618,6 +766,14 @@ async function runVideoOptimize() {
       onProgress,
     });
     state.videoResult = report;
+    recordRecentJob({
+      fileName: state.videoAnalysis.fileName,
+      kind: 'video',
+      beforeBytes: report.inputBytes,
+      afterBytes: report.outputBytes,
+      savingsPct: report.byteSavingsPct,
+      timestamp: Date.now(),
+    });
   } catch (err) {
     state.errorMsg = String(err);
   } finally {
@@ -716,6 +872,14 @@ async function runOptimize(mode: 'glb' | 'ledstudio' = 'glb') {
       onProgress,
     });
     state.result = report;
+    recordRecentJob({
+      fileName: state.analysis.fileName,
+      kind: report.outputKind === 'ledstudio' ? 'ledstudio' : 'glb',
+      beforeBytes: report.inputBytes,
+      afterBytes: report.outputBytes,
+      savingsPct: report.byteSavingsPct,
+      timestamp: Date.now(),
+    });
   } catch (err) {
     const msg = String(err);
     if (msg.startsWith('PASSWORD_REQUIRED:') || msg.startsWith('WRONG_PASSWORD:')) {
@@ -813,6 +977,7 @@ function syncUpdateDialog() {
 function openUpdateDialog() {
   const dialog = getUpdateDialog();
   if (!state.update || state.busy || state.updating) return;
+  closeOnboardingTour(false);
   if (!supportsNativeDialog(dialog)) {
     void installUpdate();
     return;
@@ -988,7 +1153,7 @@ function renderDropzoneHtml(L: Lang, a: AnalysisReport | null, v: VideoAnalysisR
         <div class="hero-emblem">${ICONS.upload}</div>
         <div class="hero-copy">
           <h2>${esc(t(L, 'Kéo thả mô hình 3D, dự án .ledstudio hoặc Video vào đây', 'Drop a 3D stage, .ledstudio project, or Video here'))}</h2>
-          <p>${esc(t(L, 'Tối ưu 100% offline từ ổ đĩa cục bộ: giảm lưới 3D Meshopt, nén WebP và giảm dung lượng video chuẩn WebGL2.', '100% offline local processing: Meshopt 3D decimation, WebP textures, and WebGL2-ready video compression.'))}</p>
+          <p>${esc(t(L, 'Tối ưu 100% offline từ ổ đĩa cục bộ: giảm lưới 3D Meshopt, nén texture WebP và tối ưu video LED chuẩn WebGL2.', '100% offline local processing: Meshopt 3D decimation, WebP textures, and WebGL2-ready LED video compression.'))}</p>
         </div>
         <div class="hero-actions">
           <button id="openBtn" type="button" class="btn primary" ${state.busy || state.updating ? 'disabled' : ''}>${ICONS.folderOpen}<span>${esc(t(L, 'Chọn File 3D / Video...', 'Open 3D / Video File...'))}</span></button>
@@ -998,31 +1163,7 @@ function renderDropzoneHtml(L: Lang, a: AnalysisReport | null, v: VideoAnalysisR
             <span class="format-chip">.FBX</span>
             <span class="format-chip">.OBJ</span>
             <span class="format-chip">.LEDSTUDIO</span>
-            <span class="format-chip">.MP4 / .MOV / .WEBM</span>
-          </div>
-          <div class="dropzone-note">${esc(t(L, 'File .skp (SketchUp): hãy Export sang .glb hoặc .fbx trước khi tối ưu.', '.skp (SketchUp): please Export to .glb or .fbx before optimizing.'))}</div>
-        </div>
-        <div class="hero-capabilities">
-          <div class="cap-item">
-            <div class="cap-icon">${ICONS.shield}</div>
-            <div>
-              <strong>${esc(t(L, 'Bảo vệ bề mặt LED UV', 'LED UV Surface Lock'))}</strong>
-              <span>${esc(t(L, 'Tự động khóa panel phẳng, màn LED và mesh có animation.', 'Auto-locks planar LED panels, screen meshes, and skinning.'))}</span>
-            </div>
-          </div>
-          <div class="cap-item">
-            <div class="cap-icon">${ICONS.sliders}</div>
-            <div>
-              <strong>${esc(t(L, 'Nén Meshopt & Texture WebP', 'Meshopt & WebP Pipeline'))}</strong>
-              <span>${esc(t(L, 'Giữ chuẩn LumiStage WebGL2 (64 MiB/view) và chuyển texture sang WebP.', 'Outputs EXT_meshopt_compression within 64 MiB/view caps with WebP textures.'))}</span>
-            </div>
-          </div>
-          <div class="cap-item">
-            <div class="cap-icon">${ICONS.film}</div>
-            <div>
-              <strong>${esc(t(L, 'Nén Video Rời & Nhúng .LEDSTUDIO', 'Standalone & .LEDSTUDIO Video'))}</strong>
-              <span>${esc(t(L, 'Hạ 4K/60fps về 1080p/720p H.264/VP9 faststart, tự động scale lại crop LED.', 'Downscales 4K/60fps to WebGL2 H.264/VP9 faststart and auto-rescales LED crops.'))}</span>
-            </div>
+            <span class="format-chip">.MP4 / .MOV / .MKV / .M2TS</span>
           </div>
         </div>
       </section>
@@ -1087,6 +1228,229 @@ function renderDropzoneHtml(L: Lang, a: AnalysisReport | null, v: VideoAnalysisR
         <span class="drop-hint-inline">${esc(t(L, 'Kéo thả file khác để thay thế', 'Drop another file to replace'))}</span>
         <button id="openBtn" type="button" class="btn" ${state.busy || state.updating ? 'disabled' : ''}>${ICONS.folderOpen}<span>${esc(t(L, 'Đổi File...', 'Change File...'))}</span></button>
       </div>
+    </section>
+  `;
+}
+
+function formatHwEncoderLabel(L: Lang): { text: string; ok: boolean } {
+  if (!state.ffmpegChecked) {
+    return { text: t(L, 'Đang dò...', 'Probing...'), ok: false };
+  }
+  if (!hasFfmpegAvailable()) {
+    return { text: t(L, 'Chưa khả dụng', 'Unavailable'), ok: false };
+  }
+  const hw = state.ffmpeg?.hwAccel;
+  if (hw?.available) {
+    const encoders = (hw.encoders ?? [])
+      .map((enc) => {
+        if (/nvenc/i.test(enc)) return 'NVENC';
+        if (/qsv/i.test(enc)) return 'QSV';
+        if (/amf/i.test(enc)) return 'AMF';
+        if (/videotoolbox/i.test(enc)) return 'VideoToolbox';
+        return enc;
+      })
+      .filter((v, i, arr) => arr.indexOf(v) === i);
+    const label = encoders.length > 0 ? encoders.slice(0, 2).join(' / ') : (hw.vendor || 'GPU HW');
+    return { text: label, ok: true };
+  }
+  return { text: 'CPU H.264', ok: true };
+}
+
+function renderBridgeDiagramSvg(L: Lang, running: boolean, port: number): string {
+  const linkColor = running ? 'var(--ok)' : 'var(--accent)';
+  const nodeWebTitle = esc(t(L, 'Alpha LED Studio', 'Alpha LED Studio'));
+  const nodeWebSub = esc(t(L, 'Trình duyệt WebGL2', 'WebGL2 Browser'));
+  const nodeMidTitle = esc(t(L, 'Local Bridge', 'Local Bridge'));
+  const nodeMidSub = esc(`127.0.0.1:${port}`);
+  const nodeMidTag = esc(t(L, '100% cục bộ', '100% local'));
+  const nodeAppTitle = esc(t(L, 'ALPHA Optimizer', 'ALPHA Optimizer'));
+  const nodeAppSub = esc('Rust + FFmpeg');
+
+  return `
+    <div class="bridge-diagram" aria-label="${esc(t(L, 'Sơ đồ kết nối Alpha LED Studio Web với Local Bridge và ALPHA Mesh Optimizer', 'Connection diagram between Alpha LED Studio Web, Local Bridge, and ALPHA Mesh Optimizer'))}">
+      <svg viewBox="0 0 540 104" role="img" aria-hidden="true">
+        <defs>
+          <marker id="bdArrow" viewBox="0 0 8 8" refX="6.5" refY="4" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+            <path d="M1 1.5L6.5 4L1 6.5" fill="none" stroke="${linkColor}" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" />
+          </marker>
+        </defs>
+
+        <line x1="164" y1="52" x2="196" y2="52" stroke="${linkColor}" stroke-width="1.8" stroke-dasharray="4 3" marker-start="url(#bdArrow)" marker-end="url(#bdArrow)" />
+        <line x1="344" y1="52" x2="376" y2="52" stroke="${linkColor}" stroke-width="1.8" stroke-dasharray="4 3" marker-start="url(#bdArrow)" marker-end="url(#bdArrow)" />
+
+        <rect x="8" y="16" width="152" height="72" rx="10" fill="var(--bg-subtle)" stroke="var(--border-default)" stroke-width="1.2" />
+        <text x="84" y="45" text-anchor="middle" fill="var(--text-primary)" font-size="12.5" font-weight="600">${nodeWebTitle}</text>
+        <text x="84" y="65" text-anchor="middle" fill="var(--text-tertiary)" font-size="11">${nodeWebSub}</text>
+
+        <rect x="200" y="12" width="140" height="80" rx="11" fill="${running ? 'var(--ok-soft)' : 'var(--accent-soft)'}" stroke="${running ? 'var(--ok-border)' : 'var(--accent-border)'}" stroke-width="1.4" />
+        <circle cx="222" cy="34" r="4" fill="${running ? 'var(--ok)' : 'var(--text-tertiary)'}" />
+        <text x="276" y="38" text-anchor="middle" fill="var(--text-primary)" font-size="12.5" font-weight="600">${nodeMidTitle}</text>
+        <text x="270" y="57" text-anchor="middle" fill="${running ? 'var(--ok-text)' : 'var(--accent)'}" font-size="11.5" font-weight="600" font-family="var(--font-mono)">${nodeMidSub}</text>
+        <text x="270" y="75" text-anchor="middle" fill="var(--text-secondary)" font-size="10.5">${nodeMidTag}</text>
+
+        <rect x="380" y="16" width="152" height="72" rx="10" fill="var(--bg-subtle)" stroke="var(--border-default)" stroke-width="1.2" />
+        <text x="456" y="45" text-anchor="middle" fill="var(--text-primary)" font-size="12.5" font-weight="600">${nodeAppTitle}</text>
+        <text x="456" y="65" text-anchor="middle" fill="var(--text-tertiary)" font-size="11">${nodeAppSub}</text>
+      </svg>
+    </div>
+  `;
+}
+
+function renderEmptyHomeExtrasHtml(L: Lang): string {
+  const bridgeRunning = Boolean(state.bridge?.running);
+  const bridgePort = state.bridge?.port ?? 47821;
+  const cpuText = state.caps?.cpuThreads
+    ? t(L, `${state.caps.cpuThreads} luồng`, `${state.caps.cpuThreads} threads`)
+    : '—';
+  const ffmpegOk = hasFfmpegAvailable();
+  const ffmpegText = !state.ffmpegChecked
+    ? t(L, 'Đang kiểm tra...', 'Checking...')
+    : ffmpegOk
+      ? state.ffmpeg?.source === 'bundled'
+        ? t(L, 'Tích hợp sẵn', 'Bundled')
+        : t(L, 'Sẵn sàng', 'Ready')
+      : t(L, 'Chưa phát hiện', 'Not found');
+  const gpu = formatHwEncoderLabel(L);
+  const trayOk = Boolean(state.autostart?.supported && state.autostart.enabled);
+  const trayText = state.autostart?.supported
+    ? state.autostart.enabled
+      ? t(L, 'Bật (System Tray)', 'On (System Tray)')
+      : t(L, 'Tắt', 'Off')
+    : t(L, 'Khay hệ thống', 'System Tray');
+
+  const recentJobs = state.recentJobs;
+
+  return `
+    <section class="home-grid" aria-label="${esc(t(L, 'Hướng dẫn kết nối & định dạng hỗ trợ', 'Web Bridge connection and supported formats'))}">
+      <article class="panel home-card home-bridge-card">
+        <div class="panel-head">
+          <div class="panel-title">
+            ${ICONS.plug}
+            <h2>${esc(t(L, 'Kết nối với Alpha LED Studio Web', 'Connect with Alpha LED Studio Web'))}</h2>
+          </div>
+          <span class="home-bridge-badge tabular ${bridgeRunning ? 'is-on' : 'is-off'}">
+            <span class="bridge-dot" aria-hidden="true"></span>
+            ${esc(
+              bridgeRunning
+                ? t(L, `Đang sẵn sàng :${bridgePort}`, `Ready :${bridgePort}`)
+                : t(L, 'Đang tắt — bấm bật để nối Web', 'Off — enable to connect Web')
+            )}
+          </span>
+        </div>
+
+        ${renderBridgeDiagramSvg(L, bridgeRunning, bridgePort)}
+
+        <ol class="home-steps">
+          <li>
+            <span class="home-step-num tabular">1</span>
+            <span>${esc(t(L, `Web Bridge tự bật sẵn trên cổng cục bộ 127.0.0.1:${bridgePort} — mọi tệp 3D & video xử lý 100% trên máy bạn.`, `Web Bridge starts automatically on 127.0.0.1:${bridgePort} — all 3D models & videos stay 100% local.`))}</span>
+          </li>
+          <li>
+            <span class="home-step-num tabular">2</span>
+            <span>${esc(t(L, 'Bấm "Mở Alpha LED Studio Web" để vào sân khấu 3D và tự động nhận diện Local Bridge.', 'Click "Open Alpha LED Studio Web" to launch the 3D stage and pair Local Bridge automatically.'))}</span>
+          </li>
+          <li>
+            <span class="home-step-num tabular">3</span>
+            <span>${esc(t(L, 'Kéo thả file .FBX, .GLB nặng hoặc Video 4K vào Web — app tự nén và nạp thẳng lên màn hình LED.', 'Drop heavy .FBX/.GLB models or 4K videos in Web — the app optimizes and loads them straight onto LED walls.'))}</span>
+          </li>
+        </ol>
+
+        <p class="home-bridge-note">${esc(t(L, 'Mẹo: Lần đầu kết nối từ Chrome/Edge/Brave, bấm Cho phép (Local Network Access). Đóng cửa sổ × sẽ thu gọn xuống khay hệ thống để giữ Web Bridge luôn sống.', 'Tip: On first connect in Chrome/Edge/Brave, click Allow (Local Network Access). Closing the window × minimizes to System Tray to keep Web Bridge alive.'))}</p>
+
+        <div class="home-cta-row">
+          <button id="homeOpenWebBtn" type="button" class="btn primary small">${ICONS.externalLink}<span>${esc(t(L, 'Mở Alpha LED Studio Web', 'Open Alpha LED Studio Web'))}</span></button>
+          <button id="homeStartTourBtn" type="button" class="btn small">${ICONS.helpCircle}<span>${esc(t(L, 'Xem hướng dẫn (Tour)', 'Quick Tour'))}</span></button>
+          ${
+            !bridgeRunning
+              ? `<button id="homeStartBridgeBtn" type="button" class="btn small" ${state.bridgeBusy ? 'disabled' : ''}><span>${esc(t(L, 'Bật Web Bridge', 'Enable Web Bridge'))}</span></button>`
+              : ''
+          }
+        </div>
+      </article>
+
+      <article class="panel home-card home-guide-card">
+        <div class="panel-head">
+          <div class="panel-title">
+            ${ICONS.layers}
+            <h2>${esc(t(L, 'Sổ tay định dạng & Phần cứng máy', 'Format Guide & Local Readiness'))}</h2>
+          </div>
+        </div>
+
+        <ul class="format-guide-list">
+          <li class="format-guide-item">
+            <div class="format-guide-icon">${ICONS.cube}</div>
+            <div class="format-guide-copy">
+              <div class="format-guide-head"><span class="format-chip">.FBX · .GLB · .OBJ</span></div>
+              <p>${esc(t(L, 'Giảm lưới Meshopt + nén texture WebP, tự khóa mặt phẳng màn LED để không vỡ UV.', 'Meshopt decimation + WebP textures, auto-locking planar LED faces to protect UVs.'))}</p>
+            </div>
+          </li>
+          <li class="format-guide-item">
+            <div class="format-guide-icon">${ICONS.shield}</div>
+            <div class="format-guide-copy">
+              <div class="format-guide-head"><span class="format-chip">.LEDSTUDIO</span></div>
+              <p>${esc(t(L, 'Tối ưu trọn bộ sân khấu, nhân vật 3D & video nhúng (hỗ trợ tệp mã hóa AES-256).', 'Repacks stage, custom characters & embedded videos (supports AES-256 encrypted projects).'))}</p>
+            </div>
+          </li>
+          <li class="format-guide-item">
+            <div class="format-guide-icon">${ICONS.film}</div>
+            <div class="format-guide-copy">
+              <div class="format-guide-head"><span class="format-chip">.MP4 · .MOV · .MKV · .M2TS</span></div>
+              <p>${esc(t(L, 'Hạ 4K/60fps về 1080p/720p H.264 +faststart bằng FFmpeg tích hợp, tự giữ crop LED.', 'Downscales 4K/60fps to 1080p/720p H.264 +faststart via bundled FFmpeg, preserving LED crops.'))}</p>
+            </div>
+          </li>
+          <li class="format-guide-item is-note">
+            <div class="format-guide-icon">${ICONS.sliders}</div>
+            <div class="format-guide-copy">
+              <div class="format-guide-head">
+                <span class="format-chip">.SKP</span>
+                <span class="format-subtag">${esc(t(L, 'SketchUp', 'SketchUp'))}</span>
+              </div>
+              <p>${esc(t(L, 'Export sang .FBX hoặc .GLB từ SketchUp trước khi thả vào đây.', 'Export to .FBX or .GLB inside SketchUp before dropping here.'))}</p>
+            </div>
+          </li>
+        </ul>
+
+        <div class="hw-readiness-section">
+          <div class="hw-readiness-title">${ICONS.cpu}<span>${esc(t(L, 'Sẵn sàng phần cứng cục bộ', 'Local Hardware Readiness'))}</span></div>
+          <div class="hw-readiness-grid tabular">
+            <div class="hw-cell">
+              <small>CPU</small>
+              <strong>${esc(cpuText)}</strong>
+            </div>
+            <div class="hw-cell ${ffmpegOk ? 'is-ok' : ''}">
+              <small>FFmpeg</small>
+              <strong>${esc(ffmpegText)}</strong>
+            </div>
+            <div class="hw-cell ${gpu.ok ? 'is-ok' : ''}">
+              <small>${esc(t(L, 'GPU Video', 'GPU Video'))}</small>
+              <strong>${esc(gpu.text)}</strong>
+            </div>
+            <div class="hw-cell ${trayOk ? 'is-ok' : ''}">
+              <small>${esc(t(L, 'Chạy nền', 'Background'))}</small>
+              <strong>${esc(trayText)}</strong>
+            </div>
+          </div>
+        </div>
+
+        ${
+          recentJobs.length > 0
+            ? `<div class="recent-jobs-section">
+                <div class="hw-readiness-title"><span>${esc(t(L, 'Tối ưu gần đây', 'Recent Optimizations'))}</span></div>
+                <ul class="recent-jobs-list tabular">
+                  ${recentJobs
+                    .map(
+                      (job) => `<li class="recent-job-row">
+                        <span class="recent-job-name" title="${esc(job.fileName)}">${esc(job.fileName)}</span>
+                        <span class="recent-job-meta">${esc(formatBytes(job.beforeBytes))} → <b>${esc(formatBytes(job.afterBytes))}</b></span>
+                        <span class="delta-badge">${job.savingsPct >= 0 ? `-${job.savingsPct}%` : `+${Math.abs(job.savingsPct)}%`}</span>
+                      </li>`
+                    )
+                    .join('')}
+                </ul>
+              </div>`
+            : ''
+        }
+      </article>
     </section>
   `;
 }
@@ -1218,7 +1582,7 @@ function render() {
         <div class="topbar-row">
           <div class="brand-title-row">
             <h1>ALPHA Mesh Optimizer</h1>
-            <span class="version-badge tabular">v${esc(state.caps?.version ?? '1.0.1')}</span>
+            <span class="version-badge tabular">v${esc(state.caps?.version ?? '1.7.0')}</span>
           </div>
           <div class="topbar-actions">
             ${
@@ -1241,8 +1605,8 @@ function render() {
                 state.bridge?.running
                   ? t(
                       L,
-                      `Local Web Bridge đang bật trên 127.0.0.1:${state.bridge.port} cho ALPHA LED Studio Web. Bấm để tắt.`,
-                      `Local Web Bridge is active on 127.0.0.1:${state.bridge.port} for ALPHA LED Studio Web. Click to stop.`
+                      `Local Web Bridge đang bật trên 127.0.0.1:${state.bridge.port}. Đóng cửa sổ sẽ thu gọn xuống khay hệ thống để giữ kết nối Web. Bấm để tắt.`,
+                      `Local Web Bridge is active on 127.0.0.1:${state.bridge.port}. Closing the window minimizes to System Tray to keep Web Bridge alive. Click to stop.`
                     )
                   : t(
                       L,
@@ -1255,6 +1619,39 @@ function render() {
                 ? t(L, `Web Bridge :${state.bridge.port}`, `Web Bridge :${state.bridge.port}`)
                 : t(L, 'Web Bridge: Tắt', 'Web Bridge: Off')
             )}</span></button>
+            ${
+              state.autostart?.supported
+                ? `<button
+                    id="autostartBtn"
+                    type="button"
+                    class="btn small bridge-pill${state.autostart.enabled ? ' is-on' : ''}"
+                    ${state.autostartBusy ? 'disabled' : ''}
+                    title="${esc(
+                      t(
+                        L,
+                        'Tự khởi động ngầm Local Bridge ở khay hệ thống khi mở Windows để ALPHA LED Studio Web kết nối tức thì.',
+                        'Auto-start Local Bridge quietly in the System Tray with Windows for instant ALPHA LED Studio Web connection.'
+                      )
+                    )}"
+                  ><span>${esc(
+                    state.autostart.enabled
+                      ? t(L, 'Chạy nền: Bật', 'Auto-run: On')
+                      : t(L, 'Chạy nền: Tắt', 'Auto-run: Off')
+                  )}</span></button>`
+                : ''
+            }
+            <button
+              id="openWebStudioBtn"
+              type="button"
+              class="btn small"
+              title="${esc(
+                t(
+                  L,
+                  'Mở Alpha LED Studio Web và tự động kết nối Local Bridge',
+                  'Open Alpha LED Studio Web and connect Local Bridge automatically'
+                )
+              )}"
+            ><span>${esc(t(L, 'Mở LED Studio Web', 'Open LED Studio Web'))}</span></button>
             <span class="status-pill tabular"><span class="status-dot" aria-hidden="true"></span>${esc(t(L, `Offline · ${state.caps?.cpuThreads ?? '-'} luồng`, `Offline · ${state.caps?.cpuThreads ?? '-'} threads`))}</span>
             ${renderThemeSwitcherHtml(L)}
             <button id="langToggle" type="button" class="btn small lang-btn" title="${esc(t(L, 'Chuyển sang tiếng Anh', 'Switch to Vietnamese'))}">${
@@ -1262,6 +1659,7 @@ function render() {
                 ? `${ICONS.flagEn}<span>EN</span>`
                 : `${ICONS.flagVn}<span>VI</span>`
             }</button>
+            <button id="tourHelpBtn" type="button" class="btn small icon-btn" aria-label="${esc(t(L, 'Xem hướng dẫn nhanh (Tour)', 'Quick Guided Tour'))}" title="${esc(t(L, 'Xem hướng dẫn nhanh (Tour)', 'Quick Guided Tour'))}">${ICONS.helpCircle}</button>
           </div>
         </div>
         <p class="brand-subtitle">${esc(t(L, 'Tối ưu sân khấu 3D cỡ lớn (80 MB – 2+ GB) & Video LED · Xuất GLB Meshopt / .LEDSTUDIO / MP4 WebGL2', 'Optimize large 3D stages (80 MB – 2+ GB) & LED Videos · Export Meshopt GLB / .LEDSTUDIO / WebGL2 MP4'))}</p>
@@ -1659,11 +2057,12 @@ function render() {
       `
         : v
           ? renderVideoWorkspaceHtml(L, v)
-          : ''
+          : renderEmptyHomeExtrasHtml(L)
     }
   `;
 
   wireEvents();
+  syncTourOverlay(true);
   const updDlg = getUpdateDialog();
   if (
     state.updateDialogOpen &&
@@ -1715,11 +2114,35 @@ function wireEvents() {
     document.documentElement.lang = state.lang;
     render();
   });
+  document.getElementById('tourHelpBtn')?.addEventListener('click', (ev) => {
+    launchOnboardingTour(ev.currentTarget as HTMLElement);
+  });
+  document.getElementById('homeStartTourBtn')?.addEventListener('click', (ev) => {
+    launchOnboardingTour(ev.currentTarget as HTMLElement);
+  });
+  document.getElementById('homeOpenWebBtn')?.addEventListener('click', () => {
+    void invoke('open_led_studio_web').catch((err) => {
+      state.errorMsg = String(err);
+      render();
+    });
+  });
+  document.getElementById('homeStartBridgeBtn')?.addEventListener('click', () => {
+    void toggleWebBridge();
+  });
   document.getElementById('updateBtn')?.addEventListener('click', () => {
     openUpdateDialog();
   });
   document.getElementById('webBridgeBtn')?.addEventListener('click', () => {
     void toggleWebBridge();
+  });
+  document.getElementById('autostartBtn')?.addEventListener('click', () => {
+    void toggleAutostart();
+  });
+  document.getElementById('openWebStudioBtn')?.addEventListener('click', () => {
+    void invoke('open_led_studio_web').catch((err) => {
+      state.errorMsg = String(err);
+      render();
+    });
   });
   document.getElementById('cancelBridgeJobBtn')?.addEventListener('click', () => {
     void invoke<boolean>('cancel_bridge_job').then(() => refreshBridgeStatus());
@@ -1967,6 +2390,22 @@ async function toggleWebBridge(): Promise<void> {
   }
 }
 
+async function toggleAutostart(): Promise<void> {
+  if (state.autostartBusy || !state.autostart?.supported) return;
+  state.autostartBusy = true;
+  render();
+  try {
+    state.autostart = await invoke<AutostartStatus>('set_autostart_enabled_cmd', {
+      enabled: !state.autostart.enabled,
+    });
+  } catch (err) {
+    state.errorMsg = String(err);
+  } finally {
+    state.autostartBusy = false;
+    render();
+  }
+}
+
 async function boot() {
   bindSystemThemeListeners(() => state.theme);
   void syncNativeWindowTheme(state.theme, () => state.theme);
@@ -1977,7 +2416,7 @@ async function boot() {
   } catch (err) {
     console.debug('get_capabilities unavailable, using fallback:', err);
     state.caps = {
-      version: '1.0.1',
+      version: '1.7.0',
       supportedExtensions: ['.glb', '.gltf', '.fbx', '.obj', '.ledstudio'],
       cpuThreads: 4,
       initialFile: null,
@@ -1986,12 +2425,14 @@ async function boot() {
   render();
 
   const rerenderForFfmpegStatus = () => {
-    if (
-      !state.analysis?.isLedstudio ||
-      state.analysis.videoCount <= 0 ||
-      state.busy ||
-      state.passwordPrompt
-    ) {
+    if (state.busy || state.passwordPrompt) {
+      return;
+    }
+    if (!state.analysis && !state.videoAnalysis) {
+      render();
+      return;
+    }
+    if (!state.analysis?.isLedstudio || state.analysis.videoCount <= 0) {
       return;
     }
     const active = document.activeElement as HTMLInputElement | null;
@@ -2010,8 +2451,8 @@ async function boot() {
     }
   };
 
-  // Sync Web Bridge status (auto-start only if user opted in previously or woken via alpha-mesh-opt://serve)
-  invoke<BridgeStatusSnapshot>('get_bridge_status')
+  // Sync Web Bridge status (Default ON unless user explicitly disabled it via '0')
+  const bridgeInit = invoke<BridgeStatusSnapshot>('get_bridge_status')
     .then(async (bs) => {
       state.bridge = bs;
       if (!bs.running && (loadBridgePreference() || state.caps?.startedByBridgeUrl)) {
@@ -2027,6 +2468,26 @@ async function boot() {
   window.setInterval(() => {
     void refreshBridgeStatus(true);
   }, 1800);
+
+  const autostartInit = invoke<AutostartStatus>('get_autostart_status_cmd')
+    .then((as) => {
+      state.autostart = as;
+      render();
+    })
+    .catch((err) => console.debug('get_autostart_status_cmd skipped:', err));
+
+  void listen<AutostartStatus>('autostart-changed', (ev) => {
+    state.autostart = ev.payload;
+    if (!state.busy && !state.passwordPrompt) {
+      render();
+    }
+  }).catch((err) => console.debug('autostart-changed listener skipped:', err));
+
+  void Promise.allSettled([bridgeInit, autostartInit]).then(() => {
+    window.setTimeout(() => {
+      maybeStartOnboardingTour();
+    }, 350);
+  });
 
   // Probe FFmpeg & HW encoders asynchronously after first paint so startup UI is instant.
   invoke<FfmpegStatus>('get_ffmpeg_status')
@@ -2046,8 +2507,8 @@ async function boot() {
             state.optimizeVideos = true;
           }
         }
-        rerenderForFfmpegStatus();
       }
+      rerenderForFfmpegStatus();
     })
     .catch((err) => {
       state.ffmpegChecked = true;

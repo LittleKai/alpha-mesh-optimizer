@@ -34,7 +34,8 @@ pub fn is_video_path(path: &Path) -> bool {
         .is_some_and(|ext| {
             matches!(
                 ext.to_ascii_lowercase().as_str(),
-                "mp4" | "mov" | "webm" | "mkv" | "m4v" | "avi" | "ogv" | "ts" | "flv" | "wmv"
+                "mp4" | "mov" | "webm" | "mkv" | "m4v" | "avi" | "ogv" | "ts" | "m2ts" | "flv"
+                    | "wmv"
             )
         })
 }
@@ -167,4 +168,18 @@ where
     F: FnMut(ProgressEvent),
 {
     optimize_video_file_with_info(in_path, out_path, cfg, None, cancel, on_progress)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn is_video_path_accepts_m2ts_and_rejects_meshes() {
+        assert!(is_video_path(Path::new("clip.m2ts")));
+        assert!(is_video_path(Path::new("CLIP.M2TS")));
+        assert!(is_video_path(Path::new("stage.mp4")));
+        assert!(!is_video_path(Path::new("stage.glb")));
+        assert!(!is_video_path(Path::new("project.ledstudio")));
+    }
 }

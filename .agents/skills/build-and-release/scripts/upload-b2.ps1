@@ -194,6 +194,10 @@ Write-Step "Uploading release artifacts to B2 ($AppPrefix/)"
 $AssetsList = @()
 
 foreach ($f in $Files) {
+    if ($f.Length -le 0) {
+        Write-Err "Refusing to upload empty artifact: $($f.FullName)"
+        exit 1
+    }
     $RemoteKey = "$AppPrefix/releases/$($f.Name)"
     $MimeType = switch ($f.Extension.ToLowerInvariant()) {
         ".zip" { "application/zip" }
@@ -208,6 +212,10 @@ foreach ($f in $Files) {
 
     $PublicUrl = "$CdnBase/$RemoteKey"
     $Sha256 = (Get-FileHash -LiteralPath $f.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+    if ($Sha256.Length -ne 64) {
+        Write-Err "Failed to compute valid SHA-256 for $($f.FullName)"
+        exit 1
+    }
     $AssetsList += [ordered]@{
         name                 = $f.Name
         browser_download_url = $PublicUrl

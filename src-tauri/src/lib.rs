@@ -4,8 +4,10 @@ use mesh_opt_core::bridge::{
 };
 use mesh_opt_core::pipeline::{analyze_file_with_password, optimize_file};
 use mesh_opt_core::protocol::{
-    get_protocol_status, parse_bridge_url, read_running_gui_pid, register_protocol_handler,
-    remove_gui_pid, request_gui_bridge_wake, take_gui_bridge_wake, write_gui_pid, ProtocolStatus,
+    get_autostart_status, get_protocol_status, parse_bridge_url, read_running_gui_pid,
+    register_protocol_handler, register_protocol_handler_auto, remove_gui_pid,
+    request_gui_bridge_wake, request_gui_show, set_autostart_enabled, take_gui_bridge_wake,
+    take_gui_show, write_gui_pid, AutostartStatus, ProtocolStatus,
 };
 use mesh_opt_core::types::{
     AnalysisReport, JobConfig, JobOwner, JobSlot, OptimizationReport, ProgressEvent,
@@ -20,13 +22,19 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 use tauri::ipc::Channel;
-use tauri::{Manager, State};
+use tauri::menu::{CheckMenuItem, CheckMenuItemBuilder, MenuBuilder, MenuItemBuilder};
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+use tauri::{Emitter, Manager, State, WindowEvent};
+
+const LED_STUDIO_WEB_BRIDGE_URL: &str =
+    "https://giaiphapsangtao.com/studio/led-studio/app?bridge=ready";
 
 mod updater;
 
 pub struct AppState {
     pub job_slot: JobSlot,
     pub bridge_handle: Arc<Mutex<Option<BridgeHandle>>>,
+    pub autostart_menu: Mutex<Option<CheckMenuItem<tauri::Wry>>>,
     pub initial_file: Option<String>,
     pub started_by_bridge_url: bool,
 }
@@ -226,7 +234,7 @@ fn get_capabilities(state: State<'_, AppState>) -> Capabilities {
     Capabilities {
         version: mesh_opt_core::core_version(),
         supported_extensions: vec![".glb", ".gltf", ".fbx", ".obj", ".ledstudio"],
-        supported_video_extensions: vec![".mp4", ".mov", ".webm", ".mkv", ".m4v", ".avi"],
+        supported_video_extensions: vec![".mp4", ".mov", ".webm", ".mkv", ".m4v", ".avi", ".m2ts"],
         cpu_threads,
         initial_file: state.initial_file.clone(),
         started_by_bridge_url: state.started_by_bridge_url,
@@ -269,6 +277,116 @@ fn cancel_bridge_job(state: State<'_, AppState>) -> bool {
 fn register_bridge_protocol() -> Result<ProtocolStatus, String> {
     let exe = current_exe_opt().ok_or_else(|| "Unable to resolve executable path.".to_string())?;
     register_protocol_handler(&exe).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn get_autostart_status_cmd() -> AutostartStatus {
+    let exe = current_exe_opt();
+    get_autostart_status(exe.as_deref())
+}
+
+#[tauri::command]
+fn set_autostart_enabled_cmd(
+    enabled: bool,
+    state: State<'_, AppState>,
+) -> Result<AutostartStatus, String> {
+    let exe = current_exe_opt().ok_or_else(|| "Unable to resolve executable path.".to_string())?;
+    let status = set_autostart_enabled(&exe, enabled).map_err(|e| e.to_string())?;
+    if let Ok(guard) = state.autostart_menu.lock() {
+        if let Some(item) = guard.as_ref() {
+            let _ = item.set_checked(status.enabled);
+        }
+    }
+    Ok(status)
+}
+
+fn validate_external_https_url(url: &str) -> Result<&str, String> {
+    let trimmed = url.trim();
+    if !trimmed.starts_with("https://") || trimmed.len() <= "https://".len() {
+        return Err("Only https:// external URLs are allowed.".to_string());
+    }
+    if trimmed
+        .chars()
+        .any(|c| c.is_control() || c.is_whitespace())
+    {
+        return Err("External URL contains invalid whitespace or control characters.".to_string());
+    }
+    Ok(trimmed)
+}
+
+fn open_external_url(url: &str) -> Result<(), String> {
+    let validated = validate_external_https_url(url)?;
+    #[cfg(windows)]
+    {
+        use std::ffi::OsStr;
+        use std::os::windows::ffi::OsStrExt;
+        use std::ptr;
+
+        const SW_SHOWNORMAL: i32 = 1;
+        #[link(name = "shell32")]
+        extern "system" {
+            fn ShellExecuteW(
+                hwnd: *mut core::ffi::c_void,
+                lp_operation: *const u16,
+                lp_file: *const u16,
+                lp_parameters: *const u16,
+                lp_directory: *const u16,
+                n_show_cmd: i32,
+            ) -> isize;
+        }
+        let op: Vec<u16> = OsStr::new("open")
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let target: Vec<u16> = OsStr::new(validated)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        // SAFETY: Both `op` and `target` are valid NUL-terminated UTF-16 buffers alive across the call.
+        let rc = unsafe {
+            ShellExecuteW(
+                ptr::null_mut(),
+                op.as_ptr(),
+                target.as_ptr(),
+                ptr::null(),
+                ptr::null(),
+                SW_SHOWNORMAL,
+            )
+        };
+        if rc <= 32 {
+            return Err(format!("Cannot open URL (ShellExecuteW code {rc})."));
+        }
+        Ok(())
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("/usr/bin/open")
+            .arg(validated)
+            .spawn()
+            .map_err(|e| format!("Cannot open URL: {e}"))?;
+        Ok(())
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        std::process::Command::new("xdg-open")
+            .arg(validated)
+            .spawn()
+            .map_err(|e| format!("Cannot open URL: {e}"))?;
+        Ok(())
+    }
+}
+
+#[tauri::command]
+fn open_led_studio_web() -> Result<(), String> {
+    open_external_url(LED_STUDIO_WEB_BRIDGE_URL)
+}
+
+fn show_main_window(app: &tauri::AppHandle) {
+    if let Some(win) = app.get_webview_window("main") {
+        let _ = win.unminimize();
+        let _ = win.show();
+        let _ = win.set_focus();
+    }
 }
 
 #[tauri::command]
@@ -449,12 +567,18 @@ async fn install_update(app: tauri::AppHandle, state: State<'_, AppState>) -> Re
     }
 }
 
-fn parse_startup_args() -> (Option<String>, bool) {
+fn parse_startup_args() -> (Option<String>, bool, bool) {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut initial_file = None;
     let mut bridge_url = None;
+    let mut started_in_tray = false;
     let mut i = 0;
     while i < args.len() {
+        if args[i] == "--bridge-tray" {
+            started_in_tray = true;
+            i += 1;
+            continue;
+        }
         if args[i] == "--bridge-url" && i + 1 < args.len() {
             bridge_url = Some(args[i + 1].clone());
             i += 2;
@@ -473,15 +597,15 @@ fn parse_startup_args() -> (Option<String>, bool) {
     let started_by_bridge_url = bridge_url
         .as_deref()
         .is_some_and(|raw| parse_bridge_url(raw).is_ok());
-    (initial_file, started_by_bridge_url)
+    (initial_file, started_by_bridge_url, started_in_tray)
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    let (initial_file, started_by_bridge_url) = parse_startup_args();
+    let (initial_file, started_by_bridge_url, started_in_tray) = parse_startup_args();
 
-    // Prevent duplicate GUI window when woken via alpha-mesh-opt://serve
-    if started_by_bridge_url {
+    // Prevent duplicate GUI window when woken via alpha-mesh-opt://serve, --bridge-tray, or shortcut
+    if started_by_bridge_url || started_in_tray {
         if is_bridge_alive_sync(DEFAULT_BRIDGE_PORT) {
             return;
         }
@@ -498,37 +622,165 @@ pub fn run() {
                 return;
             }
         }
+    } else if initial_file.is_none() && read_running_gui_pid().is_some() && request_gui_show().is_ok() {
+        for _ in 0..8 {
+            std::thread::sleep(Duration::from_millis(120));
+            if !mesh_opt_core::protocol::gui_show_req_path().is_file() {
+                return;
+            }
+        }
+        // Still pending => stale gui.pid: clear and launch normally.
+        let _ = take_gui_show();
     }
 
-    // Best-effort refresh Windows HKCU alpha-mesh-opt:// handler path (no Admin required)
+    // Best-effort refresh Windows HKCU alpha-mesh-opt:// handler path without hijacking an active NSIS install
     #[cfg(windows)]
     if let Some(exe) = current_exe_opt() {
-        let _ = register_protocol_handler(&exe);
+        let _ = register_protocol_handler_auto(&exe);
     }
 
-    // A wake left over from a crashed instance must not auto-start the bridge here.
-    // Clear it before publishing our PID so a real wake aimed at us is never swallowed.
+    // A wake/show left over from a crashed instance must not trigger spuriously here.
     let _ = take_gui_bridge_wake();
+    let _ = take_gui_show();
     let _ = write_gui_pid();
     let job_slot = JobSlot::new();
     let bridge_handle: Arc<Mutex<Option<BridgeHandle>>> = Arc::new(Mutex::new(None));
 
     let wake_handle = Arc::clone(&bridge_handle);
     let wake_slot = job_slot.clone();
-    let auto_start_bridge = started_by_bridge_url;
+    let auto_start_bridge = started_by_bridge_url || started_in_tray;
 
     let app_state = AppState {
         job_slot,
         bridge_handle,
+        autostart_menu: Mutex::new(None),
         initial_file,
-        started_by_bridge_url,
+        started_by_bridge_url: started_by_bridge_url || started_in_tray,
     };
 
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .manage(app_state)
-        .setup(move |_app| {
-            // Auto-start Web Bridge if woken via alpha-mesh-opt://serve
+        .on_window_event(|window, event| {
+            if let WindowEvent::CloseRequested { api, .. } = event {
+                let bridge_running = window
+                    .app_handle()
+                    .state::<AppState>()
+                    .bridge_handle
+                    .lock()
+                    .map(|g| g.is_some())
+                    .unwrap_or(false);
+                if bridge_running {
+                    api.prevent_close();
+                    let _ = window.hide();
+                }
+            }
+        })
+        .setup(move |app| {
+            if started_in_tray {
+                if let Some(win) = app.get_webview_window("main") {
+                    let _ = win.hide();
+                }
+            }
+
+            // Build native System Tray icon & menu
+            let show_item = MenuItemBuilder::with_id("tray_show", "Mở ALPHA Mesh Optimizer / Open").build(app)?;
+            let web_item = MenuItemBuilder::with_id("tray_web", "Mở Alpha LED Studio Web").build(app)?;
+            let bridge_item = MenuItemBuilder::with_id("tray_toggle_bridge", "Bật / Tắt Web Bridge (127.0.0.1:47821)").build(app)?;
+            let autostart_initial = current_exe_opt()
+                .map(|exe| get_autostart_status(Some(&exe)).enabled)
+                .unwrap_or(false);
+            let autostart_item = CheckMenuItemBuilder::with_id("tray_autostart", "Khởi động nền cùng Windows")
+                .checked(autostart_initial)
+                .enabled(cfg!(windows))
+                .build(app)?;
+            let quit_item = MenuItemBuilder::with_id("tray_quit", "Thoát hoàn toàn / Quit").build(app)?;
+            let tray_menu = MenuBuilder::new(app)
+                .item(&show_item)
+                .item(&web_item)
+                .separator()
+                .item(&bridge_item)
+                .item(&autostart_item)
+                .separator()
+                .item(&quit_item)
+                .build()?;
+
+            let autostart_menu_handle = autostart_item.clone();
+            if let Ok(mut guard) = app.state::<AppState>().autostart_menu.lock() {
+                *guard = Some(autostart_item.clone());
+            }
+            let mut tray_builder = TrayIconBuilder::with_id("alpha-mesh-tray")
+                .tooltip("ALPHA Mesh Optimizer — Local Bridge (127.0.0.1:47821)")
+                .menu(&tray_menu)
+                .show_menu_on_left_click(false)
+                .on_menu_event(move |app_handle, ev| match ev.id().as_ref() {
+                    "tray_show" => show_main_window(app_handle),
+                    "tray_web" => {
+                        let _ = open_external_url(LED_STUDIO_WEB_BRIDGE_URL);
+                    }
+                    "tray_toggle_bridge" => {
+                        let st = app_handle.state::<AppState>();
+                        let was_running = st
+                            .bridge_handle
+                            .lock()
+                            .map(|mut g| g.take().map(|h| h.stop()).is_some())
+                            .unwrap_or(false);
+                        if !was_running {
+                            let h = Arc::clone(&st.bridge_handle);
+                            let s = st.job_slot.clone();
+                            tauri::async_runtime::spawn(async move {
+                                let _ = start_bridge_internal(&h, &s, None).await;
+                            });
+                        }
+                    }
+                    "tray_autostart" => {
+                        if let Some(exe) = current_exe_opt() {
+                            let cur = get_autostart_status(Some(&exe)).enabled;
+                            match set_autostart_enabled(&exe, !cur) {
+                                Ok(next) => {
+                                    let _ = autostart_menu_handle.set_checked(next.enabled);
+                                    let _ = app_handle.emit("autostart-changed", &next);
+                                }
+                                Err(_) => {
+                                    let _ = autostart_menu_handle.set_checked(cur);
+                                }
+                            }
+                        } else {
+                            let _ = autostart_menu_handle.set_checked(false);
+                        }
+                    }
+                    "tray_quit" => {
+                        let st = app_handle.state::<AppState>();
+                        if let Ok(mut guard) = st.bridge_handle.lock() {
+                            if let Some(handle) = guard.take() {
+                                handle.stop();
+                            }
+                        }
+                        remove_gui_pid();
+                        app_handle.exit(0);
+                    }
+                    _ => {}
+                })
+                .on_tray_icon_event(|tray, event| {
+                    if let TrayIconEvent::Click {
+                        button: MouseButton::Left,
+                        button_state: MouseButtonState::Up,
+                        ..
+                    }
+                    | TrayIconEvent::DoubleClick {
+                        button: MouseButton::Left,
+                        ..
+                    } = event
+                    {
+                        show_main_window(tray.app_handle());
+                    }
+                });
+            if let Some(icon) = app.default_window_icon() {
+                tray_builder = tray_builder.icon(icon.clone());
+            }
+            let _ = tray_builder.build(app)?;
+
+            // Auto-start Web Bridge if woken via alpha-mesh-opt://serve or --bridge-tray
             if auto_start_bridge {
                 let h = Arc::clone(&wake_handle);
                 let s = wake_slot.clone();
@@ -536,9 +788,10 @@ pub fn run() {
                     let _ = start_bridge_internal(&h, &s, None).await;
                 });
             }
-            // Lightweight watcher to wake Web Bridge in this existing instance if protocol is triggered while Bridge is OFF
+            // Lightweight watcher to wake Web Bridge or show hidden tray window from secondary invocations
             let wh = Arc::clone(&wake_handle);
             let ws = wake_slot.clone();
+            let app_handle_watch = app.handle().clone();
             std::thread::spawn(move || loop {
                 std::thread::sleep(Duration::from_millis(300));
                 if take_gui_bridge_wake() {
@@ -547,6 +800,9 @@ pub fn run() {
                     tauri::async_runtime::spawn(async move {
                         let _ = start_bridge_internal(&h, &s, None).await;
                     });
+                }
+                if take_gui_show() {
+                    show_main_window(&app_handle_watch);
                 }
             });
             Ok(())
@@ -558,6 +814,9 @@ pub fn run() {
             stop_web_bridge,
             cancel_bridge_job,
             register_bridge_protocol,
+            get_autostart_status_cmd,
+            set_autostart_enabled_cmd,
+            open_led_studio_web,
             get_ffmpeg_status,
             analyze_stage,
             optimize_stage,
@@ -580,4 +839,27 @@ pub fn run() {
                 remove_gui_pid();
             }
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validate_external_https_url_accepts_https_and_rejects_unsafe_schemes() {
+        assert_eq!(
+            validate_external_https_url(LED_STUDIO_WEB_BRIDGE_URL).unwrap(),
+            LED_STUDIO_WEB_BRIDGE_URL
+        );
+        assert_eq!(
+            validate_external_https_url("https://example.com/a?x=1&y=2").unwrap(),
+            "https://example.com/a?x=1&y=2"
+        );
+        assert!(validate_external_https_url("http://example.com").is_err());
+        assert!(validate_external_https_url("file:///C:/Windows/win.ini").is_err());
+        assert!(validate_external_https_url("javascript:alert(1)").is_err());
+        assert!(validate_external_https_url("https://example.com/a b").is_err());
+        assert!(validate_external_https_url("https://example.com/\nwhoami").is_err());
+        assert!(validate_external_https_url("https://").is_err());
+    }
 }

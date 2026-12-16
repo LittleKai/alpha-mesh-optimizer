@@ -1,0 +1,19 @@
+{
+  "bundle": {
+    "targets": ["nsis"],
+    "resources": {
+      "../binaries/ffmpeg.exe": "binaries/ffmpeg.exe",
+      "../binaries/ffprobe.exe": "binaries/ffprobe.exe",
+      "../binaries/*.dll": "binaries/",
+      "../binaries/LICENSE.txt": "binaries/LICENSE.txt",
+      "../target/release/mesh-opt-cli.exe": "mesh-opt-cli.exe",
+      "../THIRD_PARTY_NOTICES.md": "THIRD_PARTY_NOTICES.md"
+    },
+    "windows": {
+      "nsis": {
+        "installMode": "currentUser",
+        "installerHooks": "./nsis/hooks.nsh"
+      }
+    }
+  }
+}
