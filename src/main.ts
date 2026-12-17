@@ -78,11 +78,13 @@ interface VideoMediaInfo {
   durationSecs: number;
   fps: number;
   bitrateBps: number;
+  videoBitrateBps?: number;
   videoCodec: string | null;
   pixFmt: string | null;
   isHdrOr10bit: boolean;
   hasAudio: boolean;
   audioCodec: string | null;
+  audioBitrateBps?: number;
   containerFormat: string | null;
   rotationDeg: number;
   alphaStamped: boolean;
@@ -100,6 +102,23 @@ interface VideoAnalysisReport {
   recommendedMaxFps: number;
   recommendedCrf: number;
   ffmpeg: FfmpegStatus;
+  thumbnailDataUrl?: string | null;
+}
+
+interface BatchItem {
+  id: string;
+  path: string;
+  fileName: string;
+  kind: 'video' | 'mesh' | 'ledstudio';
+  status: 'queued' | 'running' | 'done' | 'error' | 'cancelled';
+  progressPct: number;
+  progressMsg: string;
+  inputBytes?: number;
+  outputBytes?: number;
+  savingsPct?: number;
+  outputPath?: string;
+  detail?: string;
+  error?: string;
 }
 
 interface VideoOptimizationReport {
@@ -363,9 +382,44 @@ const ICONS = {
   externalArrow: `<svg class="icon ext-arrow" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 17L17 7M9 7h8v8"/></svg>`,
   cpu: `<svg class="icon icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="6" y="6" width="12" height="12" rx="2"/><rect x="9.5" y="9.5" width="5" height="5" rx="0.8"/><path d="M9 2.5V6M15 2.5V6M9 18v3.5M15 18v3.5M2.5 9H6M2.5 15H6M18 9h3.5M18 15h3.5"/></svg>`,
   layers: `<svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3L3 8l9 5 9-5-9-5Z"/><path d="M3 13l9 5 9-5"/><path d="M3 17.5l9 5 9-5"/></svg>`,
+  clock: `<svg class="icon icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3.2 2"/></svg>`,
+  gauge: `<svg class="icon icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4.5 17.5a9 9 0 1 1 15 0"/><path d="M12 13l3.6-3.6"/><circle cx="12" cy="13" r="1.4"/></svg>`,
+  activity: `<svg class="icon icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 12h4l2.4-6.5L14 18.5 16.8 12H21"/></svg>`,
+  code: `<svg class="icon icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8.5 8L4 12l4.5 4M15.5 8L20 12l-4.5 4M13.5 5.5l-3 13"/></svg>`,
+  triangles: `<svg class="icon icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3.5L21 19H3L12 3.5Z"/><path d="M12 3.5v15.5M7.5 11.2L16.5 11.2"/></svg>`,
+  grid: `<svg class="icon icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3.5" y="3.5" width="7" height="7" rx="1.2"/><rect x="13.5" y="3.5" width="7" height="7" rx="1.2"/><rect x="3.5" y="13.5" width="7" height="7" rx="1.2"/><rect x="13.5" y="13.5" width="7" height="7" rx="1.2"/></svg>`,
+  target: `<svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="8.5"/><circle cx="12" cy="12" r="4.5"/><circle cx="12" cy="12" r="1.4" fill="currentColor" stroke="none"/></svg>`,
+  sparkles: `<svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3l1.7 5.3L19 10l-5.3 1.7L12 17l-1.7-5.3L5 10l5.3-1.7L12 3Z"/><path d="M18.5 15.5l.8 2.2 2.2.8-2.2.8-.8 2.2-.8-2.2-2.2-.8 2.2-.8.8-2.2Z"/></svg>`,
+  play: `<svg class="icon icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="6.5,4.8 19.2,12 6.5,19.2"/></svg>`,
+  copy: `<svg class="icon icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15H4.5A1.5 1.5 0 0 1 3 13.5v-9A1.5 1.5 0 0 1 4.5 3h9A1.5 1.5 0 0 1 15 4.5V5"/></svg>`,
+  refresh: `<svg class="icon icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 11a8 8 0 1 0 1.2 4.3"/><path d="M20 4.5V11h-6.5"/></svg>`,
+  list: `<svg class="icon icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 6h11M9 12h11M9 18h11"/><circle cx="4.5" cy="6" r="1" fill="currentColor" stroke="none"/><circle cx="4.5" cy="12" r="1" fill="currentColor" stroke="none"/><circle cx="4.5" cy="18" r="1" fill="currentColor" stroke="none"/></svg>`,
+  plus: `<svg class="icon icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>`,
+  trash: `<svg class="icon icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 7h16M9.5 7V4.5h5V7M6.5 7l.8 12.2a1.5 1.5 0 0 0 1.5 1.3h6.4a1.5 1.5 0 0 0 1.5-1.3L17.5 7"/></svg>`,
+  zap: `<svg class="icon icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M13 2.5L4.5 13h6.5l-1 8.5L19.5 11H13l0-8.5Z"/></svg>`,
+  hardDrive: `<svg class="icon icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 13.5l2.2-7.5A1.8 1.8 0 0 1 7.9 4.5h8.2a1.8 1.8 0 0 1 1.7 1.5L20 13.5"/><rect x="3.5" y="13.5" width="17" height="6" rx="1.6"/><circle cx="16.8" cy="16.5" r="0.8" fill="currentColor" stroke="none"/></svg>`,
   flagVn: `<svg class="flag-icon" viewBox="0 0 18 12" aria-hidden="true"><rect width="18" height="12" fill="#da251d"/><polygon points="9,2.2 10.05,5.25 13.25,5.25 10.65,7.15 11.65,10.2 9,8.3 6.35,10.2 7.35,7.15 4.75,5.25 7.95,5.25" fill="#ffcd00"/></svg>`,
   flagEn: `<svg class="flag-icon" viewBox="0 0 18 12" aria-hidden="true"><rect width="18" height="12" fill="#012169"/><path d="M0 0L18 12M18 0L0 12" stroke="#fff" stroke-width="2.4"/><path d="M0 0L18 12M18 0L0 12" stroke="#c8102e" stroke-width="1.1"/><path d="M9 0V12M0 6H18" stroke="#fff" stroke-width="3.6"/><path d="M9 0V12M0 6H18" stroke="#c8102e" stroke-width="2"/></svg>`,
 };
+
+type VideoMaxHeightOption = 1080 | 720 | 540 | 480 | 360 | 0;
+type VideoCrfOption = 22 | 24 | 28 | 32;
+type VideoPresetId = 'web25' | 'led1080' | 'web720' | 'long480' | 'tiny360' | 'custom';
+type StagePresetId = 'web1pass' | 'highDetail' | 'ultraLight' | 'custom';
+
+function normalizeVideoMaxHeight(val: number): VideoMaxHeightOption {
+  if (val === 0 || val === 360 || val === 480 || val === 540 || val === 720 || val === 1080) {
+    return val;
+  }
+  return 1080;
+}
+
+function normalizeVideoCrf(val: number): VideoCrfOption {
+  if (val <= 22) return 22;
+  if (val <= 25) return 24;
+  if (val <= 30) return 28;
+  return 32;
+}
 
 const state = {
   lang: initialLang as Lang,
@@ -392,12 +446,22 @@ const state = {
   optimizeCharacters: false,
   optimizeVideos: false,
   optimizeVideosUserTouched: false,
-  videoMaxHeight: 1080 as 1080 | 720 | 0,
+  videoMaxHeight: 1080 as VideoMaxHeightOption,
   videoMaxFps: 30 as 30 | 60 | 0,
-  videoCrf: 24 as 22 | 24 | 28,
+  videoCrf: 24 as VideoCrfOption,
   videoCodec: 'h264' as 'h264' | 'vp9',
   videoStripAudio: false,
   videoHwAccel: true,
+  videoPreset: 'web720' as VideoPresetId,
+  videoTargetSizeMb: null as number | null,
+  videoAdvOpen: false,
+  stagePreset: 'web1pass' as StagePresetId,
+  stageAdvOpen: false,
+  batchQueue: [] as BatchItem[],
+  batchRunning: false,
+  batchCancelRequested: false,
+  batchOutDir: null as string | null,
+  copiedPath: null as string | null,
   projectPassword: null as string | null,
   passwordPrompt: null as { path: string; wrongPassword: boolean } | null,
   busy: false,
@@ -458,7 +522,13 @@ const TOUR_STEPS: TourStepDef[] = [
 ];
 
 function launchOnboardingTour(restoreFocusTo?: HTMLElement | null): boolean {
-  if (state.busy || state.updating || state.passwordPrompt || state.updateDialogOpen) {
+  if (
+    state.busy ||
+    state.batchRunning ||
+    state.updating ||
+    state.passwordPrompt ||
+    state.updateDialogOpen
+  ) {
     return false;
   }
   return startOnboardingTour({
@@ -477,6 +547,7 @@ function maybeStartOnboardingTour(): void {
     state.analysis ||
     state.videoAnalysis ||
     state.busy ||
+    state.batchRunning ||
     state.updating ||
     state.passwordPrompt ||
     state.updateDialogOpen ||
@@ -503,7 +574,7 @@ function setThemePreference(pref: ThemePreference) {
 }
 
 async function installUpdate() {
-  if (state.busy || state.updating) return;
+  if (state.busy || state.batchRunning || state.updating) return;
   const selfUpdate = state.update?.canSelfUpdate !== false;
   state.updating = selfUpdate;
   state.errorMsg = '';
@@ -537,6 +608,453 @@ function isVideoFilePath(filePath: string): boolean {
   return /\.(mp4|mov|webm|mkv|m4v|avi|ogv|ts|m2ts|flv|wmv)$/i.test(filePath.trim());
 }
 
+function isSupportedInputPath(filePath: string): boolean {
+  return /\.(glb|gltf|fbx|obj|ledstudio|mp4|mov|webm|mkv|m4v|avi|ogv|ts|m2ts|flv|wmv)$/i.test(
+    filePath.trim()
+  );
+}
+
+function inferBatchKind(filePath: string): 'video' | 'mesh' | 'ledstudio' {
+  if (isVideoFilePath(filePath)) return 'video';
+  if (/\.ledstudio$/i.test(filePath.trim())) return 'ledstudio';
+  return 'mesh';
+}
+
+function joinOutputPath(
+  inPath: string,
+  outDir: string | null,
+  ext: 'glb' | 'ledstudio' | 'mp4' | 'webm',
+  usedOutPaths?: Set<string>
+): string {
+  const defaultFull = defaultOutPath(inPath, ext);
+  const candidate = !outDir
+    ? defaultFull
+    : (() => {
+        const fileName = defaultFull.split(/[/\\]/).pop() || `output-optimized.${ext}`;
+        const sep = outDir.includes('\\') ? '\\' : '/';
+        const cleanDir = outDir.replace(/[/\\]+$/, '');
+        return `${cleanDir}${sep}${fileName}`;
+      })();
+  if (!usedOutPaths) return candidate;
+  const key = candidate.toLowerCase();
+  if (!usedOutPaths.has(key)) {
+    usedOutPaths.add(key);
+    return candidate;
+  }
+  const dot = candidate.lastIndexOf('.');
+  const stem = dot > 0 ? candidate.slice(0, dot) : candidate;
+  let n = 2;
+  while (n < 10_000) {
+    const next = `${stem}-${n}.${ext}`;
+    if (!usedOutPaths.has(next.toLowerCase())) {
+      usedOutPaths.add(next.toLowerCase());
+      return next;
+    }
+    n += 1;
+  }
+  return candidate;
+}
+
+function detectVideoPreset(): VideoPresetId {
+  if (state.videoTargetSizeMb !== null) return 'web25';
+  if (state.videoMaxHeight === 1080 && state.videoCrf === 24) return 'led1080';
+  if (state.videoMaxHeight === 720 && state.videoCrf === 24) return 'web720';
+  if (state.videoMaxHeight === 480 && state.videoCrf === 28) return 'long480';
+  if (state.videoMaxHeight === 360 && state.videoCrf === 32) return 'tiny360';
+  return 'custom';
+}
+
+function applyVideoPreset(preset: VideoPresetId) {
+  state.videoPreset = preset;
+  if (preset === 'web25') {
+    state.videoTargetSizeMb = state.videoTargetSizeMb ?? 24;
+    state.videoMaxHeight = 1080;
+    state.videoMaxFps = 30;
+    state.videoCrf = 28;
+    state.videoCodec = 'h264';
+  } else if (preset === 'led1080') {
+    state.videoTargetSizeMb = null;
+    state.videoMaxHeight = 1080;
+    state.videoMaxFps = 30;
+    state.videoCrf = 24;
+  } else if (preset === 'web720') {
+    state.videoTargetSizeMb = null;
+    state.videoMaxHeight = 720;
+    state.videoMaxFps = 30;
+    state.videoCrf = 24;
+  } else if (preset === 'long480') {
+    state.videoTargetSizeMb = null;
+    state.videoMaxHeight = 480;
+    state.videoMaxFps = 30;
+    state.videoCrf = 28;
+  } else if (preset === 'tiny360') {
+    state.videoTargetSizeMb = null;
+    state.videoMaxHeight = 360;
+    state.videoMaxFps = 30;
+    state.videoCrf = 32;
+  }
+}
+
+function applyStagePreset(preset: StagePresetId) {
+  state.stagePreset = preset;
+  if (preset === 'web1pass') {
+    state.fitWebBudget = true;
+    state.ratioPct = state.analysis?.recommendedRatioPct ?? 50;
+    state.targetError = state.analysis?.recommendedTargetError ?? 0.02;
+    state.texMode = '2048';
+    state.mergeStatic = Boolean(state.analysis?.recommendedMergeStatic ?? true);
+    state.exportCompat = 'auto';
+  } else if (preset === 'highDetail') {
+    state.fitWebBudget = false;
+    state.ratioPct = 80;
+    state.targetError = 0.01;
+    state.texMode = '2048';
+    state.mergeStatic = false;
+    state.exportCompat = 'universal';
+  } else if (preset === 'ultraLight') {
+    state.fitWebBudget = true;
+    state.ratioPct = 30;
+    state.targetError = 0.05;
+    state.texMode = '1024';
+    state.mergeStatic = true;
+    state.exportCompat = 'meshopt';
+  }
+}
+
+interface VideoForecast {
+  estBytes: number;
+  minBytes: number;
+  maxBytes: number;
+  savingsPct: number;
+  willLikelyBloat: boolean;
+  effectiveHeight: number;
+  effectiveKbps: number;
+}
+
+function estimateVideoOutput(v: VideoAnalysisReport): VideoForecast {
+  const dur = Math.max(1, v.info.durationSecs || 1);
+  const srcShort = Math.max(2, Math.min(v.info.width, v.info.height));
+  const srcLong = Math.max(2, Math.max(v.info.width, v.info.height));
+  const srcPixels = srcShort * srcLong;
+  const srcAudioKbps = v.info.hasAudio
+    ? Math.round((v.info.audioBitrateBps || 128_000) / 1000)
+    : 0;
+  const srcVideoKbps = v.info.videoBitrateBps
+    ? v.info.videoBitrateBps / 1000
+    : Math.max(120, ((v.fileBytes * 8) / dur / 1000) - srcAudioKbps);
+
+  if (state.videoTargetSizeMb !== null) {
+    const targetMb = Math.max(1, Math.min(2000, state.videoTargetSizeMb));
+    const totalKbps = ((targetMb * 1_048_576 * 8) / dur / 1000) * 0.92;
+    const audioKbps = state.videoStripAudio || !v.info.hasAudio
+      ? 0
+      : Math.min(srcAudioKbps || 128, totalKbps < 420 ? 64 : totalKbps < 1100 ? 96 : 128);
+    const rawVideoKbps = Math.max(120, Math.min(12_000, totalKbps - audioKbps));
+    // Mirror Rust plan_target_size_video: if source bitrate already fits inside budget, fall through to CRF estimate.
+    if (rawVideoKbps < srcVideoKbps * 0.95) {
+      const videoKbps = Math.max(120, Math.min(rawVideoKbps, Math.round(srcVideoKbps * 0.92)));
+      const autoH = videoKbps < 340 ? 360 : videoKbps < 650 ? 480 : videoKbps < 1050 ? 540 : videoKbps < 2200 ? 720 : 1080;
+      const effH = Math.min(srcShort, state.videoMaxHeight > 0 ? Math.min(state.videoMaxHeight, autoH) : autoH);
+      const estBytes = Math.round(((videoKbps + audioKbps) * 1000 * dur) / 8 * 1.04);
+      const savingsPct = v.fileBytes > 0 ? Math.round((1 - estBytes / v.fileBytes) * 100) : 0;
+      return {
+        estBytes,
+        minBytes: Math.round(estBytes * 0.88),
+        maxBytes: Math.round(estBytes * 1.06),
+        savingsPct,
+        willLikelyBloat: estBytes >= v.fileBytes * 0.96,
+        effectiveHeight: effH,
+        effectiveKbps: Math.round(videoKbps),
+      };
+    }
+  }
+
+  const effH = state.videoMaxHeight > 0 ? Math.min(srcShort, state.videoMaxHeight) : srcShort;
+  const scale = effH / srcShort;
+  const outPixels = Math.max(1, srcPixels * scale * scale);
+  const pxRatio = Math.min(1, Math.max(0.12, outPixels / srcPixels));
+  const srcFps = v.info.fps > 0 ? v.info.fps : 30;
+  const effFps = state.videoMaxFps > 0 && srcFps > state.videoMaxFps ? state.videoMaxFps : srcFps;
+  const fpsRatio = Math.pow(effFps / Math.max(1, srcFps), 0.65);
+
+  const crfMult = state.videoCrf === 22 ? 1.24 : state.videoCrf === 24 ? 0.98 : state.videoCrf === 28 ? 0.64 : 0.42;
+  const codecMult = state.videoCodec === 'vp9' ? 0.78 : state.videoHwAccel ? 1.18 : 1.0;
+
+  // Blend pixel-budget estimate with source bitrate scaling so high-bitrate 4K drops sharply
+  // while already-tight 720p 12fps clips report realistic modest/bloat behavior.
+  const basePixKbps =
+    effH >= 1080 ? 4200 : effH >= 720 ? 2200 : effH >= 540 ? 1350 : effH >= 480 ? 950 : 560;
+  const pixTarget = basePixKbps * Math.pow(effFps / 30, 0.65) * crfMult * codecMult;
+  const srcScaled = srcVideoKbps * Math.pow(pxRatio, 0.75) * fpsRatio * crfMult * codecMult;
+  const estVideoKbps = Math.max(140, Math.min(pixTarget, srcScaled));
+
+  const outAudioKbps = state.videoStripAudio || !v.info.hasAudio
+    ? 0
+    : Math.min(128, srcAudioKbps > 0 ? srcAudioKbps : 128);
+  const estBytes = Math.round(((estVideoKbps + outAudioKbps) * 1000 * dur) / 8 * 1.03);
+  const savingsPct = v.fileBytes > 0 ? Math.round((1 - estBytes / v.fileBytes) * 100) : 0;
+
+  return {
+    estBytes,
+    minBytes: Math.round(estBytes * 0.82),
+    maxBytes: Math.round(estBytes * 1.18),
+    savingsPct,
+    willLikelyBloat: estBytes >= v.fileBytes * 0.95,
+    effectiveHeight: effH,
+    effectiveKbps: Math.round(estVideoKbps),
+  };
+}
+
+function stepDownVideoLighter() {
+  if (state.videoTargetSizeMb !== null) {
+    state.videoTargetSizeMb = Math.max(5, Math.round(state.videoTargetSizeMb * 0.65));
+    state.videoPreset = 'web25';
+  } else if (state.videoMaxHeight === 0 || state.videoMaxHeight >= 1080) {
+    applyVideoPreset('web720');
+  } else if (state.videoMaxHeight >= 720) {
+    applyVideoPreset('long480');
+  } else if (state.videoMaxHeight >= 480) {
+    applyVideoPreset('tiny360');
+  } else {
+    state.videoTargetSizeMb = 15;
+    state.videoPreset = 'web25';
+  }
+  render();
+}
+
+async function revealInFolder(path: string) {
+  try {
+    await invoke('reveal_in_folder', { path });
+  } catch (err) {
+    state.errorMsg = String(err);
+    render();
+  }
+}
+
+async function openLocalFile(path: string) {
+  try {
+    await invoke('open_local_file', { path });
+  } catch (err) {
+    state.errorMsg = String(err);
+    render();
+  }
+}
+
+async function copyFilePath(path: string) {
+  try {
+    await navigator.clipboard.writeText(path);
+    state.copiedPath = path;
+    render();
+    window.setTimeout(() => {
+      if (state.copiedPath === path) {
+        state.copiedPath = null;
+        render();
+      }
+    }, 1800);
+  } catch {
+    // Clipboard unavailable; ignore quietly.
+  }
+}
+
+function addPathsToBatch(paths: string[]) {
+  if (state.busy || state.batchRunning || state.updating) return;
+  const valid = paths.filter((p) => p && isSupportedInputPath(p));
+  if (valid.length === 0) return;
+  const existing = new Set(state.batchQueue.map((item) => item.path.toLowerCase()));
+  for (const p of valid) {
+    if (existing.has(p.toLowerCase())) continue;
+    existing.add(p.toLowerCase());
+    const fileName = p.split(/[/\\]/).pop() || p;
+    state.batchQueue.push({
+      id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+      path: p,
+      fileName,
+      kind: inferBatchKind(p),
+      status: 'queued',
+      progressPct: 0,
+      progressMsg: '',
+    });
+  }
+  state.analysis = null;
+  state.videoAnalysis = null;
+  state.result = null;
+  state.videoResult = null;
+  state.errorMsg = '';
+  render();
+}
+
+async function pickBatchOutputDir() {
+  if (state.busy || state.batchRunning) return;
+  const selected = await open({
+    directory: true,
+    multiple: false,
+    title: t(state.lang, 'Chọn thư mục xuất cho hàng đợi', 'Choose Output Folder for Batch Queue'),
+  });
+  if (typeof selected === 'string' && selected.length > 0) {
+    state.batchOutDir = selected;
+    render();
+  }
+}
+
+async function runBatchQueue() {
+  if (state.batchRunning || state.busy || state.updating) return;
+  const hasPending = state.batchQueue.some(
+    (it) => it.status === 'queued' || it.status === 'error' || it.status === 'cancelled'
+  );
+  if (!hasPending) return;
+
+  state.batchRunning = true;
+  state.batchCancelRequested = false;
+  state.errorMsg = '';
+  const usedOutPaths = new Set<string>();
+  for (const existing of state.batchQueue) {
+    if (existing.outputPath) usedOutPaths.add(existing.outputPath.toLowerCase());
+  }
+  render();
+
+  const attempted = new Set<string>();
+  while (true) {
+    const item = state.batchQueue.find(
+      (it) =>
+        !attempted.has(it.id) &&
+        (it.status === 'queued' || it.status === 'error' || it.status === 'cancelled')
+    );
+    if (!item) break;
+    attempted.add(item.id);
+    if (state.batchCancelRequested) {
+      item.status = 'cancelled';
+      item.progressMsg = t(state.lang, 'Đã hủy', 'Cancelled');
+      continue;
+    }
+    item.status = 'running';
+    item.progressPct = 5;
+    item.error = undefined;
+    item.progressMsg = t(state.lang, 'Đang khởi chạy...', 'Starting...');
+    render();
+
+    const onProgress = new Channel<ProgressEvent>();
+    onProgress.onmessage = (ev) => {
+      const pct = ev.total > 0 ? Math.min(99, Math.round((ev.done / ev.total) * 100)) : 50;
+      item.progressPct = ev.phase === 'done' ? 100 : Math.max(4, pct);
+      item.progressMsg = ev.message;
+      const fill = document.getElementById(`batchFill-${item.id}`);
+      const lbl = document.getElementById(`batchLbl-${item.id}`);
+      if (fill) fill.style.width = `${item.progressPct}%`;
+      if (lbl) lbl.textContent = `${item.progressPct}% · ${ev.message}`;
+    };
+
+    try {
+      if (item.kind === 'video') {
+        const outExt = state.videoCodec === 'vp9' ? 'webm' : 'mp4';
+        const outPath = joinOutputPath(item.path, state.batchOutDir, outExt, usedOutPaths);
+        const report = await invoke<VideoOptimizationReport>('optimize_video', {
+          req: {
+            inputPath: item.path,
+            outputPath: outPath,
+            maxHeight: state.videoMaxHeight,
+            maxFps: state.videoMaxFps,
+            crf: state.videoCrf,
+            codec: state.videoCodec,
+            stripAudio: state.videoStripAudio,
+            audioKbps: 128,
+            targetSizeMb: state.videoTargetSizeMb,
+            hwAccel: state.videoHwAccel,
+            ffmpegDir: null,
+          },
+          onProgress,
+        });
+        item.status = 'done';
+        item.progressPct = 100;
+        item.inputBytes = report.inputBytes;
+        item.outputBytes = report.outputBytes;
+        item.savingsPct = report.byteSavingsPct;
+        item.outputPath = report.outputPath;
+        item.detail = `${report.afterWidth}×${report.afterHeight} · ${report.encoderUsed}`;
+        recordRecentJob({
+          fileName: item.fileName,
+          kind: 'video',
+          beforeBytes: report.inputBytes,
+          afterBytes: report.outputBytes,
+          savingsPct: report.byteSavingsPct,
+          timestamp: Date.now(),
+        });
+      } else {
+        const isLed = item.kind === 'ledstudio';
+        const outExt = isLed ? 'ledstudio' : 'glb';
+        const outPath = joinOutputPath(item.path, state.batchOutDir, outExt, usedOutPaths);
+        const maxTexSize = state.texMode === '2048' ? 2048 : state.texMode === '1024' ? 1024 : 0;
+        const report = await invoke<OptimizationReport>('optimize_stage', {
+          req: {
+            inputPath: item.path,
+            outputPath: outPath,
+            ratio: state.ratioPct / 100,
+            targetError: state.targetError,
+            maxTexSize,
+            webpQuality: 0.80,
+            stripTextures: state.texMode === 'strip',
+            mergeStaticByMaterial: state.mergeStatic,
+            preserveInstances: state.preserveInstances,
+            instanceMinCount: 3,
+            fitWebBudget: state.fitWebBudget,
+            exportCompat: state.exportCompat,
+            lockedMeshes: [],
+            useAutoLocks: true,
+            memoryLimitMb: 2048,
+            password: null,
+            optimizeCharacters: false,
+            optimizeVideos: Boolean(isLed && hasFfmpegAvailable()),
+            videoConfig:
+              isLed && hasFfmpegAvailable()
+                ? {
+                    maxHeight: state.videoMaxHeight,
+                    maxFps: state.videoMaxFps,
+                    crf: state.videoCrf,
+                    codec: state.videoCodec,
+                    stripAudio: state.videoStripAudio,
+                    audioKbps: 128,
+                    targetSizeMb: state.videoTargetSizeMb,
+                    hwAccel: state.videoHwAccel,
+                    ffmpegDir: null,
+                  }
+                : null,
+          },
+          onProgress,
+        });
+        item.status = 'done';
+        item.progressPct = 100;
+        item.inputBytes = report.inputBytes;
+        item.outputBytes = report.outputBytes;
+        item.savingsPct = report.byteSavingsPct;
+        item.outputPath = report.outputPath;
+        item.detail = `${report.afterTris.toLocaleString()} tris · ${report.meshCount} mesh`;
+        recordRecentJob({
+          fileName: item.fileName,
+          kind: isLed ? 'ledstudio' : 'glb',
+          beforeBytes: report.inputBytes,
+          afterBytes: report.outputBytes,
+          savingsPct: report.byteSavingsPct,
+          timestamp: Date.now(),
+        });
+      }
+    } catch (err) {
+      const msg = String(err);
+      if (state.batchCancelRequested || /cancel/i.test(msg)) {
+        item.status = 'cancelled';
+        item.progressMsg = t(state.lang, 'Đã hủy', 'Cancelled');
+      } else {
+        item.status = 'error';
+        item.error = msg;
+      }
+    }
+    render();
+  }
+
+  state.batchRunning = false;
+  state.batchCancelRequested = false;
+  render();
+  maybeAutoShowUpdateDialog();
+}
+
 function formatDuration(secs: number): string {
   if (!Number.isFinite(secs) || secs <= 0) return '—';
   if (secs < 59.95) return `${secs.toFixed(1)}s`;
@@ -547,7 +1065,7 @@ function formatDuration(secs: number): string {
 }
 
 async function analyzePath(filePath: string, password?: string | null) {
-  if (!filePath || state.busy || state.updating) return;
+  if (!filePath || state.busy || state.batchRunning || state.updating) return;
   closeOnboardingTour(false);
   const updDlg = getUpdateDialog();
   if (updDlg?.open) updDlg.close();
@@ -573,17 +1091,15 @@ async function analyzePath(filePath: string, password?: string | null) {
       state.inputPath = filePath;
       state.analysis = null;
       state.videoAnalysis = report;
-      state.videoMaxHeight =
-        report.recommendedMaxHeight === 720
-          ? 720
-          : report.recommendedMaxHeight === 0
-            ? 0
-            : 1080;
+      state.videoMaxHeight = normalizeVideoMaxHeight(report.recommendedMaxHeight);
       state.videoMaxFps = report.recommendedMaxFps === 0 ? 0 : 30;
-      state.videoCrf = report.recommendedCrf >= 26 ? 28 : 24;
+      state.videoCrf = normalizeVideoCrf(report.recommendedCrf);
+      state.videoTargetSizeMb = null;
+      state.videoPreset = detectVideoPreset();
       state.videoCodec = 'h264';
       state.videoStripAudio = false;
       state.videoHwAccel = Boolean(report.ffmpeg?.hwAccel?.available);
+      state.batchQueue = [];
       state.ffmpeg = report.ffmpeg;
       state.ffmpegChecked = true;
     } catch (err) {
@@ -642,6 +1158,9 @@ async function analyzePath(filePath: string, password?: string | null) {
     state.ratioPct = report.recommendedRatioPct ?? 50;
     state.targetError = report.recommendedTargetError ?? 0.02;
     state.mergeStatic = Boolean(report.recommendedMergeStatic);
+    state.fitWebBudget = true;
+    state.stagePreset = 'web1pass';
+    state.batchQueue = [];
     if (report.maxTexDim >= 4096 && state.texMode === 'keep') {
       state.texMode = '2048';
     }
@@ -679,15 +1198,17 @@ async function analyzePath(filePath: string, password?: string | null) {
   }
 }
 
-async function browseInputFile() {
-  if (state.busy || state.updating) return;
+async function browseInputFile(forceBatch = false) {
+  if (state.busy || state.batchRunning || state.updating) return;
   const selected = await open({
-    multiple: false,
-    title: t(
-      state.lang,
-      'Chọn file sân khấu 3D, .ledstudio hoặc Video',
-      'Select 3D Stage, .ledstudio, or Video File'
-    ),
+    multiple: true,
+    title: forceBatch
+      ? t(state.lang, 'Chọn nhiều file vào Hàng đợi nén', 'Select Multiple Files for Batch Queue')
+      : t(
+          state.lang,
+          'Chọn 1 hoặc nhiều file 3D, .ledstudio, Video',
+          'Select One or More 3D, .ledstudio, or Video Files'
+        ),
     filters: [
       {
         name: '3D Stage, LED Studio & Video',
@@ -713,8 +1234,12 @@ async function browseInputFile() {
       { name: 'All Files', extensions: ['*'] },
     ],
   });
-  if (typeof selected === 'string' && selected.length > 0) {
-    await analyzePath(selected);
+  const paths = (selected ?? []).filter((s): s is string => typeof s === 'string' && s.length > 0);
+  if (paths.length === 0) return;
+  if (forceBatch || paths.length > 1 || state.batchQueue.length > 0) {
+    addPathsToBatch(paths);
+  } else {
+    await analyzePath(paths[0]);
   }
 }
 
@@ -764,6 +1289,7 @@ async function runVideoOptimize() {
         codec: state.videoCodec,
         stripAudio: state.videoStripAudio,
         audioKbps: 128,
+        targetSizeMb: state.videoTargetSizeMb,
         hwAccel: state.videoHwAccel,
         ffmpegDir: null,
       },
@@ -868,6 +1394,7 @@ async function runOptimize(mode: 'glb' | 'ledstudio' = 'glb') {
                 codec: state.videoCodec,
                 stripAudio: state.videoStripAudio,
                 audioKbps: 128,
+                targetSizeMb: null,
                 hwAccel: state.videoHwAccel,
                 ffmpegDir: null,
               }
@@ -980,7 +1507,7 @@ function syncUpdateDialog() {
 
 function openUpdateDialog() {
   const dialog = getUpdateDialog();
-  if (!state.update || state.busy || state.updating) return;
+  if (!state.update || state.busy || state.batchRunning || state.updating) return;
   closeOnboardingTour(false);
   if (!supportsNativeDialog(dialog)) {
     void installUpdate();
@@ -1000,6 +1527,7 @@ function maybeAutoShowUpdateDialog() {
     !state.update ||
     state.updateDialogAutoShown ||
     state.busy ||
+    state.batchRunning ||
     state.updating ||
     state.passwordPrompt
   ) {
@@ -1151,23 +1679,44 @@ function renderThemeSwitcherHtml(L: Lang): string {
 }
 
 function renderDropzoneHtml(L: Lang, a: AnalysisReport | null, v: VideoAnalysisReport | null): string {
+  if (state.batchQueue.length > 0) {
+    return `
+      <section id="dropZone" class="dropzone is-loaded is-batch ${state.isDragging ? 'is-drag' : ''}">
+        <div class="file-strip-main">
+          <div class="file-strip-icon tone-indigo">${ICONS.list}</div>
+          <div class="file-strip-meta">
+            <div class="file-strip-title">
+              <strong>${esc(t(L, `Hàng đợi nén hàng loạt`, `Batch Optimization Queue`))}</strong>
+              <span class="size-pill tabular">${esc(t(L, `${state.batchQueue.length} tệp`, `${state.batchQueue.length} file(s)`))}</span>
+            </div>
+            <div class="file-strip-path">${esc(t(L, 'Kéo thả thêm nhiều file 3D hoặc Video vào đây để nối tiếp vào hàng đợi.', 'Drop more 3D models or Videos here to append them to the queue.'))}</div>
+          </div>
+        </div>
+        <div class="file-strip-actions">
+          <button id="addBatchBtn" type="button" class="btn small" ${state.batchRunning || state.busy ? 'disabled' : ''}>${ICONS.plus}<span>${esc(t(L, 'Thêm file...', 'Add Files...'))}</span></button>
+          <button id="exitBatchBtn" type="button" class="btn small" ${state.batchRunning || state.busy ? 'disabled' : ''}>${ICONS.folderOpen}<span>${esc(t(L, 'Về màn chính', 'Back Home'))}</span></button>
+        </div>
+      </section>
+    `;
+  }
+
   if (!a && !v) {
     return `
       <section id="dropZone" class="dropzone is-empty ${state.isDragging ? 'is-drag' : ''}">
         <div class="hero-emblem">${ICONS.upload}</div>
         <div class="hero-copy">
-          <h2>${esc(t(L, 'Kéo thả mô hình 3D, dự án .ledstudio hoặc Video vào đây', 'Drop a 3D stage, .ledstudio project, or Video here'))}</h2>
-          <p>${esc(t(L, 'Tối ưu 100% offline từ ổ đĩa cục bộ: giảm lưới 3D Meshopt, nén texture WebP và tối ưu video LED chuẩn WebGL2.', '100% offline local processing: Meshopt 3D decimation, WebP textures, and WebGL2-ready LED video compression.'))}</p>
+          <h2>${esc(t(L, 'Kéo thả 1 hoặc nhiều file 3D, .ledstudio, Video vào đây', 'Drop one or more 3D models, .ledstudio projects, or Videos'))}</h2>
+          <p>${esc(t(L, 'Xử lý 100% trên máy: nén nhẹ Video chuẩn WebGL2 (< 25 MB), giảm lưới 3D Meshopt và tự bảo vệ mặt LED.', '100% local processing: compact WebGL2 videos (< 25 MB), Meshopt 3D decimation, and automatic LED face protection.'))}</p>
         </div>
         <div class="hero-actions">
-          <button id="openBtn" type="button" class="btn primary" ${state.busy || state.updating ? 'disabled' : ''}>${ICONS.folderOpen}<span>${esc(t(L, 'Chọn File 3D / Video...', 'Open 3D / Video File...'))}</span></button>
+          <div class="hero-btn-row">
+            <button id="openBtn" type="button" class="btn primary" ${state.busy || state.updating ? 'disabled' : ''}>${ICONS.folderOpen}<span>${esc(t(L, 'Chọn File 3D / Video...', 'Open 3D / Video File...'))}</span></button>
+            <button id="openBatchBtn" type="button" class="btn" ${state.busy || state.updating ? 'disabled' : ''}>${ICONS.list}<span>${esc(t(L, 'Nén nhiều file (Hàng đợi)...', 'Batch Queue...'))}</span></button>
+          </div>
           <div class="format-chips">
-            <span class="format-chip">.GLB</span>
-            <span class="format-chip">.GLTF</span>
-            <span class="format-chip">.FBX</span>
-            <span class="format-chip">.OBJ</span>
-            <span class="format-chip">.LEDSTUDIO</span>
-            <span class="format-chip">.MP4 / .MOV / .MKV / .M2TS</span>
+            <span class="format-chip tone-info">.GLB · .FBX · .OBJ</span>
+            <span class="format-chip tone-warn">.LEDSTUDIO</span>
+            <span class="format-chip tone-indigo">.MP4 · .MOV · .MKV · .M2TS</span>
           </div>
         </div>
       </section>
@@ -1175,18 +1724,26 @@ function renderDropzoneHtml(L: Lang, a: AnalysisReport | null, v: VideoAnalysisR
   }
 
   if (v) {
+    const safeThumb =
+      v.thumbnailDataUrl && /^data:image\/jpeg;base64,[A-Za-z0-9+/=]+$/.test(v.thumbnailDataUrl)
+        ? v.thumbnailDataUrl
+        : null;
     return `
       <section id="dropZone" class="dropzone is-loaded ${state.isDragging ? 'is-drag' : ''}">
         <div class="file-strip-main">
-          <div class="file-strip-icon">${ICONS.film}</div>
+          ${
+            safeThumb
+              ? `<div class="file-strip-thumb-wrap"><img class="file-strip-thumb" src="${esc(safeThumb)}" width="112" height="63" alt="${esc(v.fileName)}" /></div>`
+              : `<div class="file-strip-icon tone-indigo">${ICONS.film}</div>`
+          }
           <div class="file-strip-meta">
             <div class="file-strip-title">
               <strong title="${esc(v.fileName)}">${esc(v.fileName)}</strong>
               <span class="size-pill tabular">${esc(formatBytes(v.fileBytes))}</span>
-              <span class="rec-badge tabular">${esc(`${v.info.width}×${v.info.height} · ${v.info.videoCodec ?? 'video'}`)}</span>
+              <span class="rec-badge tabular">${esc(`${v.info.width}×${v.info.height} · ${formatDuration(v.info.durationSecs)}`)}</span>
               ${
                 v.info.alphaStamped
-                  ? `<span class="web-ready-pill">${esc(t(L, 'Đã đóng dấu tối ưu', 'Alpha Stamped'))}</span>`
+                  ? `<span class="web-ready-pill">${esc(t(L, 'Đã tối ưu WebGL2', 'WebGL2 Ready'))}</span>`
                   : ''
               }
             </div>
@@ -1194,7 +1751,7 @@ function renderDropzoneHtml(L: Lang, a: AnalysisReport | null, v: VideoAnalysisR
           </div>
         </div>
         <div class="file-strip-actions">
-          <span class="drop-hint-inline">${esc(t(L, 'Kéo thả file khác để thay thế', 'Drop another file to replace'))}</span>
+          <button id="openBatchBtn" type="button" class="btn small" ${state.busy || state.updating ? 'disabled' : ''}>${ICONS.list}<span>${esc(t(L, 'Hàng đợi', 'Batch'))}</span></button>
           <button id="openBtn" type="button" class="btn" ${state.busy || state.updating ? 'disabled' : ''}>${ICONS.folderOpen}<span>${esc(t(L, 'Đổi File...', 'Change File...'))}</span></button>
         </div>
       </section>
@@ -1205,7 +1762,7 @@ function renderDropzoneHtml(L: Lang, a: AnalysisReport | null, v: VideoAnalysisR
   return `
     <section id="dropZone" class="dropzone is-loaded ${state.isDragging ? 'is-drag' : ''}">
       <div class="file-strip-main">
-        <div class="file-strip-icon">${ICONS.cube}</div>
+        <div class="file-strip-icon ${stage.isLedstudio ? 'tone-warn' : 'tone-info'}">${stage.isLedstudio ? ICONS.shield : ICONS.cube}</div>
         <div class="file-strip-meta">
           <div class="file-strip-title">
             <strong title="${esc(stage.fileName)}">${esc(stage.fileName)}</strong>
@@ -1229,7 +1786,7 @@ function renderDropzoneHtml(L: Lang, a: AnalysisReport | null, v: VideoAnalysisR
         </div>
       </div>
       <div class="file-strip-actions">
-        <span class="drop-hint-inline">${esc(t(L, 'Kéo thả file khác để thay thế', 'Drop another file to replace'))}</span>
+        <button id="openBatchBtn" type="button" class="btn small" ${state.busy || state.updating ? 'disabled' : ''}>${ICONS.list}<span>${esc(t(L, 'Hàng đợi', 'Batch'))}</span></button>
         <button id="openBtn" type="button" class="btn" ${state.busy || state.updating ? 'disabled' : ''}>${ICONS.folderOpen}<span>${esc(t(L, 'Đổi File...', 'Change File...'))}</span></button>
       </div>
     </section>
@@ -1382,31 +1939,31 @@ function renderEmptyHomeExtrasHtml(L: Lang): string {
 
         <ul class="format-guide-list">
           <li class="format-guide-item">
-            <div class="format-guide-icon">${ICONS.cube}</div>
+            <div class="format-guide-icon tone-info">${ICONS.cube}</div>
             <div class="format-guide-copy">
-              <div class="format-guide-head"><span class="format-chip">.FBX · .GLB · .OBJ</span></div>
+              <div class="format-guide-head"><span class="format-chip tone-info">.FBX · .GLB · .OBJ</span></div>
               <p>${esc(t(L, 'Giảm lưới Meshopt + nén texture WebP, tự khóa mặt phẳng màn LED để không vỡ UV.', 'Meshopt decimation + WebP textures, auto-locking planar LED faces to protect UVs.'))}</p>
             </div>
           </li>
           <li class="format-guide-item">
-            <div class="format-guide-icon">${ICONS.shield}</div>
+            <div class="format-guide-icon tone-warn">${ICONS.shield}</div>
             <div class="format-guide-copy">
-              <div class="format-guide-head"><span class="format-chip">.LEDSTUDIO</span></div>
+              <div class="format-guide-head"><span class="format-chip tone-warn">.LEDSTUDIO</span></div>
               <p>${esc(t(L, 'Tối ưu trọn bộ sân khấu, nhân vật 3D & video nhúng (hỗ trợ tệp mã hóa AES-256).', 'Repacks stage, custom characters & embedded videos (supports AES-256 encrypted projects).'))}</p>
             </div>
           </li>
           <li class="format-guide-item">
-            <div class="format-guide-icon">${ICONS.film}</div>
+            <div class="format-guide-icon tone-indigo">${ICONS.film}</div>
             <div class="format-guide-copy">
-              <div class="format-guide-head"><span class="format-chip">.MP4 · .MOV · .MKV · .M2TS</span></div>
-              <p>${esc(t(L, 'Hạ 4K/60fps về 1080p/720p H.264 +faststart bằng FFmpeg tích hợp, tự giữ crop LED.', 'Downscales 4K/60fps to 1080p/720p H.264 +faststart via bundled FFmpeg, preserving LED crops.'))}</p>
+              <div class="format-guide-head"><span class="format-chip tone-indigo">.MP4 · .MOV · .MKV · .M2TS</span></div>
+              <p>${esc(t(L, 'Hạ 4K/60fps về 1080p–360p hoặc ép đúng < 25 MB chuẩn WebGL2, tự giữ crop LED.', 'Downscales 4K/60fps to 1080p–360p or targets < 25 MB for WebGL2, preserving LED crops.'))}</p>
             </div>
           </li>
           <li class="format-guide-item is-note">
-            <div class="format-guide-icon">${ICONS.sliders}</div>
+            <div class="format-guide-icon tone-slate">${ICONS.sliders}</div>
             <div class="format-guide-copy">
               <div class="format-guide-head">
-                <span class="format-chip">.SKP</span>
+                <span class="format-chip tone-slate">.SKP</span>
                 <span class="format-subtag">${esc(t(L, 'SketchUp', 'SketchUp'))}</span>
               </div>
               <p>${esc(t(L, 'Export sang .FBX hoặc .GLB từ SketchUp trước khi thả vào đây.', 'Export to .FBX or .GLB inside SketchUp before dropping here.'))}</p>
@@ -1417,20 +1974,20 @@ function renderEmptyHomeExtrasHtml(L: Lang): string {
         <div class="hw-readiness-section">
           <div class="hw-readiness-title">${ICONS.cpu}<span>${esc(t(L, 'Sẵn sàng phần cứng cục bộ', 'Local Hardware Readiness'))}</span></div>
           <div class="hw-readiness-grid tabular">
-            <div class="hw-cell">
-              <small>CPU</small>
+            <div class="hw-cell tone-info">
+              <div class="hw-cell-head"><span class="hw-icon-badge tone-info">${ICONS.cpu}</span><small>CPU</small></div>
               <strong>${esc(cpuText)}</strong>
             </div>
-            <div class="hw-cell ${ffmpegOk ? 'is-ok' : ''}">
-              <small>FFmpeg</small>
+            <div class="hw-cell ${ffmpegOk ? 'tone-ok' : 'tone-warn'}">
+              <div class="hw-cell-head"><span class="hw-icon-badge ${ffmpegOk ? 'tone-ok' : 'tone-warn'}">${ICONS.film}</span><small>FFmpeg</small></div>
               <strong>${esc(ffmpegText)}</strong>
             </div>
-            <div class="hw-cell ${gpu.ok ? 'is-ok' : ''}">
-              <small>${esc(t(L, 'GPU Video', 'GPU Video'))}</small>
+            <div class="hw-cell ${gpu.ok ? 'tone-ok' : 'tone-slate'}">
+              <div class="hw-cell-head"><span class="hw-icon-badge ${gpu.ok ? 'tone-ok' : 'tone-slate'}">${ICONS.zap}</span><small>${esc(t(L, 'GPU Video', 'GPU Video'))}</small></div>
               <strong>${esc(gpu.text)}</strong>
             </div>
-            <div class="hw-cell ${trayOk ? 'is-ok' : ''}">
-              <small>${esc(t(L, 'Chạy nền', 'Background'))}</small>
+            <div class="hw-cell ${trayOk ? 'tone-ok' : 'tone-slate'}">
+              <div class="hw-cell-head"><span class="hw-icon-badge ${trayOk ? 'tone-ok' : 'tone-slate'}">${ICONS.power}</span><small>${esc(t(L, 'Chạy nền', 'Background'))}</small></div>
               <strong>${esc(trayText)}</strong>
             </div>
           </div>
@@ -1459,114 +2016,453 @@ function renderEmptyHomeExtrasHtml(L: Lang): string {
   `;
 }
 
+type TileTone = 'ok' | 'warn' | 'err' | 'info' | 'indigo' | 'slate';
+
+function renderStatTileHtml(opts: {
+  icon: string;
+  tone: TileTone;
+  label: string;
+  value: string;
+  badge?: string;
+}): string {
+  return `
+    <div class="stat-cell tone-${opts.tone}">
+      <div class="stat-cell-top">
+        <span class="tile-icon tone-${opts.tone}">${opts.icon}</span>
+        ${opts.badge ? `<span class="tile-status tone-${opts.tone}">${esc(opts.badge)}</span>` : ''}
+      </div>
+      <small>${esc(opts.label)}</small>
+      <b>${esc(opts.value)}</b>
+    </div>
+  `;
+}
+
+function renderVideoForecastBoxHtml(L: Lang, v: VideoAnalysisReport, forecast: VideoForecast): string {
+  const barPct =
+    v.fileBytes > 0 ? Math.min(100, Math.max(8, Math.round((forecast.estBytes / v.fileBytes) * 100))) : 50;
+  return `
+    <div class="forecast-box ${forecast.willLikelyBloat ? 'is-warn' : 'is-ok'}">
+      <div class="forecast-head tabular">
+        <div class="forecast-title">
+          ${forecast.willLikelyBloat ? ICONS.warnTriangle : ICONS.hardDrive}
+          <span>${esc(t(L, 'Dự kiến sau khi nén:', 'Estimated Output:'))}</span>
+          <strong>${esc(`${formatBytes(v.fileBytes)} → ~${formatBytes(forecast.estBytes)}`)}</strong>
+          <span class="delta-badge ${forecast.savingsPct < 5 ? 'is-warn' : ''}">${forecast.savingsPct >= 0 ? `-${forecast.savingsPct}%` : `+${Math.abs(forecast.savingsPct)}%`}</span>
+        </div>
+        <span class="forecast-sub tabular">${esc(t(L, `<= ${forecast.effectiveHeight}p · ~${forecast.effectiveKbps} kbps`, `<= ${forecast.effectiveHeight}p · ~${forecast.effectiveKbps} kbps`))}</span>
+      </div>
+      <div class="forecast-track" aria-hidden="true">
+        <div class="forecast-fill" style="width:${barPct}%"></div>
+      </div>
+      ${
+        forecast.willLikelyBloat
+          ? `<div class="forecast-warn-row">
+              <span>${esc(t(L, 'Video gốc đã nén khá chặt — cấu hình này có thể không giảm hoặc làm nặng hơn file gốc.', 'Source is already tightly compressed — this preset may barely shrink or enlarge the file.'))}</span>
+              <button id="applyLighterSuggestionBtn" type="button" class="btn small" ${state.busy ? 'disabled' : ''}>${ICONS.refresh}<span>${esc(t(L, 'Dùng mức nhẹ hơn', 'Use Lighter Preset'))}</span></button>
+            </div>`
+          : ''
+      }
+    </div>
+  `;
+}
+
 function renderVideoWorkspaceHtml(L: Lang, v: VideoAnalysisReport): string {
   const hwList = v.ffmpeg.hwAccel?.encoders ?? [];
+  const forecast = estimateVideoOutput(v);
+  const longEdge = Math.max(v.info.width, v.info.height);
+  const resTone: TileTone = longEdge > 4096 ? 'err' : longEdge > 1920 ? 'warn' : 'ok';
+  const resBadge =
+    longEdge > 4096
+      ? t(L, 'Vượt 4K', 'Over 4K')
+      : longEdge > 1920
+        ? t(L, 'Nên hạ', 'Downscale')
+        : t(L, 'Chuẩn Web', 'Web OK');
+  const fpsTone: TileTone = v.info.fps > 31 ? 'warn' : 'ok';
+  const brTone: TileTone = v.avgMbps > 10 ? 'warn' : v.fileBytes > 25 * 1024 * 1024 ? 'warn' : 'ok';
+  const codecTone: TileTone =
+    v.info.isHdrOr10bit || (v.info.videoCodec && !/^(h264|vp8|vp9)$/i.test(v.info.videoCodec))
+      ? 'warn'
+      : 'ok';
+
+  const presetCards: Array<{
+    id: VideoPresetId;
+    tone: TileTone;
+    icon: string;
+    title: string;
+    desc: string;
+    tag: string;
+  }> = [
+    {
+      id: 'web25',
+      tone: 'ok',
+      icon: ICONS.target,
+      title: t(L, 'Vừa chuẩn Web', 'Fit Web Limit'),
+      desc: t(L, 'Tự tính độ phân giải & bitrate theo dung lượng đích', 'Auto-fits resolution & bitrate to target MB'),
+      tag: `< ${state.videoTargetSizeMb ?? 24} MB`,
+    },
+    {
+      id: 'led1080',
+      tone: 'info',
+      icon: ICONS.monitor,
+      title: t(L, 'Sắc nét LED', 'Crisp LED'),
+      desc: t(L, 'Màn LED lớn, giữ tối đa độ nét', 'Large LED walls, high clarity'),
+      tag: '1080p · CRF 24',
+    },
+    {
+      id: 'web720',
+      tone: 'indigo',
+      icon: ICONS.sparkles,
+      title: t(L, 'Cân bằng Web', 'Balanced Web'),
+      desc: t(L, 'Nạp mượt trình duyệt, nét vừa đủ', 'Smooth browser load & good detail'),
+      tag: '720p · CRF 24',
+    },
+    {
+      id: 'long480',
+      tone: 'warn',
+      icon: ICONS.film,
+      title: t(L, 'Gọn video dài', 'Long Clip'),
+      desc: t(L, 'Giảm sâu dung lượng cho clip 5–30 phút', 'Big savings on 5–30 min videos'),
+      tag: '480p · CRF 28',
+    },
+    {
+      id: 'tiny360',
+      tone: 'slate',
+      icon: ICONS.hardDrive,
+      title: t(L, 'Siêu nhỏ', 'Ultra Small'),
+      desc: t(L, 'Ép nhỏ tối đa để gửi nhanh / xem trước', 'Smallest footprint for fast sharing'),
+      tag: '360p · CRF 32',
+    },
+  ];
+
   return `
     <section class="stats-bar tabular">
-      <div class="stat-cell ${Math.max(v.info.width, v.info.height) > 1920 ? 'is-warn' : ''}">
-        <small>${esc(t(L, 'Độ phân giải', 'Resolution'))}</small>
-        <b>${v.info.width} × ${v.info.height}</b>
-      </div>
-      <div class="stat-cell">
-        <small>${esc(t(L, 'Thời lượng', 'Duration'))}</small>
-        <b>${esc(formatDuration(v.info.durationSecs))}</b>
-      </div>
-      <div class="stat-cell ${v.info.fps > 31 ? 'is-warn' : ''}">
-        <small>${esc(t(L, 'Khung hình (FPS)', 'Frame Rate'))}</small>
-        <b>${v.info.fps > 0 ? `${v.info.fps.toFixed(1)} fps` : '—'}</b>
-      </div>
-      <div class="stat-cell ${v.avgMbps > 10 ? 'is-warn' : ''}">
-        <small>${esc(t(L, 'Bitrate TB', 'Avg Bitrate'))}</small>
-        <b>${v.avgMbps > 0 ? `${v.avgMbps.toFixed(1)} Mbps` : '—'}</b>
-      </div>
-      <div class="stat-cell ${v.info.isHdrOr10bit ? 'is-warn' : ''}">
-        <small>${esc(t(L, 'Codec / Pixel', 'Codec / Pixel'))}</small>
-        <b>${esc(`${v.info.videoCodec ?? '—'} · ${v.info.pixFmt ?? '—'}`)}</b>
-      </div>
+      ${renderStatTileHtml({
+        icon: ICONS.monitor,
+        tone: resTone,
+        label: t(L, 'Độ phân giải', 'Resolution'),
+        value: `${v.info.width} × ${v.info.height}`,
+        badge: resBadge,
+      })}
+      ${renderStatTileHtml({
+        icon: ICONS.clock,
+        tone: 'info',
+        label: t(L, 'Thời lượng', 'Duration'),
+        value: formatDuration(v.info.durationSecs),
+      })}
+      ${renderStatTileHtml({
+        icon: ICONS.gauge,
+        tone: fpsTone,
+        label: t(L, 'Khung hình (FPS)', 'Frame Rate'),
+        value: v.info.fps > 0 ? `${v.info.fps.toFixed(1)} fps` : '—',
+        badge: v.info.fps > 31 ? t(L, '>30 fps', '>30 fps') : t(L, 'Mượt', 'OK'),
+      })}
+      ${renderStatTileHtml({
+        icon: ICONS.activity,
+        tone: brTone,
+        label: t(L, 'Dung lượng · Bitrate', 'Size · Bitrate'),
+        value: `${formatBytes(v.fileBytes)} · ${v.avgMbps > 0 ? `${v.avgMbps.toFixed(1)} Mbps` : '—'}`,
+        badge: v.webHardBlock
+          ? t(L, 'Vượt trần', 'Blocked')
+          : v.fileBytes > 25 * 1024 * 1024
+            ? t(L, '>25 MB', '>25 MB')
+            : t(L, 'Nhẹ', 'Light'),
+      })}
+      ${renderStatTileHtml({
+        icon: ICONS.code,
+        tone: codecTone,
+        label: t(L, 'Codec / Âm thanh', 'Codec / Audio'),
+        value: `${(v.info.videoCodec ?? '—').toUpperCase()} · ${v.info.hasAudio ? (v.info.audioCodec ?? 'audio').toUpperCase() : t(L, 'Không tiếng', 'Muted')}`,
+        badge: codecTone === 'warn' ? t(L, 'Cần đổi', 'Convert') : t(L, 'Tương thích', 'WebGL2'),
+      })}
     </section>
 
-    ${
-      v.heavy && v.reasons.length
-        ? `<div class="callout warn">${ICONS.warnTriangle}<div class="callout-body"><strong>${esc(
+    <section class="diag-card ${v.webHardBlock ? 'tone-err' : v.heavy ? 'tone-warn' : 'tone-ok'}">
+      <div class="diag-head">
+        <span class="tile-icon ${v.webHardBlock ? 'tone-err' : v.heavy ? 'tone-warn' : 'tone-ok'}">${v.webHardBlock ? ICONS.errCircle : v.heavy ? ICONS.warnTriangle : ICONS.checkCircle}</span>
+        <div>
+          <strong>${esc(
             v.webHardBlock
-              ? t(L, 'Video vượt ngưỡng chặn cứng trên ALPHA LED Studio Web:', 'Video exceeds ALPHA LED Studio Web hard-block limit:')
-              : t(L, 'Khuyến nghị tối ưu cho ALPHA LED Studio WebGL2:', 'Recommended optimization for ALPHA LED Studio WebGL2:')
-          )}</strong> ${v.reasons.map(esc).join(' · ')}</div></div>`
-        : `<div class="callout ok">${ICONS.checkCircle}<div class="callout-body"><strong>${esc(t(L, 'Video đã gọn và tương thích tốt với WebGL2.', 'Video is already compact and WebGL2-ready.'))}</strong></div></div>`
-    }
+              ? t(L, 'Video vượt giới hạn chặn cứng trên ALPHA LED Studio Web', 'Video exceeds ALPHA LED Studio Web hard limit')
+              : v.heavy
+                ? t(L, 'Chẩn đoán nhanh: Nên tối ưu trước khi nạp Web', 'Quick Diagnosis: Optimize recommended for Web')
+                : t(L, 'Video đã gọn và sẵn sàng chạy mượt trên WebGL2', 'Video is compact and ready for smooth WebGL2 playback')
+          )}</strong>
+          ${
+            v.reasons.length > 0
+              ? `<ul class="diag-list">${v.reasons.map((r) => `<li>${esc(r)}</li>`).join('')}</ul>`
+              : ''
+          }
+        </div>
+      </div>
+    </section>
 
     <section class="panel" style="margin-top:12px;">
       <div class="panel-head">
         <div class="panel-title">
-          ${ICONS.film}
-          <h2>${esc(t(L, 'Cấu hình nén Video chuẩn WebGL2', 'WebGL2 Video Compression Settings'))}</h2>
+          ${ICONS.sparkles}
+          <h2>${esc(t(L, 'Chọn mục tiêu nén Video (1 chạm)', 'Choose Video Compression Goal'))}</h2>
           <span class="count-badge tabular">${esc(`FFmpeg · ${v.ffmpeg.source}${v.ffmpeg.version ? ` ${v.ffmpeg.version}` : ''}`)}</span>
         </div>
       </div>
 
-      <div class="field-group">
-        <label for="vidResSelect">${esc(t(L, 'Giới hạn độ phân giải (không phóng to video nhỏ)', 'Max resolution cap (never upscales)'))}</label>
-        <select id="vidResSelect" class="field-select" ${state.busy ? 'disabled' : ''}>
-          <option value="1080" ${state.videoMaxHeight === 1080 ? 'selected' : ''}>${esc(t(L, 'Full HD 1080p (<= 1920×1080 · Khuyến nghị LED)', 'Full HD 1080p (<= 1920×1080 · Recommended)'))}</option>
-          <option value="720" ${state.videoMaxHeight === 720 ? 'selected' : ''}>${esc(t(L, 'HD 720p (<= 1280×720 · Siêu nhẹ cho Web)', 'HD 720p (<= 1280×720 · Ultra light for Web)'))}</option>
-          <option value="0" ${state.videoMaxHeight === 0 ? 'selected' : ''}>${esc(t(L, 'Giữ nguyên độ phân giải gốc', 'Keep original resolution'))}</option>
-        </select>
+      <div class="preset-card-grid" role="group" aria-label="${esc(t(L, 'Chế độ nén video', 'Video compression preset'))}">
+        ${presetCards
+          .map((c) => {
+            const active = state.videoPreset === c.id;
+            return `<button type="button" aria-pressed="${active ? 'true' : 'false'}" class="preset-card tone-${c.tone} ${active ? 'is-active' : ''}" data-video-preset="${c.id}" ${state.busy ? 'disabled' : ''}>
+              <div class="preset-card-top">
+                <span class="tile-icon tone-${c.tone}">${c.icon}</span>
+                <span class="preset-card-tag tabular">${esc(c.tag)}</span>
+              </div>
+              <div class="preset-card-title">${esc(c.title)}</div>
+              <div class="preset-card-desc">${esc(c.desc)}</div>
+            </button>`;
+          })
+          .join('')}
       </div>
-
-      <div class="field-group">
-        <label for="vidFpsSelect">${esc(t(L, 'Giới hạn tốc độ khung hình (FPS)', 'Frame rate cap (FPS)'))}</label>
-        <select id="vidFpsSelect" class="field-select" ${state.busy ? 'disabled' : ''}>
-          <option value="30" ${state.videoMaxFps === 30 ? 'selected' : ''}>${esc(t(L, 'Tối đa 30 fps (Khuyến nghị)', 'Cap at 30 fps (Recommended)'))}</option>
-          <option value="60" ${state.videoMaxFps === 60 ? 'selected' : ''}>${esc(t(L, 'Tối đa 60 fps', 'Cap at 60 fps'))}</option>
-          <option value="0" ${state.videoMaxFps === 0 ? 'selected' : ''}>${esc(t(L, 'Giữ nguyên FPS gốc', 'Keep original FPS'))}</option>
-        </select>
-      </div>
-
-      <div class="field-group">
-        <label for="vidCrfSelect">${esc(t(L, 'Mức nén / Chất lượng (CRF)', 'Quality / Compression (CRF)'))}</label>
-        <select id="vidCrfSelect" class="field-select" ${state.busy ? 'disabled' : ''}>
-          <option value="22" ${state.videoCrf === 22 ? 'selected' : ''}>${esc(t(L, 'Cao (CRF 22) · Sắc nét', 'High (CRF 22) · Crisp detail'))}</option>
-          <option value="24" ${state.videoCrf === 24 ? 'selected' : ''}>${esc(t(L, 'Cân bằng (CRF 24) · Khuyến nghị', 'Balanced (CRF 24) · Recommended'))}</option>
-          <option value="28" ${state.videoCrf === 28 ? 'selected' : ''}>${esc(t(L, 'Nhẹ tối đa (CRF 28) · File nhỏ nhất', 'Compact (CRF 28) · Smallest file'))}</option>
-        </select>
-      </div>
-
-      <div class="field-group">
-        <label for="vidCodecSelect">${esc(t(L, 'Định dạng & Codec đầu ra', 'Output Container & Codec'))}</label>
-        <select id="vidCodecSelect" class="field-select" ${state.busy ? 'disabled' : ''}>
-          <option value="h264" ${state.videoCodec === 'h264' ? 'selected' : ''}>${esc(t(L, 'MP4 H.264 (yuv420p + faststart · Tương thích mọi trình duyệt)', 'MP4 H.264 (yuv420p + faststart · Universal WebGL2)'))}</option>
-          <option value="vp9" ${state.videoCodec === 'vp9' ? 'selected' : ''} ${v.ffmpeg.hasVp9 ? '' : 'disabled'}>${esc(t(L, 'WebM VP9 + Opus (Nhỏ hơn, nén chậm hơn)', 'WebM VP9 + Opus (Smaller, slower encode)'))}</option>
-        </select>
-      </div>
-
-      <label class="toggle-card" for="vidStripAudioCheck">
-        <input id="vidStripAudioCheck" type="checkbox" ${state.videoStripAudio ? 'checked' : ''} ${state.busy ? 'disabled' : ''} />
-        <div class="toggle-card-body">
-          <div class="toggle-card-head">
-            <span>${esc(t(L, 'Tắt âm thanh (-an) cho màn LED không cần tiếng', 'Strip audio tracks (-an) for silent LED screens'))}</span>
-          </div>
-          <div class="toggle-card-desc">${esc(t(L, 'Tiết kiệm thêm dung lượng và tránh lỗi giải mã audio trên trình duyệt.', 'Saves extra bandwidth and avoids browser audio codec issues.'))}</div>
-        </div>
-      </label>
 
       ${
-        hwList.length > 0
-          ? `<label class="toggle-card" for="vidHwAccelCheck">
-              <input id="vidHwAccelCheck" type="checkbox" ${state.videoHwAccel ? 'checked' : ''} ${state.busy ? 'disabled' : ''} />
-              <div class="toggle-card-body">
-                <div class="toggle-card-head">
-                  <span>${esc(t(L, `Tăng tốc phần cứng GPU (${hwList.join(', ')})`, `GPU hardware acceleration (${hwList.join(', ')})`))}</span>
-                </div>
-                <div class="toggle-card-desc">${esc(t(L, 'Tự động fallback về CPU nếu driver GPU gặp sự cố.', 'Automatically falls back to CPU if GPU driver fails.'))}</div>
+        state.videoPreset === 'web25'
+          ? `<div class="target-mb-bar">
+              <div class="target-mb-label">${ICONS.target}<span>${esc(t(L, 'Dung lượng mục tiêu (MB):', 'Target File Size (MB):'))}</span></div>
+              <div class="target-mb-controls">
+                ${[15, 24, 50, 100]
+                  .map(
+                    (mb) =>
+                      `<button type="button" class="btn small tabular ${state.videoTargetSizeMb === mb ? 'active' : ''}" data-target-mb="${mb}" ${state.busy ? 'disabled' : ''}>${mb} MB${mb === 24 ? ` · ${esc(t(L, 'Web', 'Web'))}` : ''}</button>`
+                  )
+                  .join('')}
+                <label class="target-mb-custom">
+                  <span class="sr-only">${esc(t(L, 'Nhập dung lượng MB tùy chỉnh', 'Custom target MB'))}</span>
+                  <input id="targetMbInput" type="number" min="2" max="1000" step="1" class="field-select target-mb-input tabular" value="${state.videoTargetSizeMb ?? 24}" ${state.busy ? 'disabled' : ''} />
+                  <span>MB</span>
+                </label>
               </div>
-            </label>`
+              <div class="target-mb-hint tabular">${esc(t(L, `Tự động chọn: <= ${forecast.effectiveHeight}p · ~${forecast.effectiveKbps} kbps video`, `Auto plan: <= ${forecast.effectiveHeight}p · ~${forecast.effectiveKbps} kbps video`))}</div>
+            </div>`
           : ''
       }
 
-      <div class="spec-note">${esc(t(L, 'Đầu ra tự động đóng dấu alphaVideoOptimizer/1, chuẩn màu 8-bit yuv420p và +faststart để ALPHA LED Studio nạp mượt tức thì.', 'Output is stamped with alphaVideoOptimizer/1, 8-bit yuv420p, and +faststart for instant ALPHA LED Studio WebGL2 import.'))}</div>
+      <div id="videoForecastContainer">
+        ${renderVideoForecastBoxHtml(L, v, forecast)}
+      </div>
+
+      <details id="videoAdvDetails" class="adv-disclosure" ${state.videoAdvOpen ? 'open' : ''}>
+        <summary class="adv-summary">
+          <span>${esc(t(L, 'Tùy chỉnh nâng cao (Độ phân giải, FPS, CRF, Codec, GPU)', 'Advanced Settings (Resolution, FPS, CRF, Codec, GPU)'))}</span>
+          <span class="adv-pill tabular">${esc(
+            `${state.videoMaxHeight === 0 ? t(L, 'Gốc', 'Orig') : `${state.videoMaxHeight}p`} · CRF ${state.videoCrf} · ${state.videoCodec.toUpperCase()}${state.videoStripAudio ? ' · Mute' : ''}`
+          )}</span>
+        </summary>
+        <div class="adv-body">
+          <div class="adv-grid-2">
+            <div class="field-group">
+              <label for="vidResSelect">${esc(t(L, 'Giới hạn độ phân giải (không phóng to)', 'Max resolution cap (never upscales)'))}</label>
+              <select id="vidResSelect" class="field-select" ${state.busy ? 'disabled' : ''}>
+                <option value="1080" ${state.videoMaxHeight === 1080 ? 'selected' : ''}>${esc(t(L, 'Full HD 1080p (<= 1920×1080)', 'Full HD 1080p (<= 1920×1080)'))}</option>
+                <option value="720" ${state.videoMaxHeight === 720 ? 'selected' : ''}>${esc(t(L, 'HD 720p (<= 1280×720)', 'HD 720p (<= 1280×720)'))}</option>
+                <option value="540" ${state.videoMaxHeight === 540 ? 'selected' : ''}>${esc(t(L, 'qHD 540p (<= 960×540)', 'qHD 540p (<= 960×540)'))}</option>
+                <option value="480" ${state.videoMaxHeight === 480 ? 'selected' : ''}>${esc(t(L, 'SD 480p (<= 854×480)', 'SD 480p (<= 854×480)'))}</option>
+                <option value="360" ${state.videoMaxHeight === 360 ? 'selected' : ''}>${esc(t(L, '360p (<= 640×360)', '360p (<= 640×360)'))}</option>
+                <option value="0" ${state.videoMaxHeight === 0 ? 'selected' : ''}>${esc(t(L, 'Giữ nguyên độ phân giải gốc', 'Keep original resolution'))}</option>
+              </select>
+            </div>
+
+            <div class="field-group">
+              <label for="vidFpsSelect">${esc(t(L, 'Giới hạn tốc độ khung hình (FPS)', 'Frame rate cap (FPS)'))}</label>
+              <select id="vidFpsSelect" class="field-select" ${state.busy ? 'disabled' : ''}>
+                <option value="30" ${state.videoMaxFps === 30 ? 'selected' : ''}>${esc(t(L, 'Tối đa 30 fps (Khuyến nghị)', 'Cap at 30 fps (Recommended)'))}</option>
+                <option value="60" ${state.videoMaxFps === 60 ? 'selected' : ''}>${esc(t(L, 'Tối đa 60 fps', 'Cap at 60 fps'))}</option>
+                <option value="0" ${state.videoMaxFps === 0 ? 'selected' : ''}>${esc(t(L, 'Giữ nguyên FPS gốc', 'Keep original FPS'))}</option>
+              </select>
+            </div>
+
+            <div class="field-group">
+              <label for="vidCrfSelect">${esc(t(L, 'Mức nén / Chất lượng (CRF)', 'Quality / Compression (CRF)'))}</label>
+              <select id="vidCrfSelect" class="field-select" ${state.busy || state.videoTargetSizeMb !== null ? 'disabled' : ''}>
+                <option value="22" ${state.videoCrf === 22 ? 'selected' : ''}>${esc(t(L, 'Cao (CRF 22) · Sắc nét', 'High (CRF 22) · Crisp detail'))}</option>
+                <option value="24" ${state.videoCrf === 24 ? 'selected' : ''}>${esc(t(L, 'Cân bằng (CRF 24) · Khuyến nghị', 'Balanced (CRF 24) · Recommended'))}</option>
+                <option value="28" ${state.videoCrf === 28 ? 'selected' : ''}>${esc(t(L, 'Nhẹ (CRF 28) · File nhỏ', 'Compact (CRF 28) · Small file'))}</option>
+                <option value="32" ${state.videoCrf === 32 ? 'selected' : ''}>${esc(t(L, 'Siêu nhẹ (CRF 32) · Ép dung lượng', 'Ultra compact (CRF 32) · Max squeeze'))}</option>
+              </select>
+            </div>
+
+            <div class="field-group">
+              <label for="vidCodecSelect">${esc(t(L, 'Định dạng & Codec đầu ra', 'Output Container & Codec'))}</label>
+              <select id="vidCodecSelect" class="field-select" ${state.busy ? 'disabled' : ''}>
+                <option value="h264" ${state.videoCodec === 'h264' ? 'selected' : ''}>${esc(t(L, 'MP4 H.264 (Mọi trình duyệt WebGL2)', 'MP4 H.264 (Universal WebGL2)'))}</option>
+                <option value="vp9" ${state.videoCodec === 'vp9' ? 'selected' : ''} ${v.ffmpeg.hasVp9 ? '' : 'disabled'}>${esc(t(L, 'WebM VP9 + Opus (Nhỏ hơn, chậm hơn)', 'WebM VP9 + Opus (Smaller, slower)'))}</option>
+              </select>
+            </div>
+          </div>
+
+          <label class="toggle-card" for="vidStripAudioCheck">
+            <input id="vidStripAudioCheck" type="checkbox" ${state.videoStripAudio ? 'checked' : ''} ${state.busy ? 'disabled' : ''} />
+            <div class="toggle-card-body">
+              <div class="toggle-card-head">
+                <span>${esc(t(L, 'Tắt âm thanh (-an) cho màn LED không cần tiếng', 'Strip audio tracks (-an) for silent LED screens'))}</span>
+              </div>
+              <div class="toggle-card-desc">${esc(t(L, 'Tiết kiệm thêm dung lượng và tránh lỗi giải mã audio trên trình duyệt.', 'Saves extra bandwidth and avoids browser audio codec issues.'))}</div>
+            </div>
+          </label>
+
+          ${
+            hwList.length > 0
+              ? `<label class="toggle-card" for="vidHwAccelCheck">
+                  <input id="vidHwAccelCheck" type="checkbox" ${state.videoHwAccel ? 'checked' : ''} ${state.busy ? 'disabled' : ''} />
+                  <div class="toggle-card-body">
+                    <div class="toggle-card-head">
+                      <span>${esc(t(L, `Tăng tốc GPU (${hwList.join(', ')}) — nhanh hơn`, `GPU Acceleration (${hwList.join(', ')}) — faster`))}</span>
+                    </div>
+                    <div class="toggle-card-desc">${esc(t(L, 'Bật để nén siêu tốc; tắt nếu muốn CPU libx264 nén file nhỏ nhất có thể.', 'Enable for fastest speed; disable to let CPU libx264 produce the smallest possible file.'))}</div>
+                  </div>
+                </label>`
+              : ''
+          }
+        </div>
+      </details>
 
       <div class="actions-row">
         <button id="optimizeVideoBtn" type="button" class="btn primary" ${state.busy || state.updating ? 'disabled' : ''}>${ICONS.exportGlb}<span>${esc(t(L, 'Tối ưu & Xuất Video...', 'Optimize & Export Video...'))}</span></button>
+      </div>
+    </section>
+  `;
+}
+
+function renderBatchQueueHtml(L: Lang): string {
+  const items = state.batchQueue;
+  const doneItems = items.filter((i) => i.status === 'done');
+  const pendingCount = items.filter((i) => i.status === 'queued' || i.status === 'error' || i.status === 'cancelled').length;
+  const totalBefore = doneItems.reduce((acc, i) => acc + (i.inputBytes ?? 0), 0);
+  const totalAfter = doneItems.reduce((acc, i) => acc + (i.outputBytes ?? 0), 0);
+  const totalSavedPct = totalBefore > 0 ? Math.round((1 - totalAfter / totalBefore) * 1000) / 10 : 0;
+
+  return `
+    <section class="panel batch-panel">
+      <div class="panel-head">
+        <div class="panel-title">
+          ${ICONS.list}
+          <h2>${esc(t(L, 'Cấu hình chung & Hàng đợi xử lý', 'Batch Settings & Queue'))}</h2>
+          <span class="count-badge tabular">${esc(t(L, `${doneItems.length}/${items.length} hoàn tất`, `${doneItems.length}/${items.length} done`))}</span>
+        </div>
+        <div class="panel-tools">
+          <button id="batchOutDirBtn" type="button" class="btn small" ${state.batchRunning ? 'disabled' : ''} title="${esc(state.batchOutDir ?? t(L, 'Xuất cùng thư mục với từng file gốc', 'Save next to each original file'))}">${ICONS.folderOpen}<span>${esc(
+            state.batchOutDir
+              ? state.batchOutDir.split(/[/\\]/).filter(Boolean).pop() || state.batchOutDir
+              : t(L, 'Cùng thư mục gốc', 'Same as source folder')
+          )}</span></button>
+          ${
+            state.batchOutDir
+              ? `<button id="batchResetOutDirBtn" type="button" class="btn small" ${state.batchRunning ? 'disabled' : ''}>${esc(t(L, 'Mặc định', 'Reset'))}</button>`
+              : ''
+          }
+          <button id="clearBatchBtn" type="button" class="btn small" ${state.batchRunning ? 'disabled' : ''}>${ICONS.trash}<span>${esc(t(L, 'Xóa hết', 'Clear'))}</span></button>
+        </div>
+      </div>
+
+      <div class="batch-presets-bar">
+        <div class="batch-preset-group">
+          <span class="batch-preset-lbl">${ICONS.film}<span>${esc(t(L, 'Video:', 'Video:'))}</span></span>
+          ${(
+            [
+              ['web25', '< 25 MB'],
+              ['led1080', '1080p'],
+              ['web720', '720p'],
+              ['long480', '480p'],
+              ['tiny360', '360p'],
+            ] as Array<[VideoPresetId, string]>
+          )
+            .map(
+              ([id, lbl]) =>
+                `<button type="button" class="btn small tabular ${state.videoPreset === id ? 'active' : ''}" data-video-preset="${id}" ${state.batchRunning ? 'disabled' : ''}>${esc(lbl)}</button>`
+            )
+            .join('')}
+        </div>
+        <div class="batch-preset-group">
+          <span class="batch-preset-lbl">${ICONS.cube}<span>${esc(t(L, '3D:', '3D:'))}</span></span>
+          ${(
+            [
+              ['web1pass', t(L, 'Chuẩn Web', 'Web 1-Pass')],
+              ['highDetail', t(L, 'Chi tiết cao', 'High Detail')],
+              ['ultraLight', t(L, 'Siêu nhẹ', 'Ultra Light')],
+            ] as Array<[StagePresetId, string]>
+          )
+            .map(
+              ([id, lbl]) =>
+                `<button type="button" class="btn small ${state.stagePreset === id ? 'active' : ''}" data-stage-preset="${id}" ${state.batchRunning ? 'disabled' : ''}>${esc(lbl)}</button>`
+            )
+            .join('')}
+        </div>
+      </div>
+
+      ${
+        doneItems.length > 0
+          ? `<div class="batch-summary-strip tabular">
+              ${ICONS.checkCircle}
+              <span>${esc(t(L, `Đã xong ${doneItems.length}/${items.length} tệp:`, `Completed ${doneItems.length}/${items.length} file(s):`))}</span>
+              <strong>${esc(`${formatBytes(totalBefore)} → ${formatBytes(totalAfter)}`)}</strong>
+              <span class="delta-badge">${totalSavedPct >= 0 ? `-${totalSavedPct}%` : `+${Math.abs(totalSavedPct)}%`}</span>
+            </div>`
+          : ''
+      }
+
+      <ul class="batch-list">
+        ${items
+          .map((item) => {
+            const icon = item.kind === 'video' ? ICONS.film : item.kind === 'ledstudio' ? ICONS.shield : ICONS.cube;
+            const tone: TileTone = item.kind === 'video' ? 'indigo' : item.kind === 'ledstudio' ? 'warn' : 'info';
+            const statusTone: TileTone =
+              item.status === 'done'
+                ? 'ok'
+                : item.status === 'error'
+                  ? 'err'
+                  : item.status === 'running'
+                    ? 'info'
+                    : 'slate';
+            const statusText =
+              item.status === 'done'
+                ? `${formatBytes(item.inputBytes ?? 0)} → ${formatBytes(item.outputBytes ?? 0)} (${(item.savingsPct ?? 0) >= 0 ? `-${item.savingsPct}%` : `+${Math.abs(item.savingsPct ?? 0)}%`})`
+                : item.status === 'running'
+                  ? `${item.progressPct}% · ${item.progressMsg}`
+                  : item.status === 'error'
+                    ? item.error || t(L, 'Lỗi xử lý', 'Error')
+                    : item.status === 'cancelled'
+                      ? t(L, 'Đã hủy', 'Cancelled')
+                      : t(L, 'Chờ xử lý', 'Queued');
+            return `<li class="batch-row is-${item.status}">
+              <span class="tile-icon tone-${tone}">${icon}</span>
+              <div class="batch-row-info">
+                <div class="batch-row-head">
+                  <strong title="${esc(item.path)}">${esc(item.fileName)}</strong>
+                  ${item.detail ? `<span class="batch-detail tabular">${esc(item.detail)}</span>` : ''}
+                </div>
+                <div id="batchLbl-${item.id}" class="batch-row-status tone-${statusTone} tabular">${esc(statusText)}</div>
+                ${
+                  item.status === 'running'
+                    ? `<div class="batch-mini-track"><div id="batchFill-${item.id}" class="batch-mini-fill" style="width:${item.progressPct}%"></div></div>`
+                    : ''
+                }
+              </div>
+              <div class="batch-row-actions">
+                ${
+                  item.outputPath
+                    ? `<button type="button" class="btn small" data-reveal-path="${esc(item.outputPath)}" aria-label="${esc(t(L, 'Mở thư mục chứa file', 'Reveal in folder'))}" title="${esc(t(L, 'Mở thư mục chứa file', 'Reveal in folder'))}">${ICONS.folderOpen}</button>
+                       <button type="button" class="btn small" data-open-path="${esc(item.outputPath)}" aria-label="${esc(t(L, 'Mở xem file', 'Open file'))}" title="${esc(t(L, 'Mở xem file', 'Open file'))}">${ICONS.play}</button>`
+                    : `<button type="button" class="btn small" data-inspect-batch="${esc(item.path)}" ${state.batchRunning ? 'disabled' : ''} aria-label="${esc(t(L, 'Mở xem chi tiết 1 file này', 'Inspect this file individually'))}" title="${esc(t(L, 'Mở xem chi tiết 1 file này', 'Inspect this file individually'))}">${ICONS.sliders}</button>`
+                }
+                <button type="button" class="btn small" data-remove-batch="${item.id}" ${state.batchRunning ? 'disabled' : ''} aria-label="${esc(t(L, 'Xóa khỏi hàng đợi', 'Remove from queue'))}" title="${esc(t(L, 'Xóa khỏi hàng đợi', 'Remove from queue'))}">${ICONS.trash}</button>
+              </div>
+            </li>`;
+          })
+          .join('')}
+      </ul>
+
+      <div class="actions-row">
+        ${
+          state.batchRunning
+            ? `<button id="stopBatchBtn" type="button" class="btn danger">${esc(t(L, 'Dừng hàng đợi', 'Stop Queue'))}</button>`
+            : `<button id="runBatchBtn" type="button" class="btn primary" ${pendingCount === 0 || state.busy ? 'disabled' : ''}>${ICONS.exportGlb}<span>${esc(t(L, `Bắt đầu nén ${pendingCount} tệp`, `Start Optimizing ${pendingCount} File(s)`))}</span></button>`
+        }
       </div>
     </section>
   `;
@@ -1595,7 +2491,7 @@ function render() {
         <div class="topbar-prefs">
           ${
             state.update
-              ? `<button id="updateBtn" type="button" class="btn primary small" title="${esc(state.update.notes)}" ${state.busy || state.updating ? 'disabled' : ''}>${ICONS.download}<span>${esc(
+              ? `<button id="updateBtn" type="button" class="btn primary small" title="${esc(state.update.notes)}" ${state.busy || state.batchRunning || state.updating ? 'disabled' : ''}>${ICONS.download}<span>${esc(
                   state.update.canSelfUpdate === false
                     ? t(L, `Tải bản v${state.update.latest}`, `Download v${state.update.latest}`)
                     : state.updating
@@ -1756,6 +2652,12 @@ function render() {
                 <span>· ${state.videoResult.elapsedMs.toLocaleString()} ms</span>
               </div>
               <div class="result-path">${esc(t(L, 'Đầu ra:', 'Output:'))} <code>${esc(state.videoResult.outputPath)}</code></div>
+              <div class="result-actions">
+                <button type="button" class="btn small" data-reveal-path="${esc(state.videoResult.outputPath)}">${ICONS.folderOpen}<span>${esc(t(L, 'Mở thư mục', 'Reveal in Folder'))}</span></button>
+                <button type="button" class="btn small" data-open-path="${esc(state.videoResult.outputPath)}">${ICONS.play}<span>${esc(t(L, 'Mở xem video', 'Play Video'))}</span></button>
+                <button type="button" class="btn small" data-copy-path="${esc(state.videoResult.outputPath)}">${ICONS.copy}<span>${esc(state.copiedPath === state.videoResult.outputPath ? t(L, 'Đã chép!', 'Copied!') : t(L, 'Chép đường dẫn', 'Copy Path'))}</span></button>
+                <button id="recompressLighterBtn" type="button" class="btn small" ${state.busy ? 'disabled' : ''}>${ICONS.refresh}<span>${esc(t(L, 'Nén nhẹ hơn nữa', 'Compress Lighter'))}</span></button>
+              </div>
               ${
                 state.videoResult.warnings.length
                   ? `<div style="margin-top:6px;color:var(--warn-text);">${state.videoResult.warnings.map(esc).join('<br>')}</div>`
@@ -1818,11 +2720,11 @@ function render() {
                 }
                 <span>· ${state.result.elapsedMs.toLocaleString()} ms</span>
               </div>
-              <div class="result-path">${esc(t(L, 'Đầu ra:', 'Output:'))} <code>${esc(state.result.outputPath)}</code> — ${esc(
-                state.result.outputKind === 'ledstudio'
-                  ? t(L, 'Hãy mở file .ledstudio này trong ALPHA Creative LED Studio (đã giữ nguyên LED, đèn, timeline & media).', 'Open this .ledstudio directly in ALPHA Creative LED Studio (LED screens, lights, timeline & media preserved).')
-                  : t(L, 'Hãy mở ALPHA Creative LED Studio và Import file .glb này.', 'Import this .glb directly inside ALPHA Creative LED Studio.')
-              )}</div>
+              <div class="result-path">${esc(t(L, 'Đầu ra:', 'Output:'))} <code>${esc(state.result.outputPath)}</code></div>
+              <div class="result-actions">
+                <button type="button" class="btn small" data-reveal-path="${esc(state.result.outputPath)}">${ICONS.folderOpen}<span>${esc(t(L, 'Mở thư mục', 'Reveal in Folder'))}</span></button>
+                <button type="button" class="btn small" data-copy-path="${esc(state.result.outputPath)}">${ICONS.copy}<span>${esc(state.copiedPath === state.result.outputPath ? t(L, 'Đã chép!', 'Copied!') : t(L, 'Chép đường dẫn', 'Copy Path'))}</span></button>
+              </div>
               ${
                 !state.result.webReady && state.result.webBlockingReasons.length
                   ? `<div class="post-warn-box">
@@ -1848,50 +2750,122 @@ function render() {
     }
 
     ${
-      a
-        ? `
+      state.batchQueue.length > 0
+        ? renderBatchQueueHtml(L)
+        : a
+          ? (() => {
+              const triTone: TileTone = a.exceedsWebTriCap ? 'err' : a.totalTris > 250_000 ? 'warn' : 'ok';
+              const meshTone: TileTone = a.meshCount > 250 ? 'warn' : 'ok';
+              const densityTone: TileTone = a.meshesPerM2 > 1.5 ? 'warn' : 'info';
+              const texTone: TileTone = a.maxTexDim >= 4096 ? 'warn' : a.textureCount > 0 ? 'ok' : 'slate';
+              const diagItems: string[] = [];
+              if (a.heavy && a.reasons.length) diagItems.push(...a.reasons);
+              if (a.exceedsWebTriCap) {
+                diagItems.push(
+                  t(
+                    L,
+                    'Vượt trần 1.500.000 tam giác của Web Importer — nên dùng preset Chuẩn Web 1 lần hoặc giảm xuống 30%–50%.',
+                    'Exceeds 1,500,000-triangle Web Importer cap — use Web 1-Pass preset or 30%–50% ratio.'
+                  )
+                );
+              }
+              if (a.hotspots.length) {
+                diagItems.push(
+                  t(L, 'Điểm nóng polygon: ', 'Polygon hotspots: ') +
+                    a.hotspots.slice(0, 3).map((h) => `${h.name} (${h.tris.toLocaleString()} tris)`).join(', ')
+                );
+              }
+              if (a.warnings.length) diagItems.push(...a.warnings);
+
+              const stagePresets: Array<{
+                id: StagePresetId;
+                tone: TileTone;
+                icon: string;
+                title: string;
+                desc: string;
+                tag: string;
+              }> = [
+                {
+                  id: 'web1pass',
+                  tone: 'ok',
+                  icon: ICONS.sparkles,
+                  title: t(L, 'Chuẩn Web 1 lần', 'Web 1-Pass'),
+                  desc: t(L, 'Tự hội tụ <= 250k tris, khóa nguyên mặt LED', 'Auto-fits <= 250k tris, locks LED faces'),
+                  tag: t(L, 'Khuyên dùng', 'Recommended'),
+                },
+                {
+                  id: 'highDetail',
+                  tone: 'info',
+                  icon: ICONS.cube,
+                  title: t(L, 'Giữ chi tiết cao', 'High Detail'),
+                  desc: t(L, 'Giữ 80% lưới & tương thích Blender + Web', 'Keeps 80% geometry, Blender + Web safe'),
+                  tag: '80% · glTF 2.0',
+                },
+                {
+                  id: 'ultraLight',
+                  tone: 'warn',
+                  icon: ICONS.zap,
+                  title: t(L, 'Siêu nhẹ tối đa', 'Ultra Light'),
+                  desc: t(L, 'Giảm mạnh 30% lưới + texture 1024px + Meshopt', '30% tris + 1024px textures + Meshopt'),
+                  tag: '30% · Meshopt',
+                },
+              ];
+
+              return `
       <section class="stats-bar tabular">
-        <div class="stat-cell ${a.totalTris > 250_000 ? 'is-warn' : ''}">
-          <small>${esc(t(L, 'Tổng tam giác (Instances)', 'Total Triangles (Instances)'))}</small>
-          <b>${a.totalTris.toLocaleString()}</b>
-        </div>
-        <div class="stat-cell ${a.meshCount > 250 ? 'is-warn' : ''}">
-          <small>${esc(t(L, 'Số mesh / node', 'Sub-meshes / Nodes'))}</small>
-          <b>${a.uniqueMeshCount} / ${a.meshCount}</b>
-        </div>
-        <div class="stat-cell">
-          <small>${esc(t(L, 'Mật độ bề mặt', 'Surface Density'))}</small>
-          <b>${a.trisPerM2 > 0 ? `${a.trisPerM2.toLocaleString()}/m²` : '—'}</b>
-        </div>
-        <div class="stat-cell ${a.meshesPerM2 > 1.5 ? 'is-warn' : ''}">
-          <small>${esc(t(L, 'Mesh / m²', 'Meshes / m²'))}</small>
-          <b>${a.meshesPerM2 > 0 ? a.meshesPerM2.toFixed(2) : '—'}</b>
-        </div>
-        <div class="stat-cell ${a.maxTexDim >= 4096 ? 'is-warn' : ''}">
-          <small>${esc(t(L, 'Texture tối đa', 'Max Texture'))}</small>
-          <b>${a.textureCount > 0 ? `${a.textureCount} (${a.maxTexDim}px)` : '0'}</b>
-        </div>
+        ${renderStatTileHtml({
+          icon: ICONS.triangles,
+          tone: triTone,
+          label: t(L, 'Tổng tam giác', 'Total Triangles'),
+          value: a.totalTris.toLocaleString(),
+          badge: a.exceedsWebTriCap ? t(L, 'Quá trần', 'Over Cap') : a.totalTris > 250_000 ? t(L, 'Cần giảm', 'Heavy') : t(L, 'Đạt Web', 'Web OK'),
+        })}
+        ${renderStatTileHtml({
+          icon: ICONS.grid,
+          tone: meshTone,
+          label: t(L, 'Số mesh / node', 'Meshes / Nodes'),
+          value: `${a.uniqueMeshCount} / ${a.meshCount}`,
+          badge: a.meshCount > 250 ? t(L, 'Nên gộp', 'Merge') : t(L, 'Gọn', 'Compact'),
+        })}
+        ${renderStatTileHtml({
+          icon: ICONS.activity,
+          tone: 'info',
+          label: t(L, 'Mật độ bề mặt', 'Surface Density'),
+          value: a.trisPerM2 > 0 ? `${a.trisPerM2.toLocaleString()}/m²` : '—',
+        })}
+        ${renderStatTileHtml({
+          icon: ICONS.layers,
+          tone: densityTone,
+          label: t(L, 'Mesh / m²', 'Meshes / m²'),
+          value: a.meshesPerM2 > 0 ? a.meshesPerM2.toFixed(2) : '—',
+          badge: a.meshesPerM2 > 1.5 ? t(L, 'Dày', 'Dense') : undefined,
+        })}
+        ${renderStatTileHtml({
+          icon: ICONS.image,
+          tone: texTone,
+          label: t(L, 'Texture tối đa', 'Max Texture'),
+          value: a.textureCount > 0 ? `${a.textureCount} (${a.maxTexDim}px)` : '0',
+          badge: a.maxTexDim >= 4096 ? t(L, '4K Nặng', '4K Heavy') : a.textureCount > 0 ? t(L, 'Ổn', 'OK') : undefined,
+        })}
       </section>
 
       ${
-        a.heavy && a.reasons.length
-          ? `<div class="callout warn">${ICONS.warnTriangle}<div class="callout-body"><strong>${esc(t(L, 'Cảnh báo chuẩn Web ALPHA LED Studio:', 'ALPHA LED Studio Web threshold warning:'))}</strong>${a.reasons.map(esc).join(' · ')}<div style="margin-top:3px;">${esc(t(L, `Đã tự động điền cấu hình khuyến nghị (${a.recommendedRatioPct}% tam giác${a.recommendedTargetError > 0.02 ? ` · QEM ${a.recommendedTargetError}` : ''}${a.recommendedMergeStatic ? ' + Gộp mesh tĩnh' : ''}) để đạt chuẩn Web.`, `Pre-selected recommended settings (${a.recommendedRatioPct}% triangles${a.recommendedTargetError > 0.02 ? ` · QEM ${a.recommendedTargetError}` : ''}${a.recommendedMergeStatic ? ' + Merge static meshes' : ''}) for clean Web import.`))}</div></div></div>`
-          : ''
-      }
-      ${
-        a.exceedsWebTriCap
-          ? `<div class="callout warn">${ICONS.warnTriangle}<div class="callout-body">${esc(t(L, 'Model vượt ngưỡng 1.500.000 tam giác của Web Importer. Hãy chọn tỷ lệ giảm sâu hơn (30%–50%) để import mượt trên trình duyệt.', 'Model exceeds ALPHA LED Studio Web Importer 1,500,000-triangle cap. Use a lower ratio (30%–50%) for smooth web import.'))}</div></div>`
-          : ''
-      }
-      ${
-        a.hotspots.length
-          ? `<div class="callout warn">${ICONS.warnTriangle}<div class="callout-body">${esc(t(L, 'Điểm nóng polygon: ', 'Polygon hotspots: '))}${a.hotspots.map((h) => `${esc(h.name)} (${h.tris.toLocaleString()} tris, ~${h.trisPerM2.toLocaleString()}/m²)`).join('; ')}</div></div>`
-          : ''
-      }
-      ${
-        a.warnings.length
-          ? `<div class="callout warn">${ICONS.warnTriangle}<div class="callout-body">${a.warnings.map(esc).join('<br>')}</div></div>`
-          : ''
+        diagItems.length > 0
+          ? `<section class="diag-card ${a.exceedsWebTriCap ? 'tone-err' : 'tone-warn'}">
+              <div class="diag-head">
+                <span class="tile-icon ${a.exceedsWebTriCap ? 'tone-err' : 'tone-warn'}">${a.exceedsWebTriCap ? ICONS.errCircle : ICONS.warnTriangle}</span>
+                <div>
+                  <strong>${esc(t(L, 'Chẩn đoán chuẩn Web ALPHA LED Studio', 'ALPHA LED Studio Web Readiness Diagnosis'))}</strong>
+                  <ul class="diag-list">${diagItems.map((msg) => `<li>${esc(msg)}</li>`).join('')}</ul>
+                </div>
+              </div>
+            </section>`
+          : `<section class="diag-card tone-ok">
+              <div class="diag-head">
+                <span class="tile-icon tone-ok">${ICONS.checkCircle}</span>
+                <div><strong>${esc(t(L, 'Mô hình đạt chuẩn mượt WebGL2 — có thể xuất ngay hoặc nén nhẹ thêm.', 'Model meets smooth WebGL2 thresholds — export directly or compress further.'))}</strong></div>
+              </div>
+            </section>`
       }
 
       <section class="main-grid">
@@ -1917,15 +2891,32 @@ function render() {
         <div class="panel">
           <div class="panel-head">
             <div class="panel-title">
-              ${ICONS.sliders}
+              ${ICONS.sparkles}
               <h2>${esc(
                 a.isLedstudio
-                  ? t(L, 'Cấu hình tối ưu & Xuất .LEDSTUDIO', 'Optimization & .LEDSTUDIO Export')
-                  : t(L, 'Cấu hình tối ưu & Xuất GLB', 'Optimization & GLB Export')
+                  ? t(L, 'Mục tiêu tối ưu & Xuất .LEDSTUDIO', 'Optimization Goal & .LEDSTUDIO Export')
+                  : t(L, 'Mục tiêu tối ưu & Xuất GLB', 'Optimization Goal & GLB Export')
               )}</h2>
             </div>
           </div>
-          <div class="field-group">
+
+          <div class="preset-card-grid is-3col" role="group" aria-label="${esc(t(L, 'Chế độ tối ưu 3D', '3D optimization preset'))}">
+            ${stagePresets
+              .map((c) => {
+                const active = state.stagePreset === c.id;
+                return `<button type="button" aria-pressed="${active ? 'true' : 'false'}" class="preset-card tone-${c.tone} ${active ? 'is-active' : ''}" data-stage-preset="${c.id}" ${state.busy ? 'disabled' : ''}>
+                  <div class="preset-card-top">
+                    <span class="tile-icon tone-${c.tone}">${c.icon}</span>
+                    <span class="preset-card-tag">${esc(c.tag)}</span>
+                  </div>
+                  <div class="preset-card-title">${esc(c.title)}</div>
+                  <div class="preset-card-desc">${esc(c.desc)}</div>
+                </button>`;
+              })
+              .join('')}
+          </div>
+
+          <div class="field-group" style="margin-top:12px;">
             <div class="field-label-row">
               <label for="ratioSlider">${esc(t(L, 'Tỷ lệ tam giác giữ lại', 'Target triangle ratio'))}</label>
               <span id="ratioValLbl" class="ratio-readout tabular">${state.ratioPct}%</span>
@@ -1941,120 +2932,125 @@ function render() {
             </div>
           </div>
 
-          <div class="field-group">
-            <label for="errSelect">${esc(t(L, 'Ngưỡng sai số hình học (QEM)', 'Geometric error tolerance (QEM)'))}</label>
-            <select id="errSelect" class="field-select" ${state.busy ? 'disabled' : ''}>
-              <option value="0.01" ${state.targetError === 0.01 ? 'selected' : ''}>${esc(t(L, 'Chặt (0.01) · Giữ chi tiết sắc nét', 'Tight (0.01) · Preserve fine edges'))}</option>
-              <option value="0.02" ${state.targetError === 0.02 ? 'selected' : ''}>${esc(t(L, 'Cân bằng (0.02) · Khuyến nghị', 'Balanced (0.02) · Recommended'))}</option>
-              <option value="0.05" ${state.targetError === 0.05 ? 'selected' : ''}>${esc(t(L, 'Mạnh (0.05) · Giảm dung lượng tối đa', 'Aggressive (0.05) · Max reduction'))}</option>
-            </select>
-          </div>
-
-          <div class="field-group">
-            <label for="compatSelect">${esc(t(L, 'Tương thích đầu ra GLB', 'GLB Export Compatibility'))}</label>
-            <select id="compatSelect" class="field-select" ${state.busy ? 'disabled' : ''}>
-              <option value="auto" ${state.exportCompat === 'auto' ? 'selected' : ''}>${esc(t(L, 'Tự động — Blender & Web (<= 30 MB chuẩn, > 30 MB nén Meshopt)', 'Auto — Blender & Web (Pure glTF <= 30 MB, Meshopt if > 30 MB)'))}</option>
-              <option value="universal" ${state.exportCompat === 'universal' ? 'selected' : ''}>${esc(t(L, 'Phổ thông — Blender / 3D Viewer / Web (glTF 2.0 chuẩn)', 'Universal — Blender / 3D Viewer / Web (Pure glTF 2.0)'))}</option>
-              <option value="meshopt" ${state.exportCompat === 'meshopt' ? 'selected' : ''}>${esc(t(L, 'Siêu nén Web — LumiStage (EXT_meshopt_compression + WebP)', 'Web Compact — LumiStage (EXT_meshopt_compression + WebP)'))}</option>
-            </select>
-          </div>
-
-          <div class="field-group">
-            <label for="texSelect">${esc(t(L, 'Xử lý Texture', 'Texture Policy'))}</label>
-            <select id="texSelect" class="field-select" ${state.busy ? 'disabled' : ''}>
-              <option value="2048" ${state.texMode === '2048' ? 'selected' : ''}>${esc(t(L, 'Nén <= 2048px (Khuyến nghị)', 'Compress <= 2048px (Recommended)'))}</option>
-              <option value="1024" ${state.texMode === '1024' ? 'selected' : ''}>${esc(t(L, 'Nén <= 1024px (Siêu nhẹ)', 'Compress <= 1024px (Ultra light)'))}</option>
-              <option value="keep" ${state.texMode === 'keep' ? 'selected' : ''}>${esc(t(L, 'Giữ nguyên độ phân giải & định dạng gốc', 'Keep original textures'))}</option>
-              <option value="strip" ${state.texMode === 'strip' ? 'selected' : ''}>${esc(t(L, 'Loại bỏ toàn bộ texture', 'Strip all textures'))}</option>
-            </select>
-          </div>
-
-          <label class="toggle-card" for="fitWebBudgetCheck">
-            <input id="fitWebBudgetCheck" type="checkbox" ${state.fitWebBudget ? 'checked' : ''} ${state.busy ? 'disabled' : ''} />
-            <div class="toggle-card-body">
-              <div class="toggle-card-head">
-                <span>${esc(t(L, 'Đảm bảo chuẩn Web trong 1 lần (<= 250k tris · <= 250 mesh · <= 30 MB)', 'Auto-Fit Web Budget in 1 Pass (<= 250k tris · <= 250 meshes · <= 30 MB)'))}</span>
-                <span class="rec-badge">${esc(t(L, 'Khuyến nghị', 'Recommended'))}</span>
+          <details id="stageAdvDetails" class="adv-disclosure" ${state.stageAdvOpen ? 'open' : ''}>
+            <summary class="adv-summary">
+              <span>${esc(t(L, 'Tùy chỉnh nâng cao (QEM, Texture, Gộp mesh, Media nhúng)', 'Advanced Settings (QEM, Textures, Merge, Embedded Media)'))}</span>
+              <span class="adv-pill tabular">${esc(`QEM ${state.targetError} · Tex ${state.texMode}`)}</span>
+            </summary>
+            <div class="adv-body">
+              <div class="field-group">
+                <label for="errSelect">${esc(t(L, 'Ngưỡng sai số hình học (QEM)', 'Geometric error tolerance (QEM)'))}</label>
+                <select id="errSelect" class="field-select" ${state.busy ? 'disabled' : ''}>
+                  <option value="0.01" ${state.targetError === 0.01 ? 'selected' : ''}>${esc(t(L, 'Chặt (0.01) · Giữ chi tiết sắc nét', 'Tight (0.01) · Preserve fine edges'))}</option>
+                  <option value="0.02" ${state.targetError === 0.02 ? 'selected' : ''}>${esc(t(L, 'Cân bằng (0.02) · Khuyến nghị', 'Balanced (0.02) · Recommended'))}</option>
+                  <option value="0.05" ${state.targetError === 0.05 ? 'selected' : ''}>${esc(t(L, 'Mạnh (0.05) · Giảm dung lượng tối đa', 'Aggressive (0.05) · Max reduction'))}</option>
+                </select>
               </div>
-              <div class="toggle-card-desc">${esc(t(L, 'Tự động gộp mesh tĩnh và lặp giảm lưới hội tụ về ngân sách ALPHA LED Studio Web trong 1 lần xuất, vẫn khóa nguyên mặt hiển thị LED.', 'Automatically merges static geometry and iteratively converges within ALPHA LED Studio Web caps in a single pass while keeping LED display faces locked.'))}</div>
-            </div>
-          </label>
 
-          <label class="toggle-card" for="mergeStaticCheck">
-            <input id="mergeStaticCheck" type="checkbox" ${state.mergeStatic ? 'checked' : ''} ${state.busy ? 'disabled' : ''} />
-            <div class="toggle-card-body">
-              <div class="toggle-card-head">
-                <span>${esc(t(L, 'Gộp mesh tĩnh cùng vật liệu (trừ LED/Anim)', 'Merge static meshes by material (keep LED/Anim)'))}</span>
-                ${
-                  a.recommendedMergeStatic
-                    ? `<span class="rec-badge">${esc(t(L, 'Khuyến nghị', 'Recommended'))}</span>`
-                    : ''
-                }
+              <div class="field-group">
+                <label for="compatSelect">${esc(t(L, 'Tương thích đầu ra GLB', 'GLB Export Compatibility'))}</label>
+                <select id="compatSelect" class="field-select" ${state.busy ? 'disabled' : ''}>
+                  <option value="auto" ${state.exportCompat === 'auto' ? 'selected' : ''}>${esc(t(L, 'Tự động — Blender & Web (<= 30 MB chuẩn, > 30 MB nén Meshopt)', 'Auto — Blender & Web (Pure glTF <= 30 MB, Meshopt if > 30 MB)'))}</option>
+                  <option value="universal" ${state.exportCompat === 'universal' ? 'selected' : ''}>${esc(t(L, 'Phổ thông — Blender / 3D Viewer / Web (glTF 2.0 chuẩn)', 'Universal — Blender / 3D Viewer / Web (Pure glTF 2.0)'))}</option>
+                  <option value="meshopt" ${state.exportCompat === 'meshopt' ? 'selected' : ''}>${esc(t(L, 'Siêu nén Web — LumiStage (EXT_meshopt_compression + WebP)', 'Web Compact — LumiStage (EXT_meshopt_compression + WebP)'))}</option>
+                </select>
               </div>
-              <div class="toggle-card-desc">${esc(t(L, 'Giảm mạnh số lượng mesh con & draw calls để giữ FPS cao trên Web; màn LED và mesh đã khóa vẫn giữ riêng.', 'Dramatically reduces sub-mesh draw calls for smooth Web FPS while keeping LED screens and locked meshes separate.'))}</div>
-            </div>
-          </label>
 
-          <label class="toggle-card" for="preserveInstancesCheck">
-            <input id="preserveInstancesCheck" type="checkbox" ${state.preserveInstances ? 'checked' : ''} ${state.busy ? 'disabled' : ''} />
-            <div class="toggle-card-body">
-              <div class="toggle-card-head">
-                <span>${esc(t(L, 'Giữ GPU instances (glTF 2.0 chuẩn — LumiStage mới & Blender)', 'Preserve GPU instances (Pure glTF 2.0 — Web Phase 1 & Blender)'))}</span>
+              <div class="field-group">
+                <label for="texSelect">${esc(t(L, 'Xử lý Texture', 'Texture Policy'))}</label>
+                <select id="texSelect" class="field-select" ${state.busy ? 'disabled' : ''}>
+                  <option value="2048" ${state.texMode === '2048' ? 'selected' : ''}>${esc(t(L, 'Nén <= 2048px (Khuyến nghị)', 'Compress <= 2048px (Recommended)'))}</option>
+                  <option value="1024" ${state.texMode === '1024' ? 'selected' : ''}>${esc(t(L, 'Nén <= 1024px (Siêu nhẹ)', 'Compress <= 1024px (Ultra light)'))}</option>
+                  <option value="keep" ${state.texMode === 'keep' ? 'selected' : ''}>${esc(t(L, 'Giữ nguyên độ phân giải & định dạng gốc', 'Keep original textures'))}</option>
+                  <option value="strip" ${state.texMode === 'strip' ? 'selected' : ''}>${esc(t(L, 'Loại bỏ toàn bộ texture', 'Strip all textures'))}</option>
+                </select>
               </div>
-              <div class="toggle-card-desc">${esc(t(L, 'Giữ các vật thể lặp lại (>= 3 bản sao như ghế/truss) dùng chung 1 mesh mẫu thay vì merge phẳng: file nhỏ 5–10× và giữ chi tiết khung ghế cao hơn (cần LumiStage Web đã hỗ trợ GPU Instancing).', 'Keeps repeated static objects (>= 3 copies such as chairs/trusses) sharing one prototype mesh instead of flat-merging: 5–10x smaller GLB and higher chair detail (requires LumiStage Web with GPU Instancing).'))}</div>
-            </div>
-          </label>
 
-          ${
-            a.isLedstudio && a.customCharacterCount > 0
-              ? `<label class="toggle-card" for="optimizeCharsCheck">
-                  <input id="optimizeCharsCheck" type="checkbox" ${state.optimizeCharacters ? 'checked' : ''} ${state.busy ? 'disabled' : ''} />
-                  <div class="toggle-card-body">
-                    <div class="toggle-card-head">
-                      <span>${esc(t(L, `Tối ưu nhân vật tùy chỉnh (${a.customCharacterCount} · ${formatBytes(a.customCharacterBytes)})`, `Optimize custom characters (${a.customCharacterCount} · ${formatBytes(a.customCharacterBytes)})`))}</span>
-                    </div>
-                    <div class="toggle-card-desc">${esc(t(L, 'Nén texture WebP & buffer Meshopt, giữ nguyên 100% khung xương & animation (mặc định tắt).', 'Compresses WebP textures & Meshopt buffers while preserving 100% skeleton rig & animations (off by default).'))}</div>
+              <label class="toggle-card" for="fitWebBudgetCheck">
+                <input id="fitWebBudgetCheck" type="checkbox" ${state.fitWebBudget ? 'checked' : ''} ${state.busy ? 'disabled' : ''} />
+                <div class="toggle-card-body">
+                  <div class="toggle-card-head">
+                    <span>${esc(t(L, 'Đảm bảo chuẩn Web trong 1 lần (<= 250k tris · <= 250 mesh · <= 30 MB)', 'Auto-Fit Web Budget in 1 Pass (<= 250k tris · <= 250 meshes · <= 30 MB)'))}</span>
+                    <span class="rec-badge">${esc(t(L, 'Khuyến nghị', 'Recommended'))}</span>
                   </div>
-                </label>`
-              : ''
-          }
+                  <div class="toggle-card-desc">${esc(t(L, 'Tự động gộp mesh tĩnh và hội tụ về ngân sách ALPHA LED Studio Web, vẫn khóa mặt hiển thị LED.', 'Automatically merges static geometry and converges within Web caps while keeping LED faces locked.'))}</div>
+                </div>
+              </label>
 
-          ${
-            a.isLedstudio && a.videoCount > 0
-              ? `<label class="toggle-card" for="optimizeVideosCheck">
-                  <input id="optimizeVideosCheck" type="checkbox" ${state.optimizeVideos ? 'checked' : ''} ${state.busy || !state.ffmpegChecked || !hasFfmpegAvailable() ? 'disabled' : ''} />
-                  <div class="toggle-card-body">
-                    <div class="toggle-card-head">
-                      <span>${esc(t(L, `Tối ưu video nhúng (${a.videoCount} video · ${formatBytes(a.videoBytes)})`, `Optimize embedded videos (${a.videoCount} video(s) · ${formatBytes(a.videoBytes)})`))}</span>
-                      ${a.videoBytes > 25 * 1024 * 1024 && hasFfmpegAvailable() ? `<span class="rec-badge">${esc(t(L, 'Khuyến nghị', 'Recommended'))}</span>` : ''}
-                    </div>
-                    <div class="toggle-card-desc">${esc(
-                      !state.ffmpegChecked
-                        ? t(L, 'Đang kiểm tra FFmpeg/FFprobe trên máy...', 'Checking local FFmpeg/FFprobe availability...')
-                        : !hasFfmpegAvailable()
-                          ? t(L, 'Chưa tìm thấy FFmpeg/FFprobe trên máy hoặc thư mục binaries/. Cài FFmpeg để bật nén video nhúng.', 'FFmpeg/FFprobe not found on PATH or binaries/. Install FFmpeg to enable embedded video compression.')
-                          : t(L, 'Nén video trong project.media[] chuẩn WebGL2 H.264/MP4 và tự động scale lại tọa độ crop màn LED.', 'Compresses project.media[] videos to WebGL2 H.264/MP4 and automatically rescales LED screen crop coordinates.')
-                    )}</div>
+              <label class="toggle-card" for="mergeStaticCheck">
+                <input id="mergeStaticCheck" type="checkbox" ${state.mergeStatic ? 'checked' : ''} ${state.busy ? 'disabled' : ''} />
+                <div class="toggle-card-body">
+                  <div class="toggle-card-head">
+                    <span>${esc(t(L, 'Gộp mesh tĩnh cùng vật liệu (trừ LED/Anim)', 'Merge static meshes by material (keep LED/Anim)'))}</span>
+                    ${a.recommendedMergeStatic ? `<span class="rec-badge">${esc(t(L, 'Khuyến nghị', 'Recommended'))}</span>` : ''}
                   </div>
-                </label>
-                ${
-                  state.optimizeVideos
-                    ? `<div class="field-group" style="display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-top:6px;">
-                        <select id="lsVidResSelect" class="field-select" aria-label="${esc(t(L, 'Giới hạn độ phân giải video nhúng', 'Embedded video max resolution'))}" ${state.busy ? 'disabled' : ''}>
-                          <option value="1080" ${state.videoMaxHeight === 1080 ? 'selected' : ''}>${esc(t(L, 'Video <= 1080p (30fps)', 'Video <= 1080p (30fps)'))}</option>
-                          <option value="720" ${state.videoMaxHeight === 720 ? 'selected' : ''}>${esc(t(L, 'Video <= 720p (Siêu nhẹ)', 'Video <= 720p (Ultra light)'))}</option>
-                        </select>
-                        <label class="toggle-card" for="lsVidStripAudioCheck" style="margin:0;padding:6px 10px;">
-                          <input id="lsVidStripAudioCheck" type="checkbox" ${state.videoStripAudio ? 'checked' : ''} ${state.busy ? 'disabled' : ''} />
-                          <span style="font-size:12px;">${esc(t(L, 'Tắt tiếng (-an)', 'Strip audio (-an)'))}</span>
-                        </label>
-                      </div>`
-                    : ''
-                }`
-              : ''
-          }
+                  <div class="toggle-card-desc">${esc(t(L, 'Giảm mạnh số lượng mesh con & draw calls để giữ FPS cao trên Web.', 'Reduces sub-mesh draw calls for smooth Web FPS while keeping LED screens separate.'))}</div>
+                </div>
+              </label>
 
-          <div class="spec-note">${esc(t(L, 'Đầu ra dùng EXT_meshopt_compression (ATTRIBUTES v0 + TRIANGLES v1), giới hạn 64 MiB/view & 256 MiB/GLB.', 'Output uses EXT_meshopt_compression (ATTRIBUTES v0 + TRIANGLES v1) within 64 MiB/view & 256 MiB/GLB caps.'))}</div>
+              <label class="toggle-card" for="preserveInstancesCheck">
+                <input id="preserveInstancesCheck" type="checkbox" ${state.preserveInstances ? 'checked' : ''} ${state.busy ? 'disabled' : ''} />
+                <div class="toggle-card-body">
+                  <div class="toggle-card-head">
+                    <span>${esc(t(L, 'Giữ GPU instances (glTF 2.0 chuẩn — LumiStage mới & Blender)', 'Preserve GPU instances (Pure glTF 2.0 — Web & Blender)'))}</span>
+                  </div>
+                  <div class="toggle-card-desc">${esc(t(L, 'Vật thể lặp lại (>= 3 bản sao như ghế/truss) dùng chung 1 mesh mẫu: file nhỏ 5–10× và giữ chi tiết cao hơn.', 'Repeated objects (>= 3 copies like chairs/trusses) share one prototype mesh: 5–10x smaller GLB.'))}</div>
+                </div>
+              </label>
+
+              ${
+                a.isLedstudio && a.customCharacterCount > 0
+                  ? `<label class="toggle-card" for="optimizeCharsCheck">
+                      <input id="optimizeCharsCheck" type="checkbox" ${state.optimizeCharacters ? 'checked' : ''} ${state.busy ? 'disabled' : ''} />
+                      <div class="toggle-card-body">
+                        <div class="toggle-card-head">
+                          <span>${esc(t(L, `Tối ưu nhân vật tùy chỉnh (${a.customCharacterCount} · ${formatBytes(a.customCharacterBytes)})`, `Optimize custom characters (${a.customCharacterCount} · ${formatBytes(a.customCharacterBytes)})`))}</span>
+                        </div>
+                        <div class="toggle-card-desc">${esc(t(L, 'Nén texture WebP & buffer Meshopt, giữ nguyên 100% khung xương & animation.', 'Compresses WebP textures & Meshopt buffers while preserving 100% skeleton rig & animations.'))}</div>
+                      </div>
+                    </label>`
+                  : ''
+              }
+
+              ${
+                a.isLedstudio && a.videoCount > 0
+                  ? `<label class="toggle-card" for="optimizeVideosCheck">
+                      <input id="optimizeVideosCheck" type="checkbox" ${state.optimizeVideos ? 'checked' : ''} ${state.busy || !state.ffmpegChecked || !hasFfmpegAvailable() ? 'disabled' : ''} />
+                      <div class="toggle-card-body">
+                        <div class="toggle-card-head">
+                          <span>${esc(t(L, `Tối ưu video nhúng (${a.videoCount} video · ${formatBytes(a.videoBytes)})`, `Optimize embedded videos (${a.videoCount} video(s) · ${formatBytes(a.videoBytes)})`))}</span>
+                          ${a.videoBytes > 25 * 1024 * 1024 && hasFfmpegAvailable() ? `<span class="rec-badge">${esc(t(L, 'Khuyến nghị', 'Recommended'))}</span>` : ''}
+                        </div>
+                        <div class="toggle-card-desc">${esc(
+                          !state.ffmpegChecked
+                            ? t(L, 'Đang kiểm tra FFmpeg/FFprobe trên máy...', 'Checking local FFmpeg/FFprobe availability...')
+                            : !hasFfmpegAvailable()
+                              ? t(L, 'Chưa tìm thấy FFmpeg/FFprobe. Cài FFmpeg để bật nén video nhúng.', 'FFmpeg/FFprobe not found. Install FFmpeg to enable embedded video compression.')
+                              : t(L, 'Nén video trong project.media[] chuẩn WebGL2 H.264/MP4 và tự động scale lại tọa độ crop màn LED.', 'Compresses project.media[] videos to WebGL2 H.264/MP4 and automatically rescales LED screen crop coordinates.')
+                        )}</div>
+                      </div>
+                    </label>
+                    ${
+                      state.optimizeVideos
+                        ? `<div class="field-group" style="display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-top:6px;">
+                            <select id="lsVidResSelect" class="field-select" aria-label="${esc(t(L, 'Giới hạn độ phân giải video nhúng', 'Embedded video max resolution'))}" ${state.busy ? 'disabled' : ''}>
+                              <option value="1080" ${state.videoMaxHeight === 1080 ? 'selected' : ''}>${esc(t(L, 'Video <= 1080p (30fps)', 'Video <= 1080p (30fps)'))}</option>
+                              <option value="720" ${state.videoMaxHeight === 720 ? 'selected' : ''}>${esc(t(L, 'Video <= 720p (Nhẹ)', 'Video <= 720p (Light)'))}</option>
+                              <option value="540" ${state.videoMaxHeight === 540 ? 'selected' : ''}>${esc(t(L, 'Video <= 540p (Gọn)', 'Video <= 540p (Compact)'))}</option>
+                              <option value="480" ${state.videoMaxHeight === 480 ? 'selected' : ''}>${esc(t(L, 'Video <= 480p (Siêu nhẹ)', 'Video <= 480p (Ultra light)'))}</option>
+                              <option value="360" ${state.videoMaxHeight === 360 ? 'selected' : ''}>${esc(t(L, 'Video <= 360p (Nhỏ nhất)', 'Video <= 360p (Smallest)'))}</option>
+                            </select>
+                            <label class="toggle-card" for="lsVidStripAudioCheck" style="margin:0;padding:6px 10px;">
+                              <input id="lsVidStripAudioCheck" type="checkbox" ${state.videoStripAudio ? 'checked' : ''} ${state.busy ? 'disabled' : ''} />
+                              <span style="font-size:12px;">${esc(t(L, 'Tắt tiếng (-an)', 'Strip audio (-an)'))}</span>
+                            </label>
+                          </div>`
+                        : ''
+                    }`
+                  : ''
+              }
+            </div>
+          </details>
 
           <div class="actions-row">
             ${
@@ -2066,10 +3062,11 @@ function render() {
           </div>
         </div>
       </section>
-      `
-        : v
-          ? renderVideoWorkspaceHtml(L, v)
-          : renderEmptyHomeExtrasHtml(L)
+      `;
+            })()
+          : v
+            ? renderVideoWorkspaceHtml(L, v)
+            : renderEmptyHomeExtrasHtml(L)
     }
   `;
 
@@ -2227,15 +3224,21 @@ function wireEvents() {
   const lbl = document.getElementById('ratioValLbl');
   slider?.addEventListener('input', () => {
     state.ratioPct = Number(slider.value) || 50;
+    state.stagePreset = 'custom';
     if (lbl) lbl.textContent = `${state.ratioPct}%`;
     document.querySelectorAll<HTMLButtonElement>('[data-ratio-preset]').forEach((btn) => {
       const preset = Number(btn.dataset.ratioPreset);
       btn.classList.toggle('active', preset === state.ratioPct);
     });
+    document.querySelectorAll<HTMLButtonElement>('[data-stage-preset]').forEach((btn) => {
+      btn.classList.remove('is-active');
+      btn.setAttribute('aria-pressed', 'false');
+    });
   });
   document.querySelectorAll<HTMLButtonElement>('[data-ratio-preset]').forEach((btn) => {
     btn.addEventListener('click', () => {
       state.ratioPct = Number(btn.dataset.ratioPreset) || 50;
+      state.stagePreset = 'custom';
       render();
     });
   });
@@ -2243,31 +3246,43 @@ function wireEvents() {
   const errSelect = document.getElementById('errSelect') as HTMLSelectElement | null;
   errSelect?.addEventListener('change', () => {
     state.targetError = Number(errSelect.value) || 0.02;
+    state.stagePreset = 'custom';
+    render();
   });
 
   const compatSelect = document.getElementById('compatSelect') as HTMLSelectElement | null;
   compatSelect?.addEventListener('change', () => {
     state.exportCompat = (compatSelect.value as typeof state.exportCompat) || 'auto';
+    state.stagePreset = 'custom';
+    render();
   });
 
   const texSelect = document.getElementById('texSelect') as HTMLSelectElement | null;
   texSelect?.addEventListener('change', () => {
     state.texMode = (texSelect.value as typeof state.texMode) || '2048';
+    state.stagePreset = 'custom';
+    render();
   });
 
   const fitWebBudgetCheck = document.getElementById('fitWebBudgetCheck') as HTMLInputElement | null;
   fitWebBudgetCheck?.addEventListener('change', () => {
     state.fitWebBudget = fitWebBudgetCheck.checked;
+    state.stagePreset = 'custom';
+    render();
   });
 
   const mergeStaticCheck = document.getElementById('mergeStaticCheck') as HTMLInputElement | null;
   mergeStaticCheck?.addEventListener('change', () => {
     state.mergeStatic = mergeStaticCheck.checked;
+    state.stagePreset = 'custom';
+    render();
   });
 
   const preserveInstancesCheck = document.getElementById('preserveInstancesCheck') as HTMLInputElement | null;
   preserveInstancesCheck?.addEventListener('change', () => {
     state.preserveInstances = preserveInstancesCheck.checked;
+    state.stagePreset = 'custom';
+    render();
   });
 
   const optimizeCharsCheck = document.getElementById('optimizeCharsCheck') as HTMLInputElement | null;
@@ -2285,7 +3300,7 @@ function wireEvents() {
 
   const lsVidResSelect = document.getElementById('lsVidResSelect') as HTMLSelectElement | null;
   lsVidResSelect?.addEventListener('change', () => {
-    state.videoMaxHeight = Number(lsVidResSelect.value) === 720 ? 720 : 1080;
+    state.videoMaxHeight = normalizeVideoMaxHeight(Number(lsVidResSelect.value));
   });
 
   const lsVidStripAudioCheck = document.getElementById('lsVidStripAudioCheck') as HTMLInputElement | null;
@@ -2297,37 +3312,189 @@ function wireEvents() {
     void runVideoOptimize();
   });
 
+  document.getElementById('openBatchBtn')?.addEventListener('click', () => {
+    void browseInputFile(true);
+  });
+  document.getElementById('addBatchBtn')?.addEventListener('click', () => {
+    void browseInputFile(true);
+  });
+  document.getElementById('exitBatchBtn')?.addEventListener('click', () => {
+    if (state.batchRunning) return;
+    state.batchQueue = [];
+    render();
+  });
+  document.getElementById('clearBatchBtn')?.addEventListener('click', () => {
+    if (state.batchRunning) return;
+    state.batchQueue = [];
+    render();
+  });
+  document.getElementById('batchOutDirBtn')?.addEventListener('click', () => {
+    void pickBatchOutputDir();
+  });
+  document.getElementById('batchResetOutDirBtn')?.addEventListener('click', () => {
+    state.batchOutDir = null;
+    render();
+  });
+  document.getElementById('runBatchBtn')?.addEventListener('click', () => {
+    void runBatchQueue();
+  });
+  document.getElementById('stopBatchBtn')?.addEventListener('click', () => {
+    state.batchCancelRequested = true;
+    void cancelJob();
+  });
+  document.querySelectorAll<HTMLButtonElement>('[data-remove-batch]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const id = btn.dataset.removeBatch;
+      state.batchQueue = state.batchQueue.filter((it) => it.id !== id);
+      render();
+    });
+  });
+  document.querySelectorAll<HTMLButtonElement>('[data-inspect-batch]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const p = btn.dataset.inspectBatch;
+      if (p) void analyzePath(p);
+    });
+  });
+
+  document.querySelectorAll<HTMLButtonElement>('[data-reveal-path]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const p = btn.dataset.revealPath;
+      if (p) void revealInFolder(p);
+    });
+  });
+  document.querySelectorAll<HTMLButtonElement>('[data-open-path]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const p = btn.dataset.openPath;
+      if (p) void openLocalFile(p);
+    });
+  });
+  document.querySelectorAll<HTMLButtonElement>('[data-copy-path]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const p = btn.dataset.copyPath;
+      if (p) void copyFilePath(p);
+    });
+  });
+  document.getElementById('recompressLighterBtn')?.addEventListener('click', () => {
+    stepDownVideoLighter();
+  });
+  document.getElementById('applyLighterSuggestionBtn')?.addEventListener('click', () => {
+    stepDownVideoLighter();
+  });
+
+  document.querySelectorAll<HTMLButtonElement>('[data-video-preset]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const id = btn.dataset.videoPreset as VideoPresetId | undefined;
+      if (id) {
+        applyVideoPreset(id);
+        render();
+      }
+    });
+  });
+  document.querySelectorAll<HTMLButtonElement>('[data-stage-preset]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const id = btn.dataset.stagePreset as StagePresetId | undefined;
+      if (id) {
+        applyStagePreset(id);
+        render();
+      }
+    });
+  });
+  document.querySelectorAll<HTMLButtonElement>('[data-target-mb]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const mb = Number(btn.dataset.targetMb);
+      if (Number.isFinite(mb) && mb >= 1) {
+        state.videoTargetSizeMb = mb;
+        state.videoPreset = 'web25';
+        render();
+      }
+    });
+  });
+  const syncVideoTargetMbDom = (val: number) => {
+    state.videoTargetSizeMb = val;
+    state.videoPreset = 'web25';
+    document.querySelectorAll<HTMLButtonElement>('[data-target-mb]').forEach((btn) => {
+      btn.classList.toggle('active', Number(btn.dataset.targetMb) === val);
+    });
+    const web25Tag = document.querySelector<HTMLElement>('[data-video-preset="web25"] .preset-card-tag');
+    if (web25Tag) web25Tag.textContent = `< ${val} MB`;
+    if (state.videoAnalysis) {
+      const forecast = estimateVideoOutput(state.videoAnalysis);
+      const hint = document.querySelector<HTMLElement>('.target-mb-hint');
+      if (hint) {
+        hint.textContent = t(
+          state.lang,
+          `Tự động chọn: <= ${forecast.effectiveHeight}p · ~${forecast.effectiveKbps} kbps video`,
+          `Auto plan: <= ${forecast.effectiveHeight}p · ~${forecast.effectiveKbps} kbps video`
+        );
+      }
+      const forecastBox = document.getElementById('videoForecastContainer');
+      if (forecastBox) {
+        forecastBox.innerHTML = renderVideoForecastBoxHtml(state.lang, state.videoAnalysis, forecast);
+        document.getElementById('applyLighterSuggestionBtn')?.addEventListener('click', () => {
+          stepDownVideoLighter();
+        });
+      }
+    }
+  };
+  const targetMbInput = document.getElementById('targetMbInput') as HTMLInputElement | null;
+  targetMbInput?.addEventListener('input', () => {
+    const raw = Number(targetMbInput.value);
+    if (!Number.isFinite(raw) || raw <= 0) return;
+    syncVideoTargetMbDom(Math.max(2, Math.min(1000, Math.round(raw))));
+  });
+  targetMbInput?.addEventListener('change', () => {
+    const val = Math.max(2, Math.min(1000, Math.round(Number(targetMbInput.value) || 24)));
+    targetMbInput.value = String(val);
+    syncVideoTargetMbDom(val);
+  });
+
+  const videoAdvDetails = document.getElementById('videoAdvDetails') as HTMLDetailsElement | null;
+  videoAdvDetails?.addEventListener('toggle', () => {
+    state.videoAdvOpen = videoAdvDetails.open;
+  });
+  const stageAdvDetails = document.getElementById('stageAdvDetails') as HTMLDetailsElement | null;
+  stageAdvDetails?.addEventListener('toggle', () => {
+    state.stageAdvOpen = stageAdvDetails.open;
+  });
+
   const vidResSelect = document.getElementById('vidResSelect') as HTMLSelectElement | null;
   vidResSelect?.addEventListener('change', () => {
-    const val = Number(vidResSelect.value);
-    state.videoMaxHeight = val === 720 ? 720 : val === 0 ? 0 : 1080;
+    state.videoMaxHeight = normalizeVideoMaxHeight(Number(vidResSelect.value));
+    state.videoPreset = detectVideoPreset();
+    render();
   });
 
   const vidFpsSelect = document.getElementById('vidFpsSelect') as HTMLSelectElement | null;
   vidFpsSelect?.addEventListener('change', () => {
     const val = Number(vidFpsSelect.value);
     state.videoMaxFps = val === 60 ? 60 : val === 0 ? 0 : 30;
+    render();
   });
 
   const vidCrfSelect = document.getElementById('vidCrfSelect') as HTMLSelectElement | null;
   vidCrfSelect?.addEventListener('change', () => {
-    const val = Number(vidCrfSelect.value);
-    state.videoCrf = val === 22 ? 22 : val === 28 ? 28 : 24;
+    state.videoCrf = normalizeVideoCrf(Number(vidCrfSelect.value));
+    state.videoTargetSizeMb = null;
+    state.videoPreset = detectVideoPreset();
+    render();
   });
 
   const vidCodecSelect = document.getElementById('vidCodecSelect') as HTMLSelectElement | null;
   vidCodecSelect?.addEventListener('change', () => {
     state.videoCodec = vidCodecSelect.value === 'vp9' ? 'vp9' : 'h264';
+    render();
   });
 
   const vidStripAudioCheck = document.getElementById('vidStripAudioCheck') as HTMLInputElement | null;
   vidStripAudioCheck?.addEventListener('change', () => {
     state.videoStripAudio = vidStripAudioCheck.checked;
+    render();
   });
 
   const vidHwAccelCheck = document.getElementById('vidHwAccelCheck') as HTMLInputElement | null;
   vidHwAccelCheck?.addEventListener('change', () => {
     state.videoHwAccel = vidHwAccelCheck.checked;
+    render();
   });
 
   wireMeshCheckboxes();
@@ -2371,7 +3538,7 @@ async function refreshBridgeStatus(silent = true): Promise<void> {
       state.bridge.port !== next.port ||
       state.bridge.activeJob?.id !== next.activeJob?.id;
     state.bridge = next;
-    if (changed && !state.busy && !state.passwordPrompt) {
+    if (changed && !state.busy && !state.batchRunning && !state.passwordPrompt) {
       const active = document.activeElement as HTMLInputElement | null;
       if (active?.id !== 'meshSearch') {
         render();
@@ -2427,7 +3594,7 @@ async function boot() {
   try {
     await listen<string>('open-file', (ev) => {
       if (!ev.payload) return;
-      if (state.busy || state.updating) {
+      if (state.busy || state.batchRunning || state.updating) {
         const fileName = ev.payload.split(/[/\\]/).pop() || ev.payload;
         state.errorMsg = t(
           state.lang,
@@ -2457,7 +3624,7 @@ async function boot() {
   render();
 
   const rerenderForFfmpegStatus = () => {
-    if (state.busy || state.passwordPrompt) {
+    if (state.busy || state.batchRunning || state.passwordPrompt) {
       return;
     }
     if (!state.analysis && !state.videoAnalysis) {
@@ -2510,7 +3677,7 @@ async function boot() {
 
   void listen<AutostartStatus>('autostart-changed', (ev) => {
     state.autostart = ev.payload;
-    if (!state.busy && !state.passwordPrompt) {
+    if (!state.busy && !state.batchRunning && !state.passwordPrompt) {
       render();
     }
   }).catch((err) => console.debug('autostart-changed listener skipped:', err));
@@ -2553,8 +3720,10 @@ async function boot() {
     .then((u) => {
       if (u.available) {
         state.update = u;
-        render();
-        maybeAutoShowUpdateDialog();
+        if (!state.busy && !state.batchRunning && !state.passwordPrompt) {
+          render();
+          maybeAutoShowUpdateDialog();
+        }
       }
     })
     .catch((err) => console.debug('check_update skipped:', err));
@@ -2572,8 +3741,13 @@ async function boot() {
       } else if (event.payload.type === 'drop') {
         state.isDragging = false;
         document.getElementById('dropZone')?.classList.remove('is-drag');
-        const first = event.payload.paths?.[0];
-        if (first) void analyzePath(first);
+        if (state.busy || state.batchRunning || state.updating) return;
+        const paths = (event.payload.paths ?? []).filter(Boolean);
+        if (paths.length > 1 || (paths.length === 1 && state.batchQueue.length > 0)) {
+          addPathsToBatch(paths);
+        } else if (paths[0]) {
+          void analyzePath(paths[0]);
+        }
       }
     });
   } catch (err) {

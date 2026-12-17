@@ -194,6 +194,7 @@ pub struct BridgeVideoOptions {
     pub codec: Option<VideoCodec>,
     pub strip_audio: Option<bool>,
     pub audio_kbps: Option<u32>,
+    pub target_size_mb: Option<f64>,
     pub hw_accel: Option<bool>,
 }
 
@@ -206,6 +207,7 @@ impl Default for BridgeVideoOptions {
             codec: Some(VideoCodec::H264),
             strip_audio: Some(false),
             audio_kbps: Some(128),
+            target_size_mb: None,
             hw_accel: Some(true),
         }
     }
@@ -221,13 +223,18 @@ impl BridgeVideoOptions {
             0 => 0,
             f => f.clamp(15, 60),
         };
+        let target_size_mb = self
+            .target_size_mb
+            .filter(|v| v.is_finite() && *v >= 1.0)
+            .map(|v| v.clamp(1.0, 2000.0));
         VideoJobConfig {
             max_height,
             max_fps,
             crf: self.crf.unwrap_or(24).clamp(18, 38),
             codec: self.codec.unwrap_or(VideoCodec::H264),
             strip_audio: self.strip_audio.unwrap_or(false),
-            audio_kbps: self.audio_kbps.unwrap_or(128).clamp(64, 320),
+            audio_kbps: self.audio_kbps.unwrap_or(128).clamp(48, 320),
+            target_size_mb,
             hw_accel: self.hw_accel.unwrap_or(true),
             ffmpeg_dir: server_ffmpeg_dir,
         }

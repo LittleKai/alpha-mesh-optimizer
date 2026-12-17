@@ -138,6 +138,9 @@ enum Commands {
         strip_audio: bool,
         #[arg(long, default_value_t = 128)]
         audio_kbps: u32,
+        /// Target output file size in MiB (e.g. --target-size-mb 24 for <25 MB web limit)
+        #[arg(long)]
+        target_size_mb: Option<f64>,
         #[arg(long, default_value_t = false)]
         no_hw_accel: bool,
         #[arg(long)]
@@ -237,6 +240,7 @@ fn main() -> ExitCode {
                     codec: video_codec.into(),
                     strip_audio: video_strip_audio,
                     audio_kbps: 128,
+                    target_size_mb: None,
                     hw_accel: !video_no_hw_accel,
                     ffmpeg_dir,
                 })
@@ -294,6 +298,7 @@ fn main() -> ExitCode {
             codec,
             strip_audio,
             audio_kbps,
+            target_size_mb,
             no_hw_accel,
             ffmpeg_dir,
         } => {
@@ -304,6 +309,7 @@ fn main() -> ExitCode {
                 codec: codec.into(),
                 strip_audio,
                 audio_kbps,
+                target_size_mb,
                 hw_accel: !no_hw_accel,
                 ffmpeg_dir,
             };

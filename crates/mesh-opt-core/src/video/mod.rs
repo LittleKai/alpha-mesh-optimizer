@@ -16,10 +16,12 @@ use std::path::Path;
 
 pub use detect::{detect_ffmpeg, FfmpegStatus, HwAccelStatus};
 pub use presets::{
-    compute_scaled_dimensions, scale_filter_no_upscale, VideoCodec, VideoJobConfig,
-    ALPHA_VIDEO_STAMP,
+    compute_scaled_dimensions, plan_target_size_video, scale_filter_no_upscale, TargetSizePlan,
+    VideoCodec, VideoJobConfig, ALPHA_VIDEO_STAMP,
 };
-pub use probe::{probe_video, probe_video_with_cancel, VideoMediaInfo};
+pub use probe::{
+    extract_video_thumbnail_data_url, probe_video, probe_video_with_cancel, VideoMediaInfo,
+};
 pub use runner::{optimize_video_file_with_info, VideoOptimizationReport};
 
 pub const VIDEO_WEB_PASS_MAX_BYTES: u64 = 25 * 1024 * 1024;
@@ -54,6 +56,8 @@ pub struct VideoAnalysisReport {
     pub recommended_max_fps: u32,
     pub recommended_crf: u8,
     pub ffmpeg: FfmpegStatus,
+    #[serde(default)]
+    pub thumbnail_data_url: Option<String>,
 }
 
 pub fn analyze_video_file(
@@ -69,8 +73,11 @@ pub fn analyze_video_file(
         .unwrap_or("video")
         .to_string();
 
-    let (ffmpeg, _ff_path, ffprobe_path) = runner::require_ffmpeg(ffmpeg_dir)?;
+    let (ffmpeg, ff_path, ffprobe_path) = runner::require_ffmpeg(ffmpeg_dir)?;
     let info = probe_video_with_cancel(&ffprobe_path, path, Some(cancel))?;
+    let thumbnail_data_url =
+        extract_video_thumbnail_data_url(&ff_path, path, info.duration_secs, Some(cancel));
+    cancel.check()?;
 
     let avg_mbps = if info.duration_secs > 0.0 {
         ((file_bytes as f64 * 8.0) / 1_000_000.0) / info.duration_secs
@@ -134,13 +141,24 @@ pub fn analyze_video_file(
     }
 
     let heavy = !reasons.is_empty();
-    let recommended_max_height = if file_bytes > 120 * 1024 * 1024 || info.duration_secs > 180.0 {
+    let already_compact_720 = short_edge <= 720 && file_bytes > VIDEO_WEB_PASS_MAX_BYTES;
+    let recommended_max_height = if already_compact_720 {
+        if file_bytes > 60 * 1024 * 1024 {
+            480
+        } else {
+            540
+        }
+    } else if file_bytes > 120 * 1024 * 1024 || info.duration_secs > 180.0 {
         720
     } else {
         1080
     };
     let recommended_max_fps = if info.fps > 31.0 { 30 } else { 0 };
-    let recommended_crf = if file_bytes > 120 * 1024 * 1024 { 26 } else { 24 };
+    let recommended_crf = if file_bytes > 120 * 1024 * 1024 || already_compact_720 {
+        28
+    } else {
+        24
+    };
 
     Ok(VideoAnalysisReport {
         file_name,
@@ -154,6 +172,7 @@ pub fn analyze_video_file(
         recommended_max_fps,
         recommended_crf,
         ffmpeg,
+        thumbnail_data_url,
     })
 }
 

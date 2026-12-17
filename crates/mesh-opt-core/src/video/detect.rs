@@ -369,11 +369,10 @@ fn list_encoders(ffmpeg_path: &Path) -> Vec<String> {
     names
 }
 
-fn verify_hw_encoder(ffmpeg_path: &Path, encoder: &str) -> bool {
-    let mut cmd = Command::new(ffmpeg_path);
-    cmd.args(["-hide_banner", "-v", "error", "-nostdin"]);
+fn hw_verify_args(encoder: &str) -> Vec<&str> {
+    let mut args = vec!["-hide_banner", "-v", "error", "-nostdin"];
     if encoder.ends_with("vaapi") {
-        cmd.args([
+        args.extend([
             "-init_hw_device",
             "vaapi=va:/dev/dri/renderD128",
             "-filter_hw_device",
@@ -381,14 +380,26 @@ fn verify_hw_encoder(ffmpeg_path: &Path, encoder: &str) -> bool {
             "-f",
             "lavfi",
             "-i",
-            "color=c=black:s=64x64:d=0.04",
+            "color=c=black:s=256x144:d=0.04",
             "-vf",
             "format=nv12,hwupload=extra_hw_frames=8",
         ]);
     } else {
-        cmd.args(["-f", "lavfi", "-i", "color=c=black:s=64x64:d=0.04"]);
+        args.extend(["-f", "lavfi", "-i", "color=c=black:s=256x144:d=0.04"]);
     }
-    cmd.args(["-c:v", encoder, "-frames:v", "1", "-f", "null", "-"]);
+    args.extend(["-c:v", encoder]);
+    if encoder == "h264_mf" {
+        // Require a real hardware Media Foundation MFT; without `-hw_encoding 1`,
+        // Windows silently falls back to the software Constrained Baseline MFT.
+        args.extend(["-hw_encoding", "1"]);
+    }
+    args.extend(["-frames:v", "1", "-f", "null", "-"]);
+    args
+}
+
+fn verify_hw_encoder(ffmpeg_path: &Path, encoder: &str) -> bool {
+    let mut cmd = Command::new(ffmpeg_path);
+    cmd.args(hw_verify_args(encoder));
     run_with_timeout(&mut cmd, Duration::from_secs(10))
         .is_some_and(|output| output.status.success())
 }
@@ -620,5 +631,21 @@ mod tests {
         let captured = read_pipe_bounded(&mut cursor, 512);
         assert_eq!(captured.len(), 512);
         assert_eq!(cursor.position(), 4096, "must drain pipe to EOF even after cap");
+    }
+
+    #[test]
+    fn bug_8_h264_mf_verify_requires_hw_encoding() {
+        let mf_args = hw_verify_args("h264_mf");
+        assert!(
+            mf_args.windows(2).any(|w| w == ["-hw_encoding", "1"]),
+            "h264_mf probe must enforce -hw_encoding 1 so software MFT never masquerades as GPU HW"
+        );
+        assert!(
+            mf_args.iter().any(|a| a.contains("s=256x144")),
+            "HW probe must use >=256x144 so GPU encoders like h264_amf do not fail minimum-frame init"
+        );
+        let nv_args = hw_verify_args("h264_nvenc");
+        assert!(!nv_args.contains(&"-hw_encoding"));
+        assert!(nv_args.iter().any(|a| a.contains("s=256x144")));
     }
 }

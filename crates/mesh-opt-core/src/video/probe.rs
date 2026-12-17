@@ -4,6 +4,7 @@
 
 use crate::types::{CancelToken, OptError};
 use crate::video::detect::run_with_timeout_cancel;
+use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::path::Path;
@@ -44,11 +45,15 @@ pub struct VideoMediaInfo {
     pub duration_secs: f64,
     pub fps: f32,
     pub bitrate_bps: u64,
+    #[serde(default)]
+    pub video_bitrate_bps: u64,
     pub video_codec: Option<String>,
     pub pix_fmt: Option<String>,
     pub is_hdr_or_10bit: bool,
     pub has_audio: bool,
     pub audio_codec: Option<String>,
+    #[serde(default)]
+    pub audio_bitrate_bps: u64,
     pub container_format: Option<String>,
     pub rotation_deg: i32,
     pub alpha_stamped: bool,
@@ -209,6 +214,13 @@ pub(crate) fn parse_ffprobe_json(json: &Value) -> Result<VideoMediaInfo, OptErro
                     let color_tf = stream.get("color_transfer").and_then(Value::as_str);
                     info.pix_fmt = pix_fmt.map(str::to_string);
                     info.is_hdr_or_10bit = is_10bit_or_hdr_pix_fmt(pix_fmt, color_tf);
+                    if let Some(vbr) = stream
+                        .get("bit_rate")
+                        .and_then(Value::as_str)
+                        .and_then(|s| s.parse::<u64>().ok())
+                    {
+                        info.video_bitrate_bps = vbr;
+                    }
                 }
                 Some("audio") => {
                     info.has_audio = true;
@@ -217,6 +229,15 @@ pub(crate) fn parse_ffprobe_json(json: &Value) -> Result<VideoMediaInfo, OptErro
                             .get("codec_name")
                             .and_then(Value::as_str)
                             .map(str::to_string);
+                    }
+                    if info.audio_bitrate_bps == 0 {
+                        if let Some(abr) = stream
+                            .get("bit_rate")
+                            .and_then(Value::as_str)
+                            .and_then(|s| s.parse::<u64>().ok())
+                        {
+                            info.audio_bitrate_bps = abr;
+                        }
                     }
                 }
                 _ => {}
@@ -271,6 +292,52 @@ pub fn probe_video(ffprobe_path: &str, input: &Path) -> Result<VideoMediaInfo, O
     probe_video_with_cancel(ffprobe_path, input, None)
 }
 
+/// Extracts a compact JPEG preview frame (<= 320px wide) as a `data:image/jpeg;base64,...` URI.
+/// Returns `None` gracefully on failure so analysis is never blocked by thumbnail extraction.
+pub fn extract_video_thumbnail_data_url(
+    ffmpeg_path: &str,
+    input: &Path,
+    duration_secs: f64,
+    cancel: Option<&CancelToken>,
+) -> Option<String> {
+    let seek_secs = if duration_secs.is_finite() && duration_secs > 1.0 {
+        (duration_secs * 0.12).clamp(0.5, 5.0)
+    } else {
+        0.0
+    };
+    let safe_in = safe_ffmpeg_local_path(input);
+    let mut cmd = Command::new(ffmpeg_path);
+    cmd.args(["-hide_banner", "-v", "error", "-nostdin"]);
+    if seek_secs > 0.0 {
+        cmd.args(["-ss", &format!("{seek_secs:.2}")]);
+    }
+    cmd.args([
+        "-protocol_whitelist",
+        "file",
+        "-i",
+        &safe_in,
+        "-map",
+        "0:V:0",
+        "-frames:v",
+        "1",
+        "-vf",
+        "scale='min(320,iw)':-2",
+        "-q:v",
+        "6",
+        "-f",
+        "image2pipe",
+        "-vcodec",
+        "mjpeg",
+        "pipe:1",
+    ]);
+    let output = run_with_timeout_cancel(&mut cmd, Duration::from_secs(6), cancel).ok()??;
+    if !output.status.success() || output.stdout.len() < 64 || output.stdout.len() > 256 * 1024 {
+        return None;
+    }
+    let encoded = base64::engine::general_purpose::STANDARD.encode(&output.stdout);
+    Some(format!("data:image/jpeg;base64,{encoded}"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -296,11 +363,13 @@ mod tests {
                     "avg_frame_rate": "60000/1001",
                     "pix_fmt": "yuv420p10le",
                     "color_transfer": "smpte2084",
+                    "bit_rate": "17500000",
                     "side_data_list": [{ "rotation": -90 }]
                 },
                 {
                     "codec_type": "audio",
-                    "codec_name": "aac"
+                    "codec_name": "aac",
+                    "bit_rate": "96000"
                 }
             ]
         });
@@ -311,6 +380,8 @@ mod tests {
         assert!((info.fps - 59.94).abs() < 0.1);
         assert!(info.is_hdr_or_10bit);
         assert!(info.has_audio);
+        assert_eq!(info.video_bitrate_bps, 17_500_000);
+        assert_eq!(info.audio_bitrate_bps, 96_000);
         assert!(info.alpha_stamped);
     }
 

@@ -1,6 +1,6 @@
 # Important Fixed Bugs — ALPHA Mesh Optimizer
 
-**Last Updated:** 2026-12-14
+**Last Updated:** 2026-12-17
 
 ## Mục đích
 
@@ -50,6 +50,7 @@ Một dòng sai ở đây được đọc lại ở mọi session và có thể 
 | 5 | Gọi script `.ps1` in-process trong PowerShell giữ nguyên `$LASTEXITCODE` cũ của lệnh trước | 🔶 một phần: `.agents/skills/build-and-release/scripts/release.ps1` | dưới đây |
 | 6 | Khớp token `"led"` thô khóa nhầm phụ kiện kết cấu (`CAB`/`PSU`/`HANDLES`/`RAIL`/`BACK_MAST`) khỏi gộp & giảm lưới khiến số mesh kẹt vượt ngưỡng Web 250 | ✅ `analyze.rs::is_led_display_surface`, `pipeline.rs::optimize_loaded_scene` (`fit_web_budget`), test `distinguishes_led_display_surfaces_from_led_prefixed_hardware` | dưới đây |
 | 7 | `fit_web_budget` chạy QEM/sloppy sau `merge` (75 m AABB) + `Kind_Locked` trên phần cứng flat-shaded + `simplifySloppy` / trượt guard cộng dồn xén khung ghế đa thanh thành lưỡi kim và nhận nhầm `planar_panel` trên UV `[0,0]` | ✅ `weld.rs::weld_mesh`, `meshopt_facade.rs::{simplify_with_options_checked,preserves_ref_bounds_and_area,count_structural_components}`, `pipeline.rs::{run_local_qem_convergence_pass,compact_pruned_meshes}`, tests `bug_7_*` + `structural_chair_frame_survives_web_budget_and_prunes_micro_hardware` | dưới đây |
+| 8 | Probe HW `64×64` làm trượt `h264_amf` + `h264_mf` thiếu `-hw_encoding 1`/`-quality` chạy CPU MFT Constrained Baseline (bỏ qua `libx264`) và nâng khống bitrate video/audio | ✅ `detect.rs::hw_verify_args`, `presets.rs::{append_hw_h264_flags,openh264_target_kbps,build_encode_plan}`, tests `bug_8_*` | dưới đây |
 
 ---
 
@@ -103,3 +104,10 @@ Một dòng sai ở đây được đọc lại ở mọi session và có thể 
 - **Fix:** Đảo toàn bộ vòng hội tụ `fit_web_budget` (Pass 1–4) lên từng mesh mẫu ở local space trước `merge`, giới hạn sai số theo mét thực (`capped_relative_error` dùng `collect_mesh_world_scales`), bật `SIMPLIFY_PERMISSIVE` (kèm `build_uv_seam_protect_locks` chỉ cho vật liệu có texture) + chuẩn hóa vị trí wedge trong `weld_mesh`, chặn `simplify_sloppy_checked <= 0.10` chỉ cho prop `<= 10 m` và cấm hoàn toàn trên khung cấu trúc đa thanh (`count_structural_components` `>= 6` thanh, sàn `>= 8` tris/thanh), kiểm bảo toàn AABB + diện tích theo **mesh gốc** (`preserves_ref_bounds_and_area`, chặn trượt cộng dồn), tự loại phần cứng vi mô `< 2 cm` lặp `>= 100` lần khi quá trần Web (`WEB_STAGE_STAMPED_SAFE_TRIS`), và yêu cầu UV có độ trải thật (`> 1e-3`) mới xếp loại `planar_panel`.
 - **Do Not Repeat:** Không chạy QEM sai số tương đối hoặc `simplifySloppy` lên mesh đã merge quy mô toàn cảnh hoặc khung đa thanh; luôn đối chiếu guard diện tích/AABB với mesh gốc thay vì pass trước; chỉ dùng `SIMPLIFY_ERROR_ABSOLUTE` hậu merge trên chunk không chứa khung đa thanh; kiểm hồi quy bằng `bug_7_*` và `structural_chair_frame_survives_web_budget_and_prunes_micro_hardware`.
 - **Related Files:** `crates/mesh-opt-core/src/{weld,analyze,meshopt_facade,pipeline}.rs`
+
+### 2026-12-17 — #8 `h264_mf` giả GPU HW (software MFT) bỏ qua `libx264` & phình dung lượng video/audio
+- **Symptom:** Nén video 720p 12fps đã tối ưu sẵn (88.3 MB, 721 kbps, AAC 96k) trên máy Windows không có GPU NVENC/QSV/AMF lại phình thành 155.5 MB (+76%).
+- **Root Cause:** (1) `verify_hw_encoder` probe ở kích thước `64×64` làm GPU thật như AMD `h264_amf` trượt init (`error 5`), trong khi `h264_mf` không truyền `-hw_encoding 1` nên Windows Media Foundation fallback sang CPU software MFT (Constrained Baseline, 0 B-frame) và pass probe → bỏ qua `libx264`; (2) `presets.rs` truyền `-rate_control quality -b:v ...` cho `h264_mf` nhưng thiếu `-quality`; (3) `openh264_target_kbps` không xét FPS/bitrate nguồn và audio policy luôn re-encode AAC 96k lên 128k.
+- **Fix:** Dùng khung probe `256×144` và bắt buộc `-hw_encoding 1` ở cả `detect.rs::hw_verify_args` lẫn `presets.rs::append_hw_h264_flags` + map đúng `-quality`; giới hạn bitrate `openh264_target_kbps` theo FPS, độ phân giải (`1080p..360p`) và bitrate gốc; stream-copy AAC khi nguồn `<= audio_kbps` và không nâng bitrate audio cao hơn nguồn.
+- **Do Not Repeat:** Không hạ khung probe HW dưới `256×144` và không probe/chạy `h264_mf` mà thiếu `-hw_encoding 1` và `-quality`; luôn bảo vệ bằng các test `bug_8_*`.
+- **Related Files:** `crates/mesh-opt-core/src/video/{detect,probe,presets,mod}.rs`, `src/main.ts`

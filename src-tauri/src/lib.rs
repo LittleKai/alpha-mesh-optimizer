@@ -95,6 +95,8 @@ pub struct VideoOptimizeRequest {
     pub strip_audio: bool,
     #[serde(default = "default_video_audio_kbps")]
     pub audio_kbps: u32,
+    #[serde(default)]
+    pub target_size_mb: Option<f64>,
     #[serde(default = "default_true_ipc")]
     pub hw_accel: bool,
     #[serde(default)]
@@ -138,6 +140,8 @@ pub struct OptimizeRequest {
     #[serde(default)]
     pub export_compat: mesh_opt_core::types::ExportCompatMode,
     pub locked_meshes: Vec<usize>,
+    #[serde(default)]
+    pub use_auto_locks: bool,
     pub memory_limit_mb: Option<usize>,
     #[serde(default)]
     pub password: Option<String>,
@@ -477,7 +481,7 @@ async fn optimize_stage(
         max_tex_size: req.max_tex_size,
         webp_quality: req.webp_quality,
         strip_textures: req.strip_textures,
-        use_auto_locks: false, // UI passes explicit final lock set
+        use_auto_locks: req.use_auto_locks,
         merge_static_by_material: req.merge_static_by_material,
         preserve_instances: req.preserve_instances,
         instance_min_count: req.instance_min_count.max(2),
@@ -545,6 +549,10 @@ async fn optimize_video(
         codec: req.codec,
         strip_audio: req.strip_audio,
         audio_kbps: req.audio_kbps,
+        target_size_mb: req
+            .target_size_mb
+            .filter(|v| v.is_finite() && *v >= 1.0)
+            .map(|v| v.clamp(1.0, 2000.0)),
         hw_accel: req.hw_accel,
         ffmpeg_dir: req.ffmpeg_dir,
     };
@@ -562,6 +570,122 @@ async fn optimize_video(
 #[tauri::command]
 fn cancel_optimization(state: State<'_, AppState>) -> bool {
     state.job_slot.cancel_by_owner(JobOwner::Gui)
+}
+
+fn clean_windows_path(p: &std::path::Path) -> String {
+    let s = p.to_string_lossy();
+    #[cfg(windows)]
+    {
+        if let Some(unc) = s.strip_prefix(r"\\?\UNC\") {
+            format!(r"\\{unc}")
+        } else {
+            s.strip_prefix(r"\\?\").unwrap_or(&s).to_string()
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        s.into_owned()
+    }
+}
+
+fn validate_safe_open_media_path(raw: &str) -> Result<PathBuf, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("File path is empty.".into());
+    }
+    // Canonicalize FIRST so symlinks (e.g. clip.mp4 -> payload.bat) cannot bypass the extension allowlist.
+    let canonical = PathBuf::from(trimmed)
+        .canonicalize()
+        .map_err(|_| format!("File not found: {trimmed}"))?;
+    if !canonical.is_file() {
+        return Err(format!("Path is not a file: {}", canonical.display()));
+    }
+    let ext = canonical
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    if !matches!(
+        ext.as_str(),
+        "mp4" | "webm" | "mov" | "mkv" | "m4v" | "avi" | "glb" | "gltf" | "fbx" | "obj" | "ledstudio"
+    ) {
+        return Err(format!(
+            "Refusing to launch unsupported file type '.{ext}'."
+        ));
+    }
+    Ok(canonical)
+}
+
+#[tauri::command]
+fn reveal_in_folder(path: String) -> Result<(), String> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return Err("Path is empty.".into());
+    }
+    let canonical = PathBuf::from(trimmed)
+        .canonicalize()
+        .map_err(|_| format!("Path does not exist: {trimmed}"))?;
+    let clean = clean_windows_path(&canonical);
+
+    #[cfg(windows)]
+    {
+        std::process::Command::new("explorer.exe")
+            .args(["/select,", &clean])
+            .spawn()
+            .map_err(|e| format!("Failed to open Explorer: {e}"))?;
+        Ok(())
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("/usr/bin/open")
+            .args(["-R", &clean])
+            .spawn()
+            .map_err(|e| format!("Failed to reveal in Finder: {e}"))?;
+        Ok(())
+    }
+    #[cfg(all(not(windows), not(target_os = "macos")))]
+    {
+        let dir = canonical
+            .parent()
+            .map(clean_windows_path)
+            .unwrap_or(clean);
+        std::process::Command::new("xdg-open")
+            .arg(dir)
+            .spawn()
+            .map_err(|e| format!("Failed to open folder: {e}"))?;
+        Ok(())
+    }
+}
+
+#[tauri::command]
+fn open_local_file(path: String) -> Result<(), String> {
+    let canonical = validate_safe_open_media_path(&path)?;
+    let clean = clean_windows_path(&canonical);
+
+    #[cfg(windows)]
+    {
+        std::process::Command::new("explorer.exe")
+            .arg(&clean)
+            .spawn()
+            .map_err(|e| format!("Failed to open file: {e}"))?;
+        Ok(())
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("/usr/bin/open")
+            .arg(&clean)
+            .spawn()
+            .map_err(|e| format!("Failed to open file: {e}"))?;
+        Ok(())
+    }
+    #[cfg(all(not(windows), not(target_os = "macos")))]
+    {
+        std::process::Command::new("xdg-open")
+            .arg(&clean)
+            .spawn()
+            .map_err(|e| format!("Failed to open file: {e}"))?;
+        Ok(())
+    }
 }
 
 #[tauri::command]
@@ -884,6 +1008,8 @@ pub fn run() {
             analyze_video,
             optimize_video,
             cancel_optimization,
+            reveal_in_folder,
+            open_local_file,
             check_update,
             install_update
         ])
@@ -1017,5 +1143,37 @@ mod tests {
             Some("third.glb")
         );
         assert_eq!(slot.mark_ready_and_take(), None);
+    }
+
+    #[test]
+    fn validate_safe_open_media_path_blocks_executables_and_missing_files() {
+        let dir = std::env::temp_dir().join(format!(
+            "amo-open-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mp4 = dir.join("clip.mp4");
+        let bat = dir.join("danger.bat");
+        std::fs::write(&mp4, b"mp4").unwrap();
+        std::fs::write(&bat, b"@echo hi").unwrap();
+
+        assert!(validate_safe_open_media_path(mp4.to_str().unwrap()).is_ok());
+        assert!(validate_safe_open_media_path(bat.to_str().unwrap()).is_err());
+        assert!(validate_safe_open_media_path(dir.join("missing.mp4").to_str().unwrap()).is_err());
+        #[cfg(windows)]
+        {
+            assert_eq!(
+                clean_windows_path(std::path::Path::new(r"\\?\C:\My Clips\out.mp4")),
+                r"C:\My Clips\out.mp4"
+            );
+            assert_eq!(
+                clean_windows_path(std::path::Path::new(r"\\?\UNC\server\share\out.mp4")),
+                r"\\server\share\out.mp4"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
