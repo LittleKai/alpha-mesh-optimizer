@@ -284,8 +284,10 @@ pub(crate) fn is_led_display_surface(
         return false;
     }
 
-    let has_emissive = material.is_some_and(|m| m.emissive_factor.iter().any(|&v| v > 1e-4));
-    let has_tex = material.is_some_and(|m| m.base_color_texture.is_some());
+    let has_emissive = material.is_some_and(|m| {
+        m.emissive_texture.is_some() || m.emissive_factor.iter().any(|&v| v > 1e-4)
+    });
+    let has_tex = material.is_some_and(StageMaterial::has_any_texture);
     let mat_display = material.is_some_and(|m| has_display_face_token(&m.name));
     let name_face = has_display_face_token(&mesh.name) || has_display_face_token(node_name);
     let has_hw = is_structural_hardware_name(&mesh.name) || is_structural_hardware_name(node_name);
@@ -325,8 +327,10 @@ pub fn classify_mesh_lock_with_context(
 
     let (_, _, min_ext, max_ext) = mesh_local_extents(mesh);
     let is_led_face = is_led_display_surface(mesh, node_name, material);
-    let has_emissive = material.is_some_and(|m| m.emissive_factor.iter().any(|&v| v > 1e-4));
-    let has_tex = material.is_some_and(|m| m.base_color_texture.is_some());
+    let has_emissive = material.is_some_and(|m| {
+        m.emissive_texture.is_some() || m.emissive_factor.iter().any(|&v| v > 1e-4)
+    });
+    let has_tex = material.is_some_and(StageMaterial::has_any_texture);
     let has_hw = is_structural_hardware_name(&mesh.name) || is_structural_hardware_name(node_name);
 
     if max_ext > 1e-4 {
@@ -1210,6 +1214,7 @@ Connections:  {
                 indices,
                 material_index: Some(0),
                 has_skin_or_morph: false,
+                ..Default::default()
             }],
             materials: vec![StageMaterial::default()],
             textures: vec![],
@@ -1233,6 +1238,7 @@ Connections:  {
             indices: (0..tris).flat_map(|_| [0u32, 1, 2]).collect(),
             material_index: Some(0),
             has_skin_or_morph: false,
+            ..Default::default()
         };
         let steel_mat = StageMaterial {
             name: "steel".to_string(),
@@ -1241,7 +1247,7 @@ Connections:  {
         let art_mat = StageMaterial {
             name: "art_main_left".to_string(),
             emissive_factor: [0.7, 0.7, 0.7],
-            base_color_texture: Some(0),
+            base_color_texture: Some(crate::types::TextureSlotInfo::new(0)),
             ..Default::default()
         };
 
@@ -1302,6 +1308,7 @@ Connections:  {
             indices: (0..tris).flat_map(|_| [0u32, 1, 2]).collect(),
             material_index: Some(0),
             has_skin_or_morph: false,
+            ..Default::default()
         };
         let plain_mat = StageMaterial::default();
 
@@ -1348,6 +1355,7 @@ Connections:  {
             indices: (0..40).flat_map(|_| [0u32, 1, 2]).collect(),
             material_index: None,
             has_skin_or_morph: false,
+            ..Default::default()
         };
         let child_mesh = StageMesh {
             id: 1,
@@ -1358,6 +1366,7 @@ Connections:  {
             indices: (0..40).flat_map(|_| [0u32, 1, 2]).collect(),
             material_index: None,
             has_skin_or_morph: false,
+            ..Default::default()
         };
 
         // Node 0 is structural frame, node 1 is LED screen -> shared mesh 0 must STILL lock
@@ -1416,6 +1425,7 @@ Connections:  {
             width: w,
             height: h,
             content_hash: hash,
+            is_linear_data: false,
         };
         let scene_over = StageScene {
             name: "HighVram".to_string(),
@@ -1430,6 +1440,7 @@ Connections:  {
                 indices: vec![0, 1, 2],
                 material_index: None,
                 has_skin_or_morph: false,
+                ..Default::default()
             }],
             materials: vec![],
             // 7 x 2048x2048 ~= 149 MiB > 128 MiB Web limit even though file_bytes is 4 MB
@@ -1504,6 +1515,7 @@ Connections:  {
                 indices,
                 material_index: None,
                 has_skin_or_morph: false,
+                ..Default::default()
             }
         };
 

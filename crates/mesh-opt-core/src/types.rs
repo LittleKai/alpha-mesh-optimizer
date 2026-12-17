@@ -235,7 +235,7 @@ pub enum AlphaMode {
     Blend,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct TexturePayload {
     pub name: String,
     pub mime_type: String,
@@ -243,6 +243,8 @@ pub struct TexturePayload {
     pub width: u32,
     pub height: u32,
     pub content_hash: u64,
+    /// True when referenced by linear data slots (`normalTexture`, `metallicRoughnessTexture`, `occlusionTexture`).
+    pub is_linear_data: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -252,6 +254,142 @@ pub struct EncodedTexture {
     pub is_webp: bool,
     pub width: u32,
     pub height: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct StageSampler {
+    pub mag_filter: Option<u32>,
+    pub min_filter: Option<u32>,
+    pub wrap_s: u32,
+    pub wrap_t: u32,
+}
+
+impl Default for StageSampler {
+    fn default() -> Self {
+        Self {
+            mag_filter: None,
+            min_filter: None,
+            wrap_s: 10_497, // GL_REPEAT
+            wrap_t: 10_497, // GL_REPEAT
+        }
+    }
+}
+
+impl StageSampler {
+    pub fn is_default(&self) -> bool {
+        self.mag_filter.is_none()
+            && self.min_filter.is_none()
+            && self.wrap_s == 10_497
+            && self.wrap_t == 10_497
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TextureTransformInfo {
+    pub offset: [f32; 2],
+    pub rotation: f32,
+    pub scale: [f32; 2],
+    pub tex_coord: Option<u32>,
+}
+
+impl Default for TextureTransformInfo {
+    fn default() -> Self {
+        Self {
+            offset: [0.0, 0.0],
+            rotation: 0.0,
+            scale: [1.0, 1.0],
+            tex_coord: None,
+        }
+    }
+}
+
+impl TextureTransformInfo {
+    pub fn is_identity(&self) -> bool {
+        self.offset.iter().all(|&v| v.abs() <= 1e-6)
+            && self.rotation.abs() <= 1e-6
+            && (self.scale[0] - 1.0).abs() <= 1e-6
+            && (self.scale[1] - 1.0).abs() <= 1e-6
+            && self.tex_coord.is_none()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct TextureSlotInfo {
+    pub image_index: usize,
+    pub tex_coord: u32,
+    pub sampler: Option<StageSampler>,
+    pub transform: Option<TextureTransformInfo>,
+}
+
+impl TextureSlotInfo {
+    pub fn new(image_index: usize) -> Self {
+        Self {
+            image_index,
+            tex_coord: 0,
+            sampler: None,
+            transform: None,
+        }
+    }
+
+    pub fn normalized_key(&self) -> TextureSlotKey {
+        TextureSlotKey {
+            image_index: self.image_index,
+            tex_coord: self.tex_coord,
+            sampler: self.sampler.filter(|s| !s.is_default()),
+            transform: self
+                .transform
+                .filter(|t| !t.is_identity())
+                .map(|t| TextureTransformKey {
+                    offset: [canon_f32_bits(t.offset[0]), canon_f32_bits(t.offset[1])],
+                    rotation: canon_f32_bits(t.rotation),
+                    scale: [canon_f32_bits(t.scale[0]), canon_f32_bits(t.scale[1])],
+                    tex_coord: t.tex_coord,
+                }),
+        }
+    }
+}
+
+#[inline]
+fn canon_f32_bits(v: f32) -> u32 {
+    if v == 0.0 {
+        0.0f32.to_bits()
+    } else {
+        v.to_bits()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct TextureTransformKey {
+    pub offset: [u32; 2],
+    pub rotation: u32,
+    pub scale: [u32; 2],
+    pub tex_coord: Option<u32>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct TextureSlotKey {
+    pub image_index: usize,
+    pub tex_coord: u32,
+    pub sampler: Option<StageSampler>,
+    pub transform: Option<TextureTransformKey>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct MaterialDedupKey {
+    pub base_color_factor: [u32; 4],
+    pub roughness_factor: u32,
+    pub metallic_factor: u32,
+    pub emissive_factor: [u32; 3],
+    pub alpha_mode: u8,
+    pub alpha_cutoff: u32,
+    pub double_sided: bool,
+    pub base_color_texture: Option<TextureSlotKey>,
+    pub normal_texture: Option<TextureSlotKey>,
+    pub normal_scale: u32,
+    pub metallic_roughness_texture: Option<TextureSlotKey>,
+    pub occlusion_texture: Option<TextureSlotKey>,
+    pub occlusion_strength: u32,
+    pub emissive_texture: Option<TextureSlotKey>,
 }
 
 #[derive(Debug, Clone)]
@@ -264,7 +402,77 @@ pub struct StageMaterial {
     pub alpha_mode: AlphaMode,
     pub alpha_cutoff: f32,
     pub double_sided: bool,
-    pub base_color_texture: Option<usize>,
+    pub base_color_texture: Option<TextureSlotInfo>,
+    pub normal_texture: Option<TextureSlotInfo>,
+    pub normal_scale: f32,
+    pub metallic_roughness_texture: Option<TextureSlotInfo>,
+    pub occlusion_texture: Option<TextureSlotInfo>,
+    pub occlusion_strength: f32,
+    pub emissive_texture: Option<TextureSlotInfo>,
+}
+
+impl StageMaterial {
+    pub fn has_any_texture(&self) -> bool {
+        self.base_color_texture.is_some()
+            || self.normal_texture.is_some()
+            || self.metallic_roughness_texture.is_some()
+            || self.occlusion_texture.is_some()
+            || self.emissive_texture.is_some()
+    }
+
+    pub fn texture_slots(&self) -> [Option<&TextureSlotInfo>; 5] {
+        [
+            self.base_color_texture.as_ref(),
+            self.normal_texture.as_ref(),
+            self.metallic_roughness_texture.as_ref(),
+            self.occlusion_texture.as_ref(),
+            self.emissive_texture.as_ref(),
+        ]
+    }
+
+    pub fn texture_slots_mut(&mut self) -> [&mut Option<TextureSlotInfo>; 5] {
+        [
+            &mut self.base_color_texture,
+            &mut self.normal_texture,
+            &mut self.metallic_roughness_texture,
+            &mut self.occlusion_texture,
+            &mut self.emissive_texture,
+        ]
+    }
+
+    pub fn linear_data_slots(&self) -> [Option<&TextureSlotInfo>; 3] {
+        [
+            self.normal_texture.as_ref(),
+            self.metallic_roughness_texture.as_ref(),
+            self.occlusion_texture.as_ref(),
+        ]
+    }
+
+    pub fn dedup_key(&self) -> MaterialDedupKey {
+        MaterialDedupKey {
+            base_color_factor: self.base_color_factor.map(canon_f32_bits),
+            roughness_factor: canon_f32_bits(self.roughness_factor),
+            metallic_factor: canon_f32_bits(self.metallic_factor),
+            emissive_factor: self.emissive_factor.map(canon_f32_bits),
+            alpha_mode: match self.alpha_mode {
+                AlphaMode::Opaque => 0,
+                AlphaMode::Mask => 1,
+                AlphaMode::Blend => 2,
+            },
+            alpha_cutoff: canon_f32_bits(self.alpha_cutoff),
+            double_sided: self.double_sided,
+            base_color_texture: self.base_color_texture.as_ref().map(TextureSlotInfo::normalized_key),
+            normal_texture: self.normal_texture.as_ref().map(TextureSlotInfo::normalized_key),
+            normal_scale: canon_f32_bits(self.normal_scale),
+            metallic_roughness_texture: self
+                .metallic_roughness_texture
+                .as_ref()
+                .map(TextureSlotInfo::normalized_key),
+            occlusion_texture: self.occlusion_texture.as_ref().map(TextureSlotInfo::normalized_key),
+            occlusion_strength: canon_f32_bits(self.occlusion_strength),
+            emissive_texture: self.emissive_texture.as_ref().map(TextureSlotInfo::normalized_key),
+        }
+    }
 }
 
 impl Default for StageMaterial {
@@ -279,17 +487,25 @@ impl Default for StageMaterial {
             alpha_cutoff: 0.5,
             double_sided: false,
             base_color_texture: None,
+            normal_texture: None,
+            normal_scale: 1.0,
+            metallic_roughness_texture: None,
+            occlusion_texture: None,
+            occlusion_strength: 1.0,
+            emissive_texture: None,
         }
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct StageMesh {
     pub id: usize,
     pub name: String,
     pub positions: Vec<[f32; 3]>,
     pub normals: Vec<[f32; 3]>,
     pub uvs: Vec<[f32; 2]>,
+    pub uvs_1: Vec<[f32; 2]>,
+    pub tangents: Vec<[f32; 4]>,
     pub indices: Vec<u32>,
     pub material_index: Option<usize>,
     pub has_skin_or_morph: bool,

@@ -1,8 +1,9 @@
 use crate::ingest::resolve_safe_relative_path;
 use crate::meshopt_facade::decode_gltf_buffer;
 use crate::types::{
-    fnv1a_64, AlphaMode, CancelToken, OptError, StageMaterial, StageMesh, StageNode, StageScene,
-    TexturePayload, MAX_MESHOPT_TOTAL_BYTES, MAX_MESHOPT_VIEW_BYTES, MAX_TEXTURE_DIMENSION,
+    fnv1a_64, AlphaMode, CancelToken, OptError, StageMaterial, StageMesh, StageNode,
+    StageSampler, StageScene, TexturePayload, TextureSlotInfo, TextureTransformInfo,
+    MAX_MESHOPT_TOTAL_BYTES, MAX_MESHOPT_VIEW_BYTES, MAX_TEXTURE_DIMENSION,
     MAX_TEXTURE_RGBA_BYTES,
 };
 use gltf::Gltf;
@@ -498,23 +499,133 @@ pub fn load_gltf_or_glb(path: &Path, cancel: &CancelToken) -> Result<StageScene,
             width,
             height,
             content_hash,
+            is_linear_data: false,
         });
     }
+
+    let parse_texture_transform = |ext_val: Option<&serde_json::Value>| -> Option<TextureTransformInfo> {
+        let obj = ext_val?.as_object()?;
+        let finite_or = |v: Option<&serde_json::Value>, default: f32| -> f32 {
+            v.and_then(|x| x.as_f64())
+                .map(|x| x as f32)
+                .filter(|x| x.is_finite())
+                .unwrap_or(default)
+        };
+        let offset = obj
+            .get("offset")
+            .and_then(|v| v.as_array())
+            .filter(|a| a.len() >= 2)
+            .map(|a| [finite_or(a.first(), 0.0), finite_or(a.get(1), 0.0)])
+            .unwrap_or([0.0, 0.0]);
+        let rotation = finite_or(obj.get("rotation"), 0.0);
+        let scale = obj
+            .get("scale")
+            .and_then(|v| v.as_array())
+            .filter(|a| a.len() >= 2)
+            .map(|a| [finite_or(a.first(), 1.0), finite_or(a.get(1), 1.0)])
+            .unwrap_or([1.0, 1.0]);
+        let tex_coord = obj
+            .get("texCoord")
+            .and_then(|v| v.as_u64())
+            .map(|v| v as u32);
+        let tr = TextureTransformInfo {
+            offset,
+            rotation,
+            scale,
+            tex_coord,
+        };
+        Some(tr)
+    };
+
+    let num_textures = textures.len();
+    let build_slot = |tex: gltf::Texture<'_>,
+                      tex_coord: u32,
+                      ext_transform: Option<&serde_json::Value>|
+     -> Option<TextureSlotInfo> {
+        let webp_src = tex
+            .extensions()
+            .and_then(|e| e.get("EXT_texture_webp"))
+            .and_then(|v| v.get("source"))
+            .and_then(|v| v.as_u64())
+            .map(|i| i as usize);
+        let image_index = webp_src.unwrap_or_else(|| tex.source().index());
+        if image_index >= num_textures {
+            return None;
+        }
+        let s = tex.sampler();
+        let sampler = if s.index().is_some() {
+            let st = StageSampler {
+                mag_filter: s.mag_filter().map(|f| f.as_gl_enum()),
+                min_filter: s.min_filter().map(|f| f.as_gl_enum()),
+                wrap_s: s.wrap_s().as_gl_enum(),
+                wrap_t: s.wrap_t().as_gl_enum(),
+            };
+            if st.is_default() { None } else { Some(st) }
+        } else {
+            None
+        };
+        Some(TextureSlotInfo {
+            image_index,
+            tex_coord,
+            sampler,
+            transform: parse_texture_transform(ext_transform),
+        })
+    };
 
     // Load materials
     let mut materials: Vec<StageMaterial> = Vec::with_capacity(gltf.materials().len());
     for mat in gltf.materials() {
         let pbr = mat.pbr_metallic_roughness();
         let base_tex = pbr.base_color_texture().and_then(|info| {
-            let tex = info.texture();
-            let webp_src = tex
-                .extensions()
-                .and_then(|e| e.get("EXT_texture_webp"))
-                .and_then(|v| v.get("source"))
-                .and_then(|v| v.as_u64())
-                .map(|i| i as usize);
-            webp_src.or_else(|| Some(tex.source().index()))
+            build_slot(
+                info.texture(),
+                info.tex_coord(),
+                info.extension_value("KHR_texture_transform"),
+            )
         });
+        let (normal_tex, normal_scale) = match mat.normal_texture() {
+            Some(info) => (
+                build_slot(
+                    info.texture(),
+                    info.tex_coord(),
+                    info.extension_value("KHR_texture_transform"),
+                ),
+                info.scale(),
+            ),
+            None => (None, 1.0),
+        };
+        let mr_tex = pbr.metallic_roughness_texture().and_then(|info| {
+            build_slot(
+                info.texture(),
+                info.tex_coord(),
+                info.extension_value("KHR_texture_transform"),
+            )
+        });
+        let (occ_tex, occ_strength) = match mat.occlusion_texture() {
+            Some(info) => (
+                build_slot(
+                    info.texture(),
+                    info.tex_coord(),
+                    info.extension_value("KHR_texture_transform"),
+                ),
+                info.strength(),
+            ),
+            None => (None, 1.0),
+        };
+        let emissive_tex = mat.emissive_texture().and_then(|info| {
+            build_slot(
+                info.texture(),
+                info.tex_coord(),
+                info.extension_value("KHR_texture_transform"),
+            )
+        });
+
+        for slot in [&normal_tex, &mr_tex, &occ_tex].into_iter().flatten() {
+            if let Some(payload) = textures.get_mut(slot.image_index) {
+                payload.is_linear_data = true;
+            }
+        }
+
         let alpha_mode = match mat.alpha_mode() {
             gltf::material::AlphaMode::Opaque => AlphaMode::Opaque,
             gltf::material::AlphaMode::Mask => AlphaMode::Mask,
@@ -533,6 +644,12 @@ pub fn load_gltf_or_glb(path: &Path, cancel: &CancelToken) -> Result<StageScene,
             alpha_cutoff: mat.alpha_cutoff().unwrap_or(0.5),
             double_sided: mat.double_sided(),
             base_color_texture: base_tex,
+            normal_texture: normal_tex,
+            normal_scale,
+            metallic_roughness_texture: mr_tex,
+            occlusion_texture: occ_tex,
+            occlusion_strength: occ_strength,
+            emissive_texture: emissive_tex,
         });
     }
     if materials.is_empty() {
@@ -654,6 +771,43 @@ pub fn load_gltf_or_glb(path: &Path, cancel: &CancelToken) -> Result<StageScene,
                 vec![[0.0, 0.0]; v_count]
             };
 
+            let uvs_1 = if let Some(uv1_acc) = prim.get(&gltf::Semantic::TexCoords(1)) {
+                if uv1_acc.dimensions() == gltf::accessor::Dimensions::Vec2
+                    && uv1_acc.count() == v_count
+                {
+                    let u1_flat = read_accessor_floats(&uv1_acc, &buffers, &decoded_views)?;
+                    u1_flat.as_chunks::<2>().0.to_vec()
+                } else {
+                    Vec::new()
+                }
+            } else {
+                Vec::new()
+            };
+
+            let tangents = if let Some(tan_acc) = prim.get(&gltf::Semantic::Tangents) {
+                if tan_acc.dimensions() == gltf::accessor::Dimensions::Vec4
+                    && tan_acc.count() == v_count
+                {
+                    let t_flat = read_accessor_floats(&tan_acc, &buffers, &decoded_views)?;
+                    let mut t_out = Vec::with_capacity(v_count);
+                    for &[tx, ty, tz, tw] in t_flat.as_chunks::<4>().0 {
+                        let len = (tx * tx + ty * ty + tz * tz).sqrt();
+                        let (nx, ny, nz) = if len.is_finite() && len > 1e-6 {
+                            (tx / len, ty / len, tz / len)
+                        } else {
+                            (1.0, 0.0, 0.0)
+                        };
+                        let w = if tw < 0.0 { -1.0 } else { 1.0 };
+                        t_out.push([nx, ny, nz, w]);
+                    }
+                    t_out
+                } else {
+                    Vec::new()
+                }
+            } else {
+                Vec::new()
+            };
+
             let has_skin_or_morph = prim.morph_targets().len() > 0
                 || prim.get(&gltf::Semantic::Joints(0)).is_some();
             if has_skin_or_morph {
@@ -672,6 +826,8 @@ pub fn load_gltf_or_glb(path: &Path, cancel: &CancelToken) -> Result<StageScene,
                 positions,
                 normals,
                 uvs,
+                uvs_1,
+                tangents,
                 indices: tri_indices,
                 material_index: prim.material().index().or(Some(0)),
                 has_skin_or_morph,
@@ -813,6 +969,8 @@ mod tests {
                 positions: vec![[0.0, 0.0, 0.0], [2.0, 0.0, 0.0], [0.0, 2.0, 0.0]],
                 normals: vec![[0.0, 0.0, 1.0]; 3],
                 uvs: vec![[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]],
+                uvs_1: vec![],
+                tangents: vec![],
                 indices: vec![0, 1, 2],
                 material_index: Some(0),
                 has_skin_or_morph: false,
@@ -863,6 +1021,83 @@ mod tests {
 
         let res = load_gltf_or_glb(&gltf_path, &CancelToken::new());
         assert!(matches!(res, Err(OptError::Ingest(_))));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ignores_malformed_secondary_attribute_dimensions_and_non_finite_transform() {
+        let dir = std::env::temp_dir().join("alpha_mesh_opt_bad_secondary_attrs");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let gltf_path = dir.join("bad_secondary.gltf");
+        // 3 vertices * VEC3 = 36 bytes; 3 indices * U16 = 6 bytes; 1x1 PNG texture
+        let raw_bin: Vec<u8> = [
+            0.0f32, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0,
+        ]
+        .iter()
+        .flat_map(|f| f.to_le_bytes())
+        .chain([0u16, 1, 2].iter().flat_map(|i| i.to_le_bytes()))
+        .collect();
+        use base64::Engine;
+        let b64 = base64::engine::general_purpose::STANDARD.encode(&raw_bin);
+        let tiny_png_b64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+        let gltf_json = format!(
+            r#"{{
+                "asset": {{"version": "2.0"}},
+                "buffers": [{{"uri": "data:application/octet-stream;base64,{b64}", "byteLength": {}}}],
+                "bufferViews": [
+                    {{"buffer": 0, "byteOffset": 0, "byteLength": 36}},
+                    {{"buffer": 0, "byteOffset": 36, "byteLength": 6}}
+                ],
+                "accessors": [
+                    {{"bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3"}},
+                    {{"bufferView": 1, "componentType": 5123, "count": 3, "type": "SCALAR"}}
+                ],
+                "images": [{{"uri": "data:image/png;base64,{tiny_png_b64}"}}],
+                "textures": [{{"source": 0}}],
+                "materials": [{{
+                    "pbrMetallicRoughness": {{
+                        "baseColorTexture": {{
+                            "index": 0,
+                            "extensions": {{
+                                "KHR_texture_transform": {{
+                                    "offset": [1e40, 0.25],
+                                    "rotation": 1e40,
+                                    "scale": [1e40, 2.0]
+                                }}
+                            }}
+                        }}
+                    }}
+                }}],
+                "meshes": [{{
+                    "primitives": [{{
+                        "attributes": {{
+                            "POSITION": 0,
+                            "TEXCOORD_1": 0,
+                            "TANGENT": 0
+                        }},
+                        "indices": 1,
+                        "material": 0
+                    }}]
+                }}]
+            }}"#,
+            raw_bin.len()
+        );
+        fs::write(&gltf_path, gltf_json).unwrap();
+
+        let scene = load_gltf_or_glb(&gltf_path, &CancelToken::new()).unwrap();
+        assert!(scene.meshes[0].uvs_1.is_empty(), "non-VEC2 TEXCOORD_1 must be ignored");
+        assert!(scene.meshes[0].tangents.is_empty(), "non-VEC4 TANGENT must be ignored");
+        let tr = scene.materials[0]
+            .base_color_texture
+            .as_ref()
+            .unwrap()
+            .transform
+            .unwrap();
+        assert!(tr.offset.iter().all(|v| v.is_finite()) && tr.rotation.is_finite() && tr.scale.iter().all(|v| v.is_finite()));
+        assert_eq!(tr.offset, [0.0, 0.25]);
+        assert_eq!(tr.scale, [1.0, 2.0]);
 
         let _ = fs::remove_dir_all(&dir);
     }

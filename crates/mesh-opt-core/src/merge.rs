@@ -1,8 +1,7 @@
 use crate::analyze::{classify_mesh_lock_with_context, is_led_display_surface};
-use crate::meshopt_facade::optimize_cache_and_fetch;
+use crate::meshopt_facade::optimize_cache_and_fetch_ext;
 use crate::types::{
-    CancelToken, OptError, StageMaterial, StageMesh, StageNode, StageScene,
-    MAX_MESHOPT_TOTAL_BYTES,
+    CancelToken, OptError, StageMaterial, StageMesh, StageNode, StageScene, MAX_MESHOPT_TOTAL_BYTES,
 };
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -101,10 +100,31 @@ fn transform_normal(nrm_mat: &[[f64; 3]; 3], n: [f32; 3]) -> [f32; 3] {
     }
 }
 
-fn estimate_mesh_decoded_bytes(verts: usize, indices: usize) -> usize {
+fn transform_tangent(m: &[f32; 16], t: [f32; 4], flip: bool) -> [f32; 4] {
+    let x = (m[0] * t[0] + m[4] * t[1] + m[8] * t[2]) as f64;
+    let y = (m[1] * t[0] + m[5] * t[1] + m[9] * t[2]) as f64;
+    let z = (m[2] * t[0] + m[6] * t[1] + m[10] * t[2]) as f64;
+    let len = (x * x + y * y + z * z).sqrt();
+    let w = if flip { -t[3] } else { t[3] };
+    if len > 1e-8 && len.is_finite() {
+        [(x / len) as f32, (y / len) as f32, (z / len) as f32, w]
+    } else {
+        [1.0, 0.0, 0.0, w]
+    }
+}
+
+fn estimate_mesh_decoded_bytes(
+    verts: usize,
+    indices: usize,
+    has_uv1: bool,
+    has_tangents: bool,
+) -> usize {
     let idx_stride = if verts > 65_535 { 4 } else { 2 };
+    let vert_stride = 32usize
+        + if has_uv1 { 8 } else { 0 }
+        + if has_tangents { 16 } else { 0 };
     verts
-        .saturating_mul(32)
+        .saturating_mul(vert_stride)
         .saturating_add(indices.saturating_mul(idx_stride))
 }
 
@@ -323,6 +343,22 @@ pub(crate) fn merge_static_by_material_with_remap(
     merge_static_by_material_selective(scene, locked_set, None, cancel)
 }
 
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct MergeGroupKey {
+    material_index: Option<usize>,
+    has_uvs_1: bool,
+    has_tangents: bool,
+}
+
+fn make_merge_group_key(mesh: &StageMesh) -> MergeGroupKey {
+    let v_len = mesh.positions.len();
+    MergeGroupKey {
+        material_index: mesh.material_index,
+        has_uvs_1: v_len > 0 && mesh.uvs_1.len() == v_len,
+        has_tangents: v_len > 0 && mesh.tangents.len() == v_len,
+    }
+}
+
 /// Selective static merge: when `preserve_min_instances` is `Some(min_inst)`, repeated static
 /// affine groups sharing `(mesh_idx, mirrored)` with `count >= min_inst` stay unmerged so
 /// GPU-instancing renderers (LumiStage Web Phase 1 + Blender Linked Instances) render them in
@@ -339,7 +375,7 @@ pub(crate) fn merge_static_by_material_selective(
     }
 
     let min_inst = preserve_min_instances.map(|n| n.max(2));
-    let mut groups: BTreeMap<Option<usize>, Vec<MergeInstance>> = BTreeMap::new();
+    let mut groups: BTreeMap<MergeGroupKey, Vec<MergeInstance>> = BTreeMap::new();
     let mut kept_mesh_counts: HashMap<usize, usize> = HashMap::new();
 
     if scene.nodes.is_empty() {
@@ -348,8 +384,9 @@ pub(crate) fn merge_static_by_material_selective(
             if is_protected_instance(mesh, mi, &mesh.name, mat, false, locked_set) {
                 *kept_mesh_counts.entry(mi).or_default() += 1;
             } else {
+                let key = make_merge_group_key(mesh);
                 groups
-                    .entry(mesh.material_index)
+                    .entry(key)
                     .or_default()
                     .push(MergeInstance {
                         node_idx: None,
@@ -438,17 +475,18 @@ pub(crate) fn merge_static_by_material_selective(
             if preserve_this {
                 *kept_mesh_counts.entry(inst.mesh_idx).or_default() += 1;
             } else {
-                let mat_idx = scene.meshes[inst.mesh_idx].material_index;
-                groups.entry(mat_idx).or_default().push(inst);
+                let mesh = &scene.meshes[inst.mesh_idx];
+                let key = make_merge_group_key(mesh);
+                groups.entry(key).or_default().push(inst);
             }
         }
     }
 
     // Material groups with < 2 instances stay untouched.
-    let mut mergeable_groups: Vec<(Option<usize>, Vec<MergeInstance>)> = Vec::new();
-    for (mat_idx, instances) in groups {
+    let mut mergeable_groups: Vec<(MergeGroupKey, Vec<MergeInstance>)> = Vec::new();
+    for (group_key, instances) in groups {
         if instances.len() >= 2 {
-            mergeable_groups.push((mat_idx, instances));
+            mergeable_groups.push((group_key, instances));
         } else {
             for inst in instances {
                 *kept_mesh_counts.entry(inst.mesh_idx).or_default() += 1;
@@ -466,14 +504,28 @@ pub(crate) fn merge_static_by_material_selective(
     let unmerged_bytes: usize = scene
         .meshes
         .iter()
-        .map(|m| estimate_mesh_decoded_bytes(m.positions.len(), m.indices.len()))
+        .map(|m| {
+            estimate_mesh_decoded_bytes(
+                m.positions.len(),
+                m.indices.len(),
+                !m.uvs_1.is_empty(),
+                !m.tangents.is_empty(),
+            )
+        })
         .sum();
     let mut post_merge_bytes: usize = kept_mesh_counts
         .keys()
         .filter_map(|&mi| scene.meshes.get(mi))
-        .map(|m| estimate_mesh_decoded_bytes(m.positions.len(), m.indices.len()))
+        .map(|m| {
+            estimate_mesh_decoded_bytes(
+                m.positions.len(),
+                m.indices.len(),
+                !m.uvs_1.is_empty(),
+                !m.tangents.is_empty(),
+            )
+        })
         .sum();
-    for (_, instances) in &mergeable_groups {
+    for (group_key, instances) in &mergeable_groups {
         let mut chunk_v = 0usize;
         let mut chunk_i = 0usize;
         for inst in instances {
@@ -481,7 +533,12 @@ pub(crate) fn merge_static_by_material_selective(
             let mv = m.positions.len();
             let mi = m.indices.len();
             if chunk_v > 0 && (chunk_v + mv > MAX_CHUNK_VERTICES || chunk_i + mi > MAX_CHUNK_INDICES) {
-                post_merge_bytes = post_merge_bytes.saturating_add(estimate_mesh_decoded_bytes(chunk_v, chunk_i));
+                post_merge_bytes = post_merge_bytes.saturating_add(estimate_mesh_decoded_bytes(
+                    chunk_v,
+                    chunk_i,
+                    group_key.has_uvs_1,
+                    group_key.has_tangents,
+                ));
                 chunk_v = 0;
                 chunk_i = 0;
             }
@@ -489,7 +546,12 @@ pub(crate) fn merge_static_by_material_selective(
             chunk_i += mi;
         }
         if chunk_v > 0 {
-            post_merge_bytes = post_merge_bytes.saturating_add(estimate_mesh_decoded_bytes(chunk_v, chunk_i));
+            post_merge_bytes = post_merge_bytes.saturating_add(estimate_mesh_decoded_bytes(
+                chunk_v,
+                chunk_i,
+                group_key.has_uvs_1,
+                group_key.has_tangents,
+            ));
         }
     }
 
@@ -505,8 +567,11 @@ pub(crate) fn merge_static_by_material_selective(
     let mut merged_instance_count = 0usize;
     let mut merged_meshes: Vec<StageMesh> = Vec::new();
 
-    for (mat_idx, instances) in mergeable_groups {
+    for (group_key, instances) in mergeable_groups {
         cancel.check()?;
+        let mat_idx = group_key.material_index;
+        let group_has_uv1 = group_key.has_uvs_1;
+        let group_has_tan = group_key.has_tangents;
         let base_name = match mat_idx.and_then(|i| scene.materials.get(i)) {
             Some(mat) if !mat.name.trim().is_empty() => format!("Merged_{}", mat.name.trim()),
             Some(mat_idx_val) => {
@@ -520,12 +585,16 @@ pub(crate) fn merge_static_by_material_selective(
         let mut positions: Vec<[f32; 3]> = Vec::new();
         let mut normals: Vec<[f32; 3]> = Vec::new();
         let mut uvs: Vec<[f32; 2]> = Vec::new();
+        let mut uvs_1: Vec<[f32; 2]> = Vec::new();
+        let mut tangents: Vec<[f32; 4]> = Vec::new();
         let mut indices: Vec<u32> = Vec::new();
 
         let flush_chunk = |chunk_idx: &mut usize,
                            positions: &mut Vec<[f32; 3]>,
                            normals: &mut Vec<[f32; 3]>,
                            uvs: &mut Vec<[f32; 2]>,
+                           uvs_1: &mut Vec<[f32; 2]>,
+                           tangents: &mut Vec<[f32; 4]>,
                            indices: &mut Vec<u32>,
                            out: &mut Vec<StageMesh>|
          -> Result<(), OptError> {
@@ -533,6 +602,8 @@ pub(crate) fn merge_static_by_material_selective(
                 positions.clear();
                 normals.clear();
                 uvs.clear();
+                uvs_1.clear();
+                tangents.clear();
                 indices.clear();
                 return Ok(());
             }
@@ -542,14 +613,16 @@ pub(crate) fn merge_static_by_material_selective(
             } else {
                 format!("{base_name}_{}", *chunk_idx)
             };
-            let (opt_pos, opt_nrm, opt_uv, opt_idx) =
-                optimize_cache_and_fetch(positions, normals, uvs, indices)?;
+            let (opt_pos, opt_nrm, opt_uv, opt_uv1, opt_tan, opt_idx) =
+                optimize_cache_and_fetch_ext(positions, normals, uvs, uvs_1, tangents, indices)?;
             out.push(StageMesh {
                 id: 0,
                 name,
                 positions: opt_pos,
                 normals: opt_nrm,
                 uvs: opt_uv,
+                uvs_1: opt_uv1,
+                tangents: opt_tan,
                 indices: opt_idx,
                 material_index: mat_idx,
                 has_skin_or_morph: false,
@@ -557,6 +630,8 @@ pub(crate) fn merge_static_by_material_selective(
             positions.clear();
             normals.clear();
             uvs.clear();
+            uvs_1.clear();
+            tangents.clear();
             indices.clear();
             Ok(())
         };
@@ -583,6 +658,8 @@ pub(crate) fn merge_static_by_material_selective(
                     &mut positions,
                     &mut normals,
                     &mut uvs,
+                    &mut uvs_1,
+                    &mut tangents,
                     &mut indices,
                     &mut merged_meshes,
                 )?;
@@ -599,6 +676,13 @@ pub(crate) fn merge_static_by_material_selective(
                 let n = src.normals.get(i).copied().unwrap_or([0.0, 1.0, 0.0]);
                 normals.push(transform_normal(&nrm_mat, n));
                 uvs.push(src.uvs.get(i).copied().unwrap_or([0.0, 0.0]));
+                if group_has_uv1 {
+                    uvs_1.push(src.uvs_1.get(i).copied().unwrap_or([0.0, 0.0]));
+                }
+                if group_has_tan {
+                    let t = src.tangents.get(i).copied().unwrap_or([1.0, 0.0, 0.0, 1.0]);
+                    tangents.push(transform_tangent(&inst.world, t, flip_winding));
+                }
             }
 
             for &[i0, i1, i2] in src.indices.as_chunks::<3>().0 {
@@ -621,6 +705,8 @@ pub(crate) fn merge_static_by_material_selective(
             &mut positions,
             &mut normals,
             &mut uvs,
+            &mut uvs_1,
+            &mut tangents,
             &mut indices,
             &mut merged_meshes,
         )?;
@@ -782,6 +868,7 @@ mod tests {
             indices: vec![0, 1, 2, 0, 2, 3],
             material_index: mat,
             has_skin_or_morph: false,
+            ..Default::default()
         }
     }
 
@@ -1125,5 +1212,115 @@ mod tests {
         assert_eq!(stats.unique_tris, 24, "12 emitted GPU meshes * 2 tris = 24 unique GPU tris");
         assert_eq!(stats.rendered_tris, 46, "23 total rendered instances * 2 tris = 46");
         assert_eq!(stats.instance_vram_bytes, 15 * 64);
+    }
+
+    #[test]
+    fn pbr_materials_with_distinct_slots_stay_separate_and_merge_preserves_tangents() {
+        use crate::types::{StageSampler, TextureSlotInfo, TextureTransformInfo};
+
+        let base_mat = StageMaterial {
+            name: "PbrA".to_string(),
+            base_color_texture: Some(TextureSlotInfo::new(0)),
+            normal_texture: Some(TextureSlotInfo {
+                image_index: 1,
+                tex_coord: 1,
+                sampler: Some(StageSampler {
+                    mag_filter: Some(9728),
+                    min_filter: None,
+                    wrap_s: 33_071,
+                    wrap_t: 10_497,
+                }),
+                transform: Some(TextureTransformInfo {
+                    offset: [0.25, 0.0],
+                    rotation: 0.0,
+                    scale: [2.0, 2.0],
+                    tex_coord: None,
+                }),
+            }),
+            normal_scale: 0.7,
+            metallic_roughness_texture: Some(TextureSlotInfo::new(2)),
+            occlusion_texture: Some(TextureSlotInfo::new(2)),
+            occlusion_strength: 0.8,
+            emissive_texture: Some(TextureSlotInfo::new(3)),
+            emissive_factor: [0.5, 0.5, 0.5],
+            ..Default::default()
+        };
+
+        let mut diff_normal_scale = base_mat.clone();
+        diff_normal_scale.normal_scale = 1.2;
+        assert_ne!(base_mat.dedup_key(), diff_normal_scale.dedup_key());
+
+        let mut diff_orm = base_mat.clone();
+        diff_orm.metallic_roughness_texture = Some(TextureSlotInfo::new(9));
+        assert_ne!(base_mat.dedup_key(), diff_orm.dedup_key());
+
+        let mut diff_occ_strength = base_mat.clone();
+        diff_occ_strength.occlusion_strength = 0.4;
+        assert_ne!(base_mat.dedup_key(), diff_occ_strength.dedup_key());
+
+        let mut diff_transform = base_mat.clone();
+        diff_transform.normal_texture.as_mut().unwrap().transform.as_mut().unwrap().rotation = 0.5;
+        assert_ne!(base_mat.dedup_key(), diff_transform.dedup_key());
+
+        let mut mesh_a = make_quad("QuadTanA", Some(0));
+        mesh_a.uvs_1 = vec![[0.1, 0.2], [0.9, 0.2], [0.9, 0.8], [0.1, 0.8]];
+        mesh_a.tangents = vec![
+            [1.0, 0.0, 0.0, 1.0],
+            [1.0, 0.0, 0.0, -1.0],
+            [1.0, 0.0, 0.0, 1.0],
+            [1.0, 0.0, 0.0, -1.0],
+        ];
+        let mut mesh_b = make_quad("QuadTanB", Some(1));
+        mesh_b.uvs_1 = mesh_a.uvs_1.clone();
+        mesh_b.tangents = mesh_a.tangents.clone();
+
+        let mut mir = IDENTITY_MAT4;
+        mir[0] = -1.0;
+        mir[12] = 5.0;
+
+        let mut scene = StageScene {
+            name: "MergePbrTangents".to_string(),
+            root_nodes: vec![0, 1, 2],
+            nodes: vec![
+                StageNode {
+                    name: "PosA".to_string(),
+                    matrix: IDENTITY_MAT4,
+                    mesh_index: Some(0),
+                    children: vec![],
+                    is_animated: false,
+                },
+                StageNode {
+                    name: "MirA".to_string(),
+                    matrix: mir,
+                    mesh_index: Some(0),
+                    children: vec![],
+                    is_animated: false,
+                },
+                StageNode {
+                    name: "DistinctNormalMat".to_string(),
+                    matrix: translation_mat(10.0, 0.0, 0.0),
+                    mesh_index: Some(1),
+                    children: vec![],
+                    is_animated: false,
+                },
+            ],
+            meshes: vec![mesh_a, mesh_b],
+            materials: vec![base_mat, diff_normal_scale],
+            textures: vec![],
+            has_animations: false,
+            warnings: vec![],
+        };
+
+        let merged = merge_static_by_material(&mut scene, &HashSet::new(), &CancelToken::new()).unwrap();
+        assert_eq!(merged, 2, "Only the two PosA/MirA instances sharing mat 0 may merge");
+        assert_eq!(scene.meshes.len(), 2, "Mat 0 merged chunk and Mat 1 mesh must remain separate");
+
+        let merged_chunk = scene.meshes.iter().find(|m| m.material_index == Some(0)).unwrap();
+        assert_eq!(merged_chunk.uvs_1.len(), merged_chunk.positions.len());
+        assert_eq!(merged_chunk.tangents.len(), merged_chunk.positions.len());
+        // Mirrored instance flips tangent.w (+1/-1), so both signs must still exist and stay unit-length
+        assert!(merged_chunk.tangents.iter().all(|t| (t[3].abs() - 1.0).abs() < 1e-6));
+        assert!(merged_chunk.tangents.iter().any(|t| t[3] > 0.0));
+        assert!(merged_chunk.tangents.iter().any(|t| t[3] < 0.0));
     }
 }

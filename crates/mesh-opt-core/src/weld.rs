@@ -6,6 +6,8 @@ pub struct WeldedMesh {
     pub positions: Vec<[f32; 3]>,
     pub normals: Vec<[f32; 3]>,
     pub uvs: Vec<[f32; 2]>,
+    pub uvs_1: Vec<[f32; 2]>,
+    pub tangents: Vec<[f32; 4]>,
     pub indices: Vec<u32>,
 }
 
@@ -19,6 +21,12 @@ struct WeldKey {
     nz: i32,
     u: i64,
     v: i64,
+    u1: i64,
+    v1: i64,
+    tx: i32,
+    ty: i32,
+    tz: i32,
+    tw: i8,
 }
 
 fn quant_i64(val: f32, inv_scale: f64) -> i64 {
@@ -40,6 +48,8 @@ pub fn weld_mesh(mesh: &StageMesh, pos_quant: f32) -> Result<WeldedMesh, OptErro
     let v_len = mesh.positions.len();
     let has_normals = mesh.normals.len() == v_len;
     let has_uvs = mesh.uvs.len() == v_len;
+    let has_uvs_1 = mesh.uvs_1.len() == v_len;
+    let has_tangents = mesh.tangents.len() == v_len;
 
     let inv_pos = if pos_quant > 0.0 {
         1.0 / (pos_quant as f64)
@@ -48,12 +58,15 @@ pub fn weld_mesh(mesh: &StageMesh, pos_quant: f32) -> Result<WeldedMesh, OptErro
     };
     let inv_norm = 1000.0;
     let inv_uv = 1e4;
+    let inv_tan = 100.0;
 
     let mut map: HashMap<WeldKey, u32> = HashMap::with_capacity(v_len);
     let mut pos_canon: HashMap<(i64, i64, i64), [f32; 3]> = HashMap::with_capacity(v_len);
     let mut positions = Vec::with_capacity(v_len);
     let mut normals = Vec::with_capacity(v_len);
     let mut uvs = Vec::with_capacity(v_len);
+    let mut uvs_1 = if has_uvs_1 { Vec::with_capacity(v_len) } else { Vec::new() };
+    let mut tangents = if has_tangents { Vec::with_capacity(v_len) } else { Vec::new() };
     let mut indices = Vec::with_capacity(mesh.indices.len());
 
     for &src_idx in &mesh.indices {
@@ -91,6 +104,31 @@ pub fn weld_mesh(mesh: &StageMesh, pos_quant: f32) -> Result<WeldedMesh, OptErro
             if uv_raw[0].is_finite() { uv_raw[0] } else { 0.0 },
             if uv_raw[1].is_finite() { uv_raw[1] } else { 0.0 },
         ];
+        let uv1 = if has_uvs_1 {
+            let raw = mesh.uvs_1[vi];
+            [
+                if raw[0].is_finite() { raw[0] } else { 0.0 },
+                if raw[1].is_finite() { raw[1] } else { 0.0 },
+            ]
+        } else {
+            [0.0, 0.0]
+        };
+        let tan = if has_tangents {
+            let raw = mesh.tangents[vi];
+            let w = if raw[3] < 0.0 { -1.0 } else { 1.0 };
+            if raw[0].is_finite() && raw[1].is_finite() && raw[2].is_finite() {
+                let len = (raw[0] * raw[0] + raw[1] * raw[1] + raw[2] * raw[2]).sqrt();
+                if len > 1e-6 {
+                    [raw[0] / len, raw[1] / len, raw[2] / len, w]
+                } else {
+                    [1.0, 0.0, 0.0, w]
+                }
+            } else {
+                [1.0, 0.0, 0.0, w]
+            }
+        } else {
+            [0.0, 0.0, 0.0, 0.0]
+        };
 
         let pos_key = (
             quant_i64(p[0], inv_pos),
@@ -107,6 +145,12 @@ pub fn weld_mesh(mesh: &StageMesh, pos_quant: f32) -> Result<WeldedMesh, OptErro
             nz: quant_i32(n[2], inv_norm),
             u: quant_i64(uv[0], inv_uv),
             v: quant_i64(uv[1], inv_uv),
+            u1: if has_uvs_1 { quant_i64(uv1[0], inv_uv) } else { 0 },
+            v1: if has_uvs_1 { quant_i64(uv1[1], inv_uv) } else { 0 },
+            tx: if has_tangents { quant_i32(tan[0], inv_tan) } else { 0 },
+            ty: if has_tangents { quant_i32(tan[1], inv_tan) } else { 0 },
+            tz: if has_tangents { quant_i32(tan[2], inv_tan) } else { 0 },
+            tw: if has_tangents { if tan[3] < 0.0 { -1 } else { 1 } } else { 0 },
         };
 
         let out_idx = match map.get(&key) {
@@ -117,6 +161,12 @@ pub fn weld_mesh(mesh: &StageMesh, pos_quant: f32) -> Result<WeldedMesh, OptErro
                 positions.push(canon_p);
                 normals.push(n);
                 uvs.push(uv);
+                if has_uvs_1 {
+                    uvs_1.push(uv1);
+                }
+                if has_tangents {
+                    tangents.push(tan);
+                }
                 next
             }
         };
@@ -127,6 +177,8 @@ pub fn weld_mesh(mesh: &StageMesh, pos_quant: f32) -> Result<WeldedMesh, OptErro
         positions,
         normals,
         uvs,
+        uvs_1,
+        tangents,
         indices,
     })
 }
@@ -162,6 +214,7 @@ mod tests {
             indices: vec![0, 1, 2, 4, 3, 5],
             material_index: None,
             has_skin_or_morph: false,
+            ..Default::default()
         };
 
         let welded = weld_mesh(&mesh, 1e-4).unwrap();
@@ -195,6 +248,7 @@ mod tests {
             indices: vec![0, 1, 2, 3, 4, 5],
             material_index: None,
             has_skin_or_morph: false,
+            ..Default::default()
         };
 
         let welded = weld_mesh(&mesh, 1e-4).unwrap();

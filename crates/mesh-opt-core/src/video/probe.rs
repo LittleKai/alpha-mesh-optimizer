@@ -57,6 +57,46 @@ pub struct VideoMediaInfo {
     pub container_format: Option<String>,
     pub rotation_deg: i32,
     pub alpha_stamped: bool,
+    #[serde(default)]
+    pub field_order: Option<String>,
+}
+
+impl VideoMediaInfo {
+    /// Returns `true` unless FFprobe explicitly reports an interlaced field order (`tt`/`bb`/`tb`/`bt`).
+    pub fn is_progressive(&self) -> bool {
+        match self.field_order.as_deref() {
+            None => true,
+            Some(fo) => !matches!(
+                fo.trim().to_ascii_lowercase().as_str(),
+                "tt" | "bb" | "tb" | "bt"
+            ),
+        }
+    }
+
+    /// Estimates source video stream bitrate in bps with container & file-size fallbacks
+    /// (handles MKV/WebM streams where per-stream `bit_rate` is omitted by FFprobe).
+    pub fn effective_video_bitrate_bps(&self, file_bytes: u64) -> u64 {
+        if self.video_bitrate_bps > 0 {
+            return self.video_bitrate_bps;
+        }
+        let est_audio = if self.has_audio {
+            if self.audio_bitrate_bps > 0 {
+                self.audio_bitrate_bps
+            } else {
+                96_000
+            }
+        } else {
+            0
+        };
+        if self.bitrate_bps > 0 {
+            return self.bitrate_bps.saturating_sub(est_audio);
+        }
+        if file_bytes > 0 && self.duration_secs.is_finite() && self.duration_secs > 0.0 {
+            let total_bps = ((file_bytes as f64 * 8.0) / self.duration_secs).round() as u64;
+            return total_bps.saturating_sub(est_audio);
+        }
+        0
+    }
 }
 
 fn parse_rational(raw: &str) -> Option<f32> {
@@ -214,6 +254,10 @@ pub(crate) fn parse_ffprobe_json(json: &Value) -> Result<VideoMediaInfo, OptErro
                     let color_tf = stream.get("color_transfer").and_then(Value::as_str);
                     info.pix_fmt = pix_fmt.map(str::to_string);
                     info.is_hdr_or_10bit = is_10bit_or_hdr_pix_fmt(pix_fmt, color_tf);
+                    info.field_order = stream
+                        .get("field_order")
+                        .and_then(Value::as_str)
+                        .map(str::to_string);
                     if let Some(vbr) = stream
                         .get("bit_rate")
                         .and_then(Value::as_str)
@@ -433,5 +477,33 @@ mod tests {
         let info = parse_ffprobe_json(&sample).expect("must not panic on i32::MIN rotation");
         assert_eq!(info.fps, 0.0);
         assert_eq!((info.width, info.height), (1920, 1080));
+        assert!(info.is_progressive());
+    }
+
+    #[test]
+    fn field_order_and_effective_video_bitrate_handle_interlaced_and_mkv_fallback() {
+        let sample = json!({
+            "format": { "format_name": "matroska,webm", "duration": "100.0" },
+            "streams": [
+                {
+                    "codec_type": "video",
+                    "codec_name": "h264",
+                    "width": 1280,
+                    "height": 720,
+                    "avg_frame_rate": "12/1",
+                    "pix_fmt": "yuv420p",
+                    "field_order": "tt"
+                },
+                {
+                    "codec_type": "audio",
+                    "codec_name": "aac"
+                }
+            ]
+        });
+        let info = parse_ffprobe_json(&sample).expect("parse mkv ok");
+        assert!(!info.is_progressive(), "tt field_order must be flagged interlaced");
+        // 10 MB over 100s = 800_000 bps total - 96_000 est audio = 704_000 bps
+        let eff = info.effective_video_bitrate_bps(10_000_000);
+        assert_eq!(eff, 704_000);
     }
 }

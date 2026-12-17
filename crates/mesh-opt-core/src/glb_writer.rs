@@ -2,11 +2,11 @@ use crate::meshopt_facade::{
     convert_indices_checked, encode_index_buffer_v1, encode_vertex_buffer_v0,
 };
 use crate::types::{
-    AlphaMode, AlphaOptimizerStamp, EncodedTexture, OptError, StageMaterial, StageMesh, StageScene,
-    MAX_MESHOPT_TOTAL_BYTES, MAX_MESHOPT_VIEW_BYTES,
+    AlphaMode, AlphaOptimizerStamp, EncodedTexture, OptError, StageMaterial, StageMesh,
+    StageSampler, StageScene, TextureSlotInfo, MAX_MESHOPT_TOTAL_BYTES, MAX_MESHOPT_VIEW_BYTES,
 };
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -59,24 +59,176 @@ impl BinBuilder {
     }
 }
 
-fn build_material_json(mat: &StageMaterial, tex_map: &HashMap<usize, usize>) -> Value {
-    let mut pbr = json!({
-        "baseColorFactor": mat.base_color_factor,
-        "roughnessFactor": mat.roughness_factor.clamp(0.0, 1.0),
-        "metallicFactor": mat.metallic_factor.clamp(0.0, 1.0),
-    });
-    if let Some(src_tex) = mat.base_color_texture {
-        if let Some(&gltf_tex_idx) = tex_map.get(&src_tex) {
-            pbr.as_object_mut()
-                .unwrap()
-                .insert("baseColorTexture".to_string(), json!({ "index": gltf_tex_idx }));
+#[derive(Default)]
+struct TextureRegistry {
+    samplers: Vec<Value>,
+    sampler_map: HashMap<StageSampler, usize>,
+    textures: Vec<Value>,
+    tex_map: HashMap<(usize, Option<StageSampler>), usize>,
+    has_webp: bool,
+    has_texture_transform: bool,
+}
+
+impl TextureRegistry {
+    fn intern_sampler(&mut self, sampler: StageSampler) -> usize {
+        if let Some(&idx) = self.sampler_map.get(&sampler) {
+            return idx;
+        }
+        let mut obj = serde_json::Map::new();
+        if let Some(mag) = sampler.mag_filter {
+            obj.insert("magFilter".to_string(), json!(mag));
+        }
+        if let Some(min) = sampler.min_filter {
+            obj.insert("minFilter".to_string(), json!(min));
+        }
+        if sampler.wrap_s != 10_497 {
+            obj.insert("wrapS".to_string(), json!(sampler.wrap_s));
+        }
+        if sampler.wrap_t != 10_497 {
+            obj.insert("wrapT".to_string(), json!(sampler.wrap_t));
+        }
+        let idx = self.samplers.len();
+        self.samplers.push(Value::Object(obj));
+        self.sampler_map.insert(sampler, idx);
+        idx
+    }
+
+    fn intern_texture(
+        &mut self,
+        slot: &TextureSlotInfo,
+        img_map: &HashMap<usize, (usize, bool)>,
+    ) -> Option<usize> {
+        let &(gltf_img_idx, is_webp) = img_map.get(&slot.image_index)?;
+        let samp_opt = slot.sampler.filter(|s| !s.is_default());
+        let key = (gltf_img_idx, samp_opt);
+        if let Some(&tex_idx) = self.tex_map.get(&key) {
+            return Some(tex_idx);
+        }
+
+        let mut obj = serde_json::Map::new();
+        if let Some(samp) = samp_opt {
+            let samp_idx = self.intern_sampler(samp);
+            obj.insert("sampler".to_string(), json!(samp_idx));
+        }
+        if is_webp {
+            self.has_webp = true;
+            obj.insert(
+                "extensions".to_string(),
+                json!({
+                    "EXT_texture_webp": {
+                        "source": gltf_img_idx
+                    }
+                }),
+            );
+        } else {
+            obj.insert("source".to_string(), json!(gltf_img_idx));
+        }
+        let tex_idx = self.textures.len();
+        self.textures.push(Value::Object(obj));
+        self.tex_map.insert(key, tex_idx);
+        Some(tex_idx)
+    }
+
+    fn build_texture_info(
+        &mut self,
+        slot: &TextureSlotInfo,
+        img_map: &HashMap<usize, (usize, bool)>,
+        scalar_prop: Option<(&str, f32, f32)>,
+    ) -> Option<Value> {
+        let gltf_tex_idx = self.intern_texture(slot, img_map)?;
+        let mut info = serde_json::Map::new();
+        info.insert("index".to_string(), json!(gltf_tex_idx));
+        if slot.tex_coord != 0 {
+            info.insert("texCoord".to_string(), json!(slot.tex_coord));
+        }
+        if let Some((prop_name, val, default_val)) = scalar_prop {
+            if (val - default_val).abs() > 1e-6 && val.is_finite() {
+                info.insert(prop_name.to_string(), json!(val));
+            }
+        }
+        if let Some(tr) = &slot.transform {
+            if !tr.is_identity() {
+                let mut tr_obj = serde_json::Map::new();
+                if tr.offset.iter().all(|v| v.is_finite())
+                    && tr.offset.iter().any(|&v| v.abs() > 1e-6)
+                {
+                    tr_obj.insert("offset".to_string(), json!(tr.offset));
+                }
+                if tr.rotation.is_finite() && tr.rotation.abs() > 1e-6 {
+                    tr_obj.insert("rotation".to_string(), json!(tr.rotation));
+                }
+                if tr.scale.iter().all(|v| v.is_finite())
+                    && ((tr.scale[0] - 1.0).abs() > 1e-6 || (tr.scale[1] - 1.0).abs() > 1e-6)
+                {
+                    tr_obj.insert("scale".to_string(), json!(tr.scale));
+                }
+                if let Some(tc) = tr.tex_coord {
+                    tr_obj.insert("texCoord".to_string(), json!(tc));
+                }
+                if !tr_obj.is_empty() {
+                    self.has_texture_transform = true;
+                    info.insert(
+                        "extensions".to_string(),
+                        json!({ "KHR_texture_transform": Value::Object(tr_obj) }),
+                    );
+                }
+            }
+        }
+        Some(Value::Object(info))
+    }
+}
+
+fn build_material_json(
+    mat: &StageMaterial,
+    reg: &mut TextureRegistry,
+    img_map: &HashMap<usize, (usize, bool)>,
+) -> Value {
+    let mut pbr = serde_json::Map::new();
+    pbr.insert("baseColorFactor".to_string(), json!(mat.base_color_factor));
+    pbr.insert(
+        "roughnessFactor".to_string(),
+        json!(mat.roughness_factor.clamp(0.0, 1.0)),
+    );
+    pbr.insert(
+        "metallicFactor".to_string(),
+        json!(mat.metallic_factor.clamp(0.0, 1.0)),
+    );
+    if let Some(slot) = &mat.base_color_texture {
+        if let Some(info) = reg.build_texture_info(slot, img_map, None) {
+            pbr.insert("baseColorTexture".to_string(), info);
+        }
+    }
+    if let Some(slot) = &mat.metallic_roughness_texture {
+        if let Some(info) = reg.build_texture_info(slot, img_map, None) {
+            pbr.insert("metallicRoughnessTexture".to_string(), info);
         }
     }
 
     let mut obj = serde_json::Map::new();
     obj.insert("name".to_string(), json!(mat.name));
-    obj.insert("pbrMetallicRoughness".to_string(), pbr);
+    obj.insert("pbrMetallicRoughness".to_string(), Value::Object(pbr));
 
+    if let Some(slot) = &mat.normal_texture {
+        if let Some(info) =
+            reg.build_texture_info(slot, img_map, Some(("scale", mat.normal_scale, 1.0)))
+        {
+            obj.insert("normalTexture".to_string(), info);
+        }
+    }
+    if let Some(slot) = &mat.occlusion_texture {
+        if let Some(info) = reg.build_texture_info(
+            slot,
+            img_map,
+            Some(("strength", mat.occlusion_strength, 1.0)),
+        ) {
+            obj.insert("occlusionTexture".to_string(), info);
+        }
+    }
+    if let Some(slot) = &mat.emissive_texture {
+        if let Some(info) = reg.build_texture_info(slot, img_map, None) {
+            obj.insert("emissiveTexture".to_string(), info);
+        }
+    }
     if mat.emissive_factor.iter().any(|&v| v > 1e-4) {
         obj.insert("emissiveFactor".to_string(), json!(mat.emissive_factor));
     }
@@ -84,7 +236,10 @@ fn build_material_json(mat: &StageMaterial, tex_map: &HashMap<usize, usize>) -> 
         AlphaMode::Opaque => {}
         AlphaMode::Mask => {
             obj.insert("alphaMode".to_string(), json!("MASK"));
-            obj.insert("alphaCutoff".to_string(), json!(mat.alpha_cutoff.clamp(0.0, 1.0)));
+            obj.insert(
+                "alphaCutoff".to_string(),
+                json!(mat.alpha_cutoff.clamp(0.0, 1.0)),
+            );
         }
         AlphaMode::Blend => {
             obj.insert("alphaMode".to_string(), json!("BLEND"));
@@ -159,19 +314,38 @@ pub fn encode_glb_with_options(
     let mut accessors: Vec<Value> = Vec::new();
     let mut gltf_meshes: Vec<Value> = Vec::new();
     let mut images: Vec<Value> = Vec::new();
-    let mut textures: Vec<Value> = Vec::new();
-    let mut tex_map: HashMap<usize, usize> = HashMap::new();
-    let mut has_webp = false;
+    let mut img_map: HashMap<usize, (usize, bool)> = HashMap::new();
+    let mut tex_registry = TextureRegistry::default();
 
     let mut total_meshopt_decoded: usize = 0;
     let mut fallback_bytes: usize = 0;
 
-    // 1. Pack textures first (uncompressed image blobs in buffer 0)
-    for (src_idx, tex_opt) in encoded_textures.iter().enumerate() {
-        let Some(tex) = tex_opt else { continue };
-        if tex.bytes.is_empty() {
-            continue;
+    let default_mat_fallback = [StageMaterial::default()];
+    let scene_materials: &[StageMaterial] = if scene.materials.is_empty() {
+        &default_mat_fallback
+    } else {
+        &scene.materials
+    };
+
+    // 1. Reachability-based orphan image pruning: collect exact set of referenced images across
+    //    all PBR material slots before packing any image blobs into BIN.
+    let mut referenced_images: BTreeSet<usize> = BTreeSet::new();
+    for mat in scene_materials {
+        for slot in mat.texture_slots().into_iter().flatten() {
+            if encoded_textures
+                .get(slot.image_index)
+                .and_then(|t| t.as_ref())
+                .is_some_and(|t| !t.bytes.is_empty())
+            {
+                referenced_images.insert(slot.image_index);
+            }
         }
+    }
+
+    for src_idx in referenced_images {
+        let Some(tex) = encoded_textures.get(src_idx).and_then(|t| t.as_ref()) else {
+            continue;
+        };
         let (off, len) = bin.push(tex.bytes.clone());
         let bv_idx = buffer_views.len();
         buffer_views.push(json!({
@@ -184,32 +358,14 @@ pub fn encode_glb_with_options(
             "bufferView": bv_idx,
             "mimeType": tex.mime_type,
         }));
-        let gltf_tex_idx = textures.len();
-        if tex.is_webp {
-            has_webp = true;
-            textures.push(json!({
-                "extensions": {
-                    "EXT_texture_webp": {
-                        "source": img_idx
-                    }
-                }
-            }));
-        } else {
-            textures.push(json!({ "source": img_idx }));
-        }
-        tex_map.insert(src_idx, gltf_tex_idx);
+        img_map.insert(src_idx, (img_idx, tex.is_webp));
     }
 
-    // 2. Materials
-    let mut materials: Vec<Value> = if scene.materials.is_empty() {
-        vec![build_material_json(&StageMaterial::default(), &tex_map)]
-    } else {
-        scene
-            .materials
-            .iter()
-            .map(|m| build_material_json(m, &tex_map))
-            .collect()
-    };
+    // 2. Materials (emits glTF textures & samplers on demand for reachable images)
+    let materials: Vec<Value> = scene_materials
+        .iter()
+        .map(|m| build_material_json(m, &mut tex_registry, &img_map))
+        .collect();
 
     // Helper closure to record compressed bufferView + enforce 64 MiB / 256 MiB gates
     let mut add_compressed_view = |bin: &mut BinBuilder,
@@ -292,111 +448,186 @@ pub fn encode_glb_with_options(
                 mesh.name
             )));
         }
-        if mesh.normals.len() != v_count || mesh.uvs.len() != v_count {
+        if mesh.normals.len() != v_count
+            || mesh.uvs.len() != v_count
+            || (!mesh.uvs_1.is_empty() && mesh.uvs_1.len() != v_count)
+            || (!mesh.tangents.is_empty() && mesh.tangents.len() != v_count)
+        {
             return Err(OptError::InvalidGeometry(format!(
                 "Mesh '{}' (#{mi}) attribute stream length mismatch.",
                 mesh.name
             )));
         }
+        let has_uv1 = !mesh.uvs_1.is_empty();
+        let has_tan = !mesh.tangents.is_empty();
 
-        let (pos_bv, nrm_bv, uv_bv, idx_bv, idx_component_type) = if use_meshopt {
-            let pos_enc = encode_vertex_buffer_v0(&mesh.positions)?;
-            let pos_bv = add_compressed_view(
-                &mut bin,
-                &mut buffer_views,
-                &mesh.name,
-                pos_enc,
-                v_count,
-                12,
-                "ATTRIBUTES",
-            )?;
-            let nrm_enc = encode_vertex_buffer_v0(&mesh.normals)?;
-            let nrm_bv = add_compressed_view(
-                &mut bin,
-                &mut buffer_views,
-                &mesh.name,
-                nrm_enc,
-                v_count,
-                12,
-                "ATTRIBUTES",
-            )?;
-            let uv_enc = encode_vertex_buffer_v0(&mesh.uvs)?;
-            let uv_bv = add_compressed_view(
-                &mut bin,
-                &mut buffer_views,
-                &mesh.name,
-                uv_enc,
-                v_count,
-                8,
-                "ATTRIBUTES",
-            )?;
+        let (pos_bv, nrm_bv, uv_bv, uv1_bv_opt, tan_bv_opt, idx_bv, idx_component_type) =
+            if use_meshopt {
+                let pos_enc = encode_vertex_buffer_v0(&mesh.positions)?;
+                let pos_bv = add_compressed_view(
+                    &mut bin,
+                    &mut buffer_views,
+                    &mesh.name,
+                    pos_enc,
+                    v_count,
+                    12,
+                    "ATTRIBUTES",
+                )?;
+                let nrm_enc = encode_vertex_buffer_v0(&mesh.normals)?;
+                let nrm_bv = add_compressed_view(
+                    &mut bin,
+                    &mut buffer_views,
+                    &mesh.name,
+                    nrm_enc,
+                    v_count,
+                    12,
+                    "ATTRIBUTES",
+                )?;
+                let uv_enc = encode_vertex_buffer_v0(&mesh.uvs)?;
+                let uv_bv = add_compressed_view(
+                    &mut bin,
+                    &mut buffer_views,
+                    &mesh.name,
+                    uv_enc,
+                    v_count,
+                    8,
+                    "ATTRIBUTES",
+                )?;
+                let uv1_bv_opt = if has_uv1 {
+                    let uv1_enc = encode_vertex_buffer_v0(&mesh.uvs_1)?;
+                    Some(add_compressed_view(
+                        &mut bin,
+                        &mut buffer_views,
+                        &mesh.name,
+                        uv1_enc,
+                        v_count,
+                        8,
+                        "ATTRIBUTES",
+                    )?)
+                } else {
+                    None
+                };
+                let tan_bv_opt = if has_tan {
+                    let tan_enc = encode_vertex_buffer_v0(&mesh.tangents)?;
+                    Some(add_compressed_view(
+                        &mut bin,
+                        &mut buffer_views,
+                        &mesh.name,
+                        tan_enc,
+                        v_count,
+                        16,
+                        "ATTRIBUTES",
+                    )?)
+                } else {
+                    None
+                };
 
-            // Strict u16 / u32 boundary: <= 65535 -> 5123 (stride 2), >= 65536 -> 5125 (stride 4)
-            let use_u32 = v_count > 65_535;
-            if !use_u32 {
-                let _ = convert_indices_checked(&mesh.indices, v_count)?;
-            }
-            let idx_stride = if use_u32 { 4 } else { 2 };
-            let idx_component_type = if use_u32 { 5125 } else { 5123 };
-            let idx_enc = encode_index_buffer_v1(&mesh.indices, v_count)?;
-            let idx_bv = add_compressed_view(
-                &mut bin,
-                &mut buffer_views,
-                &mesh.name,
-                idx_enc,
-                idx_count,
-                idx_stride,
-                "TRIANGLES",
-            )?;
-            (pos_bv, nrm_bv, uv_bv, idx_bv, idx_component_type)
-        } else {
-            let mut pos_raw = Vec::with_capacity(v_count * 12);
-            for p in &mesh.positions {
-                pos_raw.extend_from_slice(&p[0].to_le_bytes());
-                pos_raw.extend_from_slice(&p[1].to_le_bytes());
-                pos_raw.extend_from_slice(&p[2].to_le_bytes());
-            }
-            let pos_bv = add_raw_view(&mut bin, &mut buffer_views, pos_raw, 34962);
-
-            let mut nrm_raw = Vec::with_capacity(v_count * 12);
-            for n in &mesh.normals {
-                nrm_raw.extend_from_slice(&n[0].to_le_bytes());
-                nrm_raw.extend_from_slice(&n[1].to_le_bytes());
-                nrm_raw.extend_from_slice(&n[2].to_le_bytes());
-            }
-            let nrm_bv = add_raw_view(&mut bin, &mut buffer_views, nrm_raw, 34962);
-
-            let mut uv_raw = Vec::with_capacity(v_count * 8);
-            for uv in &mesh.uvs {
-                uv_raw.extend_from_slice(&uv[0].to_le_bytes());
-                uv_raw.extend_from_slice(&uv[1].to_le_bytes());
-            }
-            let uv_bv = add_raw_view(&mut bin, &mut buffer_views, uv_raw, 34962);
-
-            let use_u32 = v_count > 65_535;
-            let (idx_raw, idx_component_type) = if !use_u32 {
-                let u16_indices = convert_indices_checked(&mesh.indices, v_count)?;
-                let mut raw = Vec::with_capacity(idx_count * 2);
-                for idx in u16_indices {
-                    raw.extend_from_slice(&idx.to_le_bytes());
+                // Strict u16 / u32 boundary: <= 65535 -> 5123 (stride 2), >= 65536 -> 5125 (stride 4)
+                let use_u32 = v_count > 65_535;
+                if !use_u32 {
+                    let _ = convert_indices_checked(&mesh.indices, v_count)?;
                 }
-                (raw, 5123)
+                let idx_stride = if use_u32 { 4 } else { 2 };
+                let idx_component_type = if use_u32 { 5125 } else { 5123 };
+                let idx_enc = encode_index_buffer_v1(&mesh.indices, v_count)?;
+                let idx_bv = add_compressed_view(
+                    &mut bin,
+                    &mut buffer_views,
+                    &mesh.name,
+                    idx_enc,
+                    idx_count,
+                    idx_stride,
+                    "TRIANGLES",
+                )?;
+                (
+                    pos_bv,
+                    nrm_bv,
+                    uv_bv,
+                    uv1_bv_opt,
+                    tan_bv_opt,
+                    idx_bv,
+                    idx_component_type,
+                )
             } else {
-                let mut raw = Vec::with_capacity(idx_count * 4);
-                for &idx in &mesh.indices {
-                    if (idx as usize) >= v_count || idx == u32::MAX {
-                        return Err(OptError::InvalidGeometry(format!(
-                            "Mesh '{}' (#{mi}) has out-of-bounds u32 index {idx} for vertex_count {v_count}.",
-                            mesh.name
-                        )));
-                    }
-                    raw.extend_from_slice(&idx.to_le_bytes());
+                let mut pos_raw = Vec::with_capacity(v_count * 12);
+                for p in &mesh.positions {
+                    pos_raw.extend_from_slice(&p[0].to_le_bytes());
+                    pos_raw.extend_from_slice(&p[1].to_le_bytes());
+                    pos_raw.extend_from_slice(&p[2].to_le_bytes());
                 }
-                (raw, 5125)
+                let pos_bv = add_raw_view(&mut bin, &mut buffer_views, pos_raw, 34962);
+
+                let mut nrm_raw = Vec::with_capacity(v_count * 12);
+                for n in &mesh.normals {
+                    nrm_raw.extend_from_slice(&n[0].to_le_bytes());
+                    nrm_raw.extend_from_slice(&n[1].to_le_bytes());
+                    nrm_raw.extend_from_slice(&n[2].to_le_bytes());
+                }
+                let nrm_bv = add_raw_view(&mut bin, &mut buffer_views, nrm_raw, 34962);
+
+                let mut uv_raw = Vec::with_capacity(v_count * 8);
+                for uv in &mesh.uvs {
+                    uv_raw.extend_from_slice(&uv[0].to_le_bytes());
+                    uv_raw.extend_from_slice(&uv[1].to_le_bytes());
+                }
+                let uv_bv = add_raw_view(&mut bin, &mut buffer_views, uv_raw, 34962);
+
+                let uv1_bv_opt = if has_uv1 {
+                    let mut uv1_raw = Vec::with_capacity(v_count * 8);
+                    for uv in &mesh.uvs_1 {
+                        uv1_raw.extend_from_slice(&uv[0].to_le_bytes());
+                        uv1_raw.extend_from_slice(&uv[1].to_le_bytes());
+                    }
+                    Some(add_raw_view(&mut bin, &mut buffer_views, uv1_raw, 34962))
+                } else {
+                    None
+                };
+
+                let tan_bv_opt = if has_tan {
+                    let mut tan_raw = Vec::with_capacity(v_count * 16);
+                    for t in &mesh.tangents {
+                        tan_raw.extend_from_slice(&t[0].to_le_bytes());
+                        tan_raw.extend_from_slice(&t[1].to_le_bytes());
+                        tan_raw.extend_from_slice(&t[2].to_le_bytes());
+                        tan_raw.extend_from_slice(&t[3].to_le_bytes());
+                    }
+                    Some(add_raw_view(&mut bin, &mut buffer_views, tan_raw, 34962))
+                } else {
+                    None
+                };
+
+                let use_u32 = v_count > 65_535;
+                let (idx_raw, idx_component_type) = if !use_u32 {
+                    let u16_indices = convert_indices_checked(&mesh.indices, v_count)?;
+                    let mut raw = Vec::with_capacity(idx_count * 2);
+                    for idx in u16_indices {
+                        raw.extend_from_slice(&idx.to_le_bytes());
+                    }
+                    (raw, 5123)
+                } else {
+                    let mut raw = Vec::with_capacity(idx_count * 4);
+                    for &idx in &mesh.indices {
+                        if (idx as usize) >= v_count || idx == u32::MAX {
+                            return Err(OptError::InvalidGeometry(format!(
+                                "Mesh '{}' (#{mi}) has out-of-bounds u32 index {idx} for vertex_count {v_count}.",
+                                mesh.name
+                            )));
+                        }
+                        raw.extend_from_slice(&idx.to_le_bytes());
+                    }
+                    (raw, 5125)
+                };
+                let idx_bv = add_raw_view(&mut bin, &mut buffer_views, idx_raw, 34963);
+                (
+                    pos_bv,
+                    nrm_bv,
+                    uv_bv,
+                    uv1_bv_opt,
+                    tan_bv_opt,
+                    idx_bv,
+                    idx_component_type,
+                )
             };
-            let idx_bv = add_raw_view(&mut bin, &mut buffer_views, idx_raw, 34963);
-            (pos_bv, nrm_bv, uv_bv, idx_bv, idx_component_type)
-        };
 
         let (pmin, pmax) = compute_pos_bounds(&mesh.positions);
         let pos_acc = accessors.len();
@@ -425,6 +656,28 @@ pub fn encode_glb_with_options(
             "type": "VEC2"
         }));
 
+        let uv1_acc_opt = uv1_bv_opt.map(|bv| {
+            let acc = accessors.len();
+            accessors.push(json!({
+                "bufferView": bv,
+                "componentType": 5126,
+                "count": v_count,
+                "type": "VEC2"
+            }));
+            acc
+        });
+
+        let tan_acc_opt = tan_bv_opt.map(|bv| {
+            let acc = accessors.len();
+            accessors.push(json!({
+                "bufferView": bv,
+                "componentType": 5126,
+                "count": v_count,
+                "type": "VEC4"
+            }));
+            acc
+        });
+
         let idx_acc = accessors.len();
         accessors.push(json!({
             "bufferView": idx_bv,
@@ -436,21 +689,23 @@ pub fn encode_glb_with_options(
         let mat_idx = mesh
             .material_index
             .filter(|&m| m < materials.len())
-            .unwrap_or_else(|| {
-                if materials.is_empty() {
-                    materials.push(build_material_json(&StageMaterial::default(), &tex_map));
-                }
-                0
-            });
+            .unwrap_or(0);
+
+        let mut attrs_obj = serde_json::Map::new();
+        attrs_obj.insert("POSITION".to_string(), json!(pos_acc));
+        attrs_obj.insert("NORMAL".to_string(), json!(nrm_acc));
+        attrs_obj.insert("TEXCOORD_0".to_string(), json!(uv_acc));
+        if let Some(uv1_acc) = uv1_acc_opt {
+            attrs_obj.insert("TEXCOORD_1".to_string(), json!(uv1_acc));
+        }
+        if let Some(tan_acc) = tan_acc_opt {
+            attrs_obj.insert("TANGENT".to_string(), json!(tan_acc));
+        }
 
         gltf_meshes.push(json!({
             "name": mesh.name,
             "primitives": [{
-                "attributes": {
-                    "POSITION": pos_acc,
-                    "NORMAL": nrm_acc,
-                    "TEXCOORD_0": uv_acc
-                },
+                "attributes": Value::Object(attrs_obj),
                 "indices": idx_acc,
                 "material": mat_idx,
                 "mode": 4
@@ -496,8 +751,11 @@ pub fn encode_glb_with_options(
     if use_meshopt {
         ext_used.push("EXT_meshopt_compression");
     }
-    if has_webp {
+    if tex_registry.has_webp {
         ext_used.push("EXT_texture_webp");
+    }
+    if tex_registry.has_texture_transform {
+        ext_used.push("KHR_texture_transform");
     }
 
     let mut asset_obj = serde_json::Map::new();
@@ -552,11 +810,17 @@ pub fn encode_glb_with_options(
             json!(["EXT_meshopt_compression"]),
         );
     }
-    if !textures.is_empty() {
+    if !tex_registry.samplers.is_empty() {
         gltf_root
             .as_object_mut()
             .unwrap()
-            .insert("textures".to_string(), json!(textures));
+            .insert("samplers".to_string(), json!(tex_registry.samplers));
+    }
+    if !tex_registry.textures.is_empty() {
+        gltf_root
+            .as_object_mut()
+            .unwrap()
+            .insert("textures".to_string(), json!(tex_registry.textures));
     }
     if !images.is_empty() {
         gltf_root
@@ -730,6 +994,8 @@ mod tests {
                 positions,
                 normals,
                 uvs,
+                uvs_1: vec![],
+                tangents: vec![],
                 indices,
                 material_index: Some(0),
                 has_skin_or_morph: false,

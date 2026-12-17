@@ -1,6 +1,6 @@
 # PROJECT SUMMARY — ALPHA Mesh Optimizer
 
-**Last Updated:** 2026-12-17 · **Session:** 15 · **Setup baseline:** 2026-11-27 · **applied:** 2026-11-28 · **mode:** upgrade
+**Last Updated:** 2026-12-17 · **Session:** 16 · **Setup baseline:** 2026-11-27 · **applied:** 2026-11-28 · **mode:** upgrade
 
 > File này phản ánh **trạng thái hiện tại**. Không dùng làm changelog hay bug-fix log — lỗi im lặng ghi vào `.claude/IMPORTANT_FIXED_BUGS.md`; lỗi vặt không ghi đâu cả.
 
@@ -19,12 +19,12 @@
 
 | Hạng mục | Trạng thái | File liên quan | Ghi chú |
 |---|---|---|---|
-| Core Ingest (GLB/glTF/FBX/OBJ/.ledstudio) | ✅ | `crates/mesh-opt-core/src/{ingest/*,ledstudio.rs}` | `EXT_meshopt_compression`, `ufbx` + `memory_limit_bytes`, `.ledstudio` (`gzip`/`LUMIPAK1`/`LUMIENC1`), reject `.skp`/`.dae` |
-| Analyze & LED Protection | ✅ | `crates/mesh-opt-core/src/{analyze,ledstudio}.rs` | `is_led_display_surface` tách mặt LED khỏi phụ kiện `LED_*`, ngưỡng Web `250k/250/30MB/96MiB` |
-| Weld, Simplify & Meshopt Encode | ✅ | `crates/mesh-opt-core/src/{weld,merge,meshopt_facade,pipeline}.rs` | `fit_web_budget` (bounds guard) + merge `--preserve-instances` (`schema: 2`), encode v0/v1 |
-| WebP/Universal Textures & GLB/.ledstudio Writer | ✅ | `crates/mesh-opt-core/src/{texture,glb_writer,pipeline,ledstudio}.rs` | `ExportCompatMode` (`universal` glTF 2.0 + JPEG/PNG · `meshopt` + WebP), `alphaMeshOptimizer`, cap `64/256 MiB` |
-| Offline Video Compression | ✅ | `crates/mesh-opt-core/src/video/*`, `scripts/stage-ffmpeg-*` | LGPL FFmpeg, H.264/VP9 (`1080p–360p`, CRF `22–32`, `--target-size-mb`, JPEG thumb, `h264_mf` HW, AAC copy), `alphaVideoOptimizer/1` |
-| CLI & Tauri Desktop UI | ✅ | `crates/mesh-opt-cli/src/main.rs`, `src-tauri/src/lib.rs`, `src/{main,theme,tour}.ts` | VI/EN, theme, semantic colored tiles, 1-tap presets + `<details>`, forecast, Batch Queue, Reveal/Open actions, Bridge, Tour, `CancelToken` |
+| Core Ingest (GLB/glTF/FBX/OBJ/.ledstudio) | ✅ | `crates/mesh-opt-core/src/{ingest/*,ledstudio.rs}` | `EXT_meshopt_compression`, 5-slot PBR + `TANGENT`/`TEXCOORD_1`/`KHR_texture_transform`, `ufbx`, `.ledstudio`, reject `.skp`/`.dae` |
+| Analyze & LED Protection | ✅ | `crates/mesh-opt-core/src/{analyze,ledstudio}.rs` | `is_led_display_surface` tách LED khỏi `LED_*`, ngưỡng Web `250k/250/30MB/96MiB` |
+| Weld, Simplify & Meshopt Encode | ✅ | `crates/mesh-opt-core/src/{weld,merge,meshopt_facade,pipeline}.rs` | `fit_web_budget`, `--preserve-instances` (`schema: 2`), `TANGENT`/`TEXCOORD_1`, `MaterialDedupKey`, encode v0/v1 |
+| WebP/Universal Textures & GLB/.ledstudio Writer | ✅ | `crates/mesh-opt-core/src/{texture,glb_writer,pipeline,ledstudio}.rs` | `ExportCompatMode`, lossless WebP/PNG (`normal`/`ORM`/`occlusion`), orphan pruning, `samplers`/`KHR_texture_transform`, `64/256 MiB` |
+| Offline Video Compression | ✅ | `crates/mesh-opt-core/src/video/*`, `scripts/stage-ffmpeg-*` | LGPL FFmpeg, H.264/VP9 (`1080p–360p`, CRF `22–32`, `--target-size-mb`, `h264_mf` HW, AAC copy), `alphaVideoOptimizer/1` |
+| CLI & Tauri Desktop UI | ✅ | `crates/mesh-opt-cli/src/main.rs`, `src-tauri/src/lib.rs`, `src/{main,theme,tour}.ts` | VI/EN, theme, colored tiles, 1-tap presets + `<details>`, forecast, Batch Queue, Bridge, Tour, `CancelToken` |
 | Local Bridge, Tray & NSIS Installer | ✅ | `crates/mesh-opt-core/src/{bridge,protocol}.rs`, `src-tauri/{lib,updater}.rs`, `src-tauri/nsis/{hooks.nsh,bridge-setup.ps1}` | `127.0.0.1:47821`, Tray + `--bridge-tray`, `single-instance` (focus + `open-file`), `bin/mesh-opt-cli.cmd`, NSIS self-update |
 | Build & Release B2 + CI | ✅ | `.github/workflows/{ci,release}.yml`, `upload-b2.ps1` | CI Win+macOS; tag `v*.*.*` ⇒ Win ZIP + macOS `.dmg`/CLI, GitHub Release & B2 (keep 3) |
 | Update Checker & Self-update | ✅ | `src-tauri/src/{updater.rs,update.ps1}` | `check_update`; `install_update` tự cập nhật `sha256` (Win) / mở trang tải (macOS) |

@@ -745,22 +745,27 @@ function estimateVideoOutput(v: VideoAnalysisReport): VideoForecast {
 
   if (state.videoTargetSizeMb !== null) {
     const targetMb = Math.max(1, Math.min(2000, state.videoTargetSizeMb));
-    const totalKbps = ((targetMb * 1_048_576 * 8) / dur / 1000) * 0.92;
+    const twoPass = state.videoCodec === 'vp9' ? v.ffmpeg.hasVp9 : v.ffmpeg.hasX264;
+    const margin = twoPass ? 0.97 : 0.92;
+    const totalKbps = ((targetMb * 1_048_576 * 8) / dur / 1000) * margin;
+    const tierAudio = totalKbps < 420 ? 64 : totalKbps < 1100 ? 96 : 128;
+    const budgetAudioCap = Math.max(32, Math.floor(totalKbps * 0.18));
+    const baseAudio = Math.min(tierAudio, budgetAudioCap);
     const audioKbps = state.videoStripAudio || !v.info.hasAudio
       ? 0
-      : Math.min(srcAudioKbps || 128, totalKbps < 420 ? 64 : totalKbps < 1100 ? 96 : 128);
-    const rawVideoKbps = Math.max(120, Math.min(12_000, totalKbps - audioKbps));
-    // Mirror Rust plan_target_size_video: if source bitrate already fits inside budget, fall through to CRF estimate.
+      : Math.max(32, Math.min(srcAudioKbps || baseAudio, baseAudio));
+    const rawVideoKbps = Math.max(64, Math.min(12_000, totalKbps - audioKbps));
+    // Mirror Rust plan_target_size_video: if source bitrate already fits inside budget, fall through to CRF/remux.
     if (rawVideoKbps < srcVideoKbps * 0.95) {
-      const videoKbps = Math.max(120, Math.min(rawVideoKbps, Math.round(srcVideoKbps * 0.92)));
+      const videoKbps = Math.max(64, Math.min(rawVideoKbps, Math.round(srcVideoKbps * 0.92)));
       const autoH = videoKbps < 340 ? 360 : videoKbps < 650 ? 480 : videoKbps < 1050 ? 540 : videoKbps < 2200 ? 720 : 1080;
       const effH = Math.min(srcShort, state.videoMaxHeight > 0 ? Math.min(state.videoMaxHeight, autoH) : autoH);
-      const estBytes = Math.round(((videoKbps + audioKbps) * 1000 * dur) / 8 * 1.04);
+      const estBytes = Math.round(((videoKbps + audioKbps) * 1000 * dur) / 8 * (twoPass ? 1.02 : 1.04));
       const savingsPct = v.fileBytes > 0 ? Math.round((1 - estBytes / v.fileBytes) * 100) : 0;
       return {
         estBytes,
-        minBytes: Math.round(estBytes * 0.88),
-        maxBytes: Math.round(estBytes * 1.06),
+        minBytes: Math.round(estBytes * (twoPass ? 0.94 : 0.88)),
+        maxBytes: Math.round(estBytes * (twoPass ? 1.02 : 1.06)),
         savingsPct,
         willLikelyBloat: estBytes >= v.fileBytes * 0.96,
         effectiveHeight: effH,
@@ -777,8 +782,13 @@ function estimateVideoOutput(v: VideoAnalysisReport): VideoForecast {
   const effFps = state.videoMaxFps > 0 && srcFps > state.videoMaxFps ? state.videoMaxFps : srcFps;
   const fpsRatio = Math.pow(effFps / Math.max(1, srcFps), 0.65);
 
-  const crfMult = state.videoCrf === 22 ? 1.24 : state.videoCrf === 24 ? 0.98 : state.videoCrf === 28 ? 0.64 : 0.42;
-  const codecMult = state.videoCodec === 'vp9' ? 0.78 : state.videoHwAccel ? 1.18 : 1.0;
+  const crfMult = state.videoCrf === 22 ? 1.12 : state.videoCrf === 24 ? 0.92 : state.videoCrf === 28 ? 0.64 : 0.42;
+  const smartCpuRoute =
+    state.videoCodec === 'h264' &&
+    v.ffmpeg.hasX264 &&
+    srcVideoKbps < 1500 &&
+    outPixels * effFps <= 1920 * 1080 * 30;
+  const codecMult = state.videoCodec === 'vp9' ? 0.78 : (state.videoHwAccel && !smartCpuRoute) ? 1.06 : 1.0;
 
   // Blend pixel-budget estimate with source bitrate scaling so high-bitrate 4K drops sharply
   // while already-tight 720p 12fps clips report realistic modest/bloat behavior.

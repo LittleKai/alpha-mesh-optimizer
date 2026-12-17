@@ -1,7 +1,7 @@
 use crate::ingest::resolve_safe_relative_path;
 use crate::types::{
     fnv1a_64, AlphaMode, CancelToken, OptError, StageMaterial, StageMesh, StageNode, StageScene,
-    TexturePayload, MAX_TEXTURE_DIMENSION, MAX_TEXTURE_RGBA_BYTES,
+    TexturePayload, TextureSlotInfo, MAX_TEXTURE_DIMENSION, MAX_TEXTURE_RGBA_BYTES,
 };
 use image::ImageReader;
 use std::collections::{HashMap, HashSet};
@@ -331,6 +331,19 @@ fn transform_normal(m: &[f32; 16], n: [f32; 3], flip: bool) -> [f32; 3] {
     }
 }
 
+fn transform_tangent(m: &[f32; 16], t: [f32; 4], flip: bool) -> [f32; 4] {
+    let tx = m[0] * t[0] + m[4] * t[1] + m[8] * t[2];
+    let ty = m[1] * t[0] + m[5] * t[1] + m[9] * t[2];
+    let tz = m[2] * t[0] + m[6] * t[1] + m[10] * t[2];
+    let len = (tx * tx + ty * ty + tz * tz).sqrt();
+    let w = if flip { -t[3] } else { t[3] };
+    if len > 1e-6 && len.is_finite() {
+        [tx / len, ty / len, tz / len, w]
+    } else {
+        [1.0, 0.0, 0.0, w]
+    }
+}
+
 fn bake_geometry_transform(mesh: &StageMesh, geom: &[f32; 16], new_id: usize) -> StageMesh {
     let det = mat3_det(geom);
     let flip = det < 0.0;
@@ -339,6 +352,11 @@ fn bake_geometry_transform(mesh: &StageMesh, geom: &[f32; 16], new_id: usize) ->
         .normals
         .iter()
         .map(|&n| transform_normal(geom, n, flip))
+        .collect();
+    let tangents: Vec<[f32; 4]> = mesh
+        .tangents
+        .iter()
+        .map(|&t| transform_tangent(geom, t, flip))
         .collect();
     let mut indices = mesh.indices.clone();
     if flip {
@@ -352,6 +370,8 @@ fn bake_geometry_transform(mesh: &StageMesh, geom: &[f32; 16], new_id: usize) ->
         positions,
         normals,
         uvs: mesh.uvs.clone(),
+        uvs_1: mesh.uvs_1.clone(),
+        tangents,
         indices,
         material_index: mesh.material_index,
         has_skin_or_morph: mesh.has_skin_or_morph,
@@ -516,6 +536,7 @@ pub fn load_fbx_or_obj(
                         width: w,
                         height: h,
                         content_hash: hash,
+                        is_linear_data: false,
                     });
                     ufbx_tex_to_stage.insert(ti, st_idx);
                 }
@@ -540,6 +561,7 @@ pub fn load_fbx_or_obj(
             ufbx_tex_to_stage
                 .get(&(minfo.base_color_texture_index as usize))
                 .copied()
+                .map(TextureSlotInfo::new)
         } else {
             None
         };
@@ -558,6 +580,7 @@ pub fn load_fbx_or_obj(
             alpha_cutoff: 0.5,
             double_sided: minfo.double_sided,
             base_color_texture: base_tex,
+            ..Default::default()
         });
     }
     if materials.is_empty() {
@@ -669,6 +692,8 @@ pub fn load_fbx_or_obj(
                 positions,
                 normals,
                 uvs,
+                uvs_1: Vec::new(),
+                tangents: Vec::new(),
                 indices,
                 material_index: mat_idx,
                 has_skin_or_morph: has_def,

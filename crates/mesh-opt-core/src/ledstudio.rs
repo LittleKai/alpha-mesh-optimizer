@@ -1145,6 +1145,33 @@ pub fn optimize_rigged_character_glb(
         }
     }
 
+    let mut linear_data_images: HashSet<usize> = HashSet::new();
+    if let Some(mats) = doc.get("materials").and_then(Value::as_array) {
+        let resolve_tex_img = |tex_idx: usize| -> Option<usize> {
+            let tex = doc.get("textures")?.get(tex_idx)?;
+            tex.get("extensions")
+                .and_then(|e| e.get("EXT_texture_webp"))
+                .and_then(|w| w.get("source"))
+                .and_then(Value::as_u64)
+                .or_else(|| tex.get("source").and_then(Value::as_u64))
+                .map(|i| i as usize)
+        };
+        for mat in mats {
+            let data_slots = [
+                mat.get("normalTexture"),
+                mat.get("occlusionTexture"),
+                mat.get("pbrMetallicRoughness").and_then(|p| p.get("metallicRoughnessTexture")),
+            ];
+            for slot in data_slots.into_iter().flatten() {
+                if let Some(ti) = slot.get("index").and_then(Value::as_u64) {
+                    if let Some(img_idx) = resolve_tex_img(ti as usize) {
+                        linear_data_images.insert(img_idx);
+                    }
+                }
+            }
+        }
+    }
+
     // Track per-bufferView replacement payload.
     enum BvReplacement {
         KeepRaw(Vec<u8>),
@@ -1234,6 +1261,7 @@ pub fn optimize_rigged_character_glb(
                     width: 0,
                     height: 0,
                     content_hash: fnv1a_64(raw_slice),
+                    is_linear_data: img_indices.iter().any(|idx| linear_data_images.contains(idx)),
                 };
                 match process_textures(&[payload], max_tex_size, webp_quality, false, cancel, |_, _| {}) {
                     Ok(encoded) => {
@@ -3039,6 +3067,7 @@ mod tests {
             indices: vec![0, 1, 2, 0, 2, 3],
             material_index: Some(0),
             has_skin_or_morph: false,
+            ..Default::default()
         };
         let mut nodes = Vec::new();
         let mut roots = Vec::new();

@@ -65,14 +65,15 @@ where
     }
 
     let total = textures.len();
-    let mut cache: HashMap<u64, EncodedTexture> = HashMap::new();
+    let mut cache: HashMap<(u64, bool), EncodedTexture> = HashMap::new();
     let mut out = Vec::with_capacity(total);
     let mut resizer = Resizer::new();
     let quality_pct = (webp_quality.clamp(0.1, 1.0) * 100.0).round();
 
     for (idx, tex) in textures.iter().enumerate() {
         cancel.check()?;
-        if let Some(cached) = cache.get(&tex.content_hash) {
+        let cache_key = (tex.content_hash, tex.is_linear_data);
+        if let Some(cached) = cache.get(&cache_key) {
             out.push(Some(cached.clone()));
             on_progress(idx + 1, total);
             continue;
@@ -88,11 +89,12 @@ where
         validate_dimensions(orig_w, orig_h)?;
 
         // Keep original bytes untouched when Keep mode is active and format matches target profile
+        // (for linear data maps like normal/ORM/occlusion, only keep lossless formats PNG/WebP as-is).
         if max_tex_size == 0 {
             if let Some(fmt) = detected_fmt {
                 let (mime, is_webp) = match fmt {
                     ImageFormat::Png => (Some("image/png"), false),
-                    ImageFormat::Jpeg => (Some("image/jpeg"), false),
+                    ImageFormat::Jpeg if !tex.is_linear_data => (Some("image/jpeg"), false),
                     ImageFormat::WebP if use_webp => (Some("image/webp"), true),
                     _ => (None, false),
                 };
@@ -104,7 +106,7 @@ where
                         width: orig_w,
                         height: orig_h,
                     };
-                    cache.insert(tex.content_hash, encoded.clone());
+                    cache.insert(cache_key, encoded.clone());
                     out.push(Some(encoded));
                     on_progress(idx + 1, total);
                     continue;
@@ -141,7 +143,14 @@ where
             };
 
         let encoded = if use_webp {
-            let webp_mem = webp::Encoder::from_rgba(&final_rgba, dst_w, dst_h).encode(quality_pct);
+            let encoder = webp::Encoder::from_rgba(&final_rgba, dst_w, dst_h);
+            // Data maps (normal, metallicRoughness, occlusion) MUST use lossless WebP (VP8L)
+            // so YUV 4:2:0 chroma subsampling never corrupts tangent normals or packed ORM channels.
+            let webp_mem = if tex.is_linear_data {
+                encoder.encode_lossless()
+            } else {
+                encoder.encode(quality_pct)
+            };
             EncodedTexture {
                 bytes: webp_mem.to_vec(),
                 mime_type: "image/webp".to_string(),
@@ -151,7 +160,7 @@ where
             }
         } else {
             let has_alpha = final_rgba.as_chunks::<4>().0.iter().any(|px| px[3] < 255);
-            if has_alpha {
+            if tex.is_linear_data || has_alpha {
                 let mut png_bytes = Vec::new();
                 let img = image::RgbaImage::from_raw(dst_w, dst_h, final_rgba).ok_or_else(|| {
                     OptError::TextureSafety("Failed to construct RGBA buffer for PNG encode.".to_string())
@@ -184,7 +193,7 @@ where
                 }
             }
         };
-        cache.insert(tex.content_hash, encoded.clone());
+        cache.insert(cache_key, encoded.clone());
         out.push(Some(encoded));
         on_progress(idx + 1, total);
     }
@@ -216,6 +225,7 @@ mod tests {
                 width: 64,
                 height: 32,
                 content_hash: hash,
+                is_linear_data: false,
             },
             TexturePayload {
                 name: "TexB_dup".to_string(),
@@ -224,6 +234,7 @@ mod tests {
                 width: 64,
                 height: 32,
                 content_hash: hash,
+                is_linear_data: false,
             },
         ];
 

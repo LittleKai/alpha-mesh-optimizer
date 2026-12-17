@@ -8,7 +8,7 @@
 use crate::pipeline::ensure_distinct_paths;
 use crate::types::{CancelToken, OptError, ProgressEvent};
 use crate::video::detect::{configure_background_command, detect_ffmpeg, FfmpegStatus};
-use crate::video::presets::{build_encode_plan, VideoJobConfig};
+use crate::video::presets::{build_encode_plan_for_run_with_remux, VideoJobConfig};
 use crate::video::probe::{probe_video_with_cancel, VideoMediaInfo};
 use crate::video::progress::{ProgressParser, ProgressTick};
 use serde::{Deserialize, Serialize};
@@ -69,18 +69,59 @@ fn make_temp_output_path(out_path: &Path, ext: &str) -> Result<PathBuf, OptError
     Ok(parent.join(format!(".{stem}.tmp_{}_{}.{}", std::process::id(), seq, ext)))
 }
 
+fn make_passlog_prefix(out_path: &Path) -> Result<PathBuf, OptError> {
+    let parent = out_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)?;
+    let seq = TEMP_VIDEO_COUNTER.fetch_add(1, Ordering::Relaxed);
+    Ok(parent.join(format!(".alpha_2pass_{}_{}", std::process::id(), seq)))
+}
+
+fn passlog_artifact_paths(prefix: &Path) -> Vec<PathBuf> {
+    let base = prefix.to_string_lossy();
+    vec![
+        prefix.to_path_buf(),
+        PathBuf::from(format!("{base}-0.log")),
+        PathBuf::from(format!("{base}-0.log.mbtree")),
+        PathBuf::from(format!("{base}-0.log.temp")),
+        PathBuf::from(format!("{base}-0.log.mbtree.temp")),
+        PathBuf::from(format!("{base}-0.log.mbtree.tmp")),
+    ]
+}
+
 struct TempFileGuard {
     path: PathBuf,
     active: bool,
+    extra_paths: Vec<PathBuf>,
 }
 
 impl TempFileGuard {
     fn new(path: PathBuf) -> Self {
-        Self { path, active: true }
+        Self {
+            path,
+            active: true,
+            extra_paths: Vec::new(),
+        }
     }
 
     fn path(&self) -> &Path {
         &self.path
+    }
+
+    fn track_extra(&mut self, path: PathBuf) {
+        self.extra_paths.push(path);
+    }
+
+    fn track_passlog(&mut self, prefix: &Path) {
+        self.extra_paths.extend(passlog_artifact_paths(prefix));
+    }
+
+    fn cleanup_extras(&self) {
+        for p in &self.extra_paths {
+            let _ = fs::remove_file(p);
+        }
     }
 
     fn disarm(&mut self) {
@@ -93,6 +134,7 @@ impl Drop for TempFileGuard {
         if self.active {
             let _ = fs::remove_file(&self.path);
         }
+        self.cleanup_extras();
     }
 }
 
@@ -160,10 +202,14 @@ fn drain_lines_lossy<R: BufRead, F: FnMut(&str)>(mut reader: R, mut on_line: F) 
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_ffmpeg_attempt<F>(
     ffmpeg_path: &str,
     args: &[String],
     total_secs: Option<f64>,
+    progress_start: f64,
+    progress_span: f64,
+    phase_label: &str,
     cancel: &CancelToken,
     on_progress: &mut F,
 ) -> Result<AttemptOutcome, OptError>
@@ -226,13 +272,15 @@ where
     let mut cancelled = false;
     let exit_code = loop {
         while let Ok(tick) = rx.try_recv() {
-            let done = tick.percent.map(|p| p.round() as usize).unwrap_or(0);
+            let local_pct = f64::from(tick.percent.unwrap_or(0.0).clamp(0.0, 100.0));
+            let scaled = (progress_start + (local_pct / 100.0) * progress_span).clamp(0.0, 100.0);
+            let done = scaled.round() as usize;
             let msg = match (tick.fps, tick.kbps, tick.eta_secs) {
                 (Some(fps), Some(kbps), Some(eta)) => {
-                    format!("Encoding video ({done}% · {fps:.0} fps · {kbps} kbps · ETA {eta}s)...")
+                    format!("{phase_label} ({done}% · {fps:.0} fps · {kbps} kbps · ETA {eta}s)...")
                 }
-                (Some(fps), _, _) => format!("Encoding video ({done}% · {fps:.0} fps)..."),
-                _ => format!("Encoding video ({done}%)..."),
+                (Some(fps), _, _) => format!("{phase_label} ({done}% · {fps:.0} fps)..."),
+                _ => format!("{phase_label} ({done}%)..."),
             };
             on_progress(ProgressEvent {
                 phase: "video_encode".to_string(),
@@ -323,22 +371,196 @@ where
     let out_ext = cfg.codec.container_ext();
     let mut tmp_guard = TempFileGuard::new(make_temp_output_path(out_path, out_ext)?);
     let tmp_out = tmp_guard.path().to_path_buf();
+    let passlog_prefix = if cfg.target_size_mb.is_some() {
+        let p = make_passlog_prefix(out_path)?;
+        tmp_guard.track_passlog(&p);
+        Some(p)
+    } else {
+        None
+    };
 
     let mut effective_cfg = cfg.clone();
     let mut warnings = Vec::new();
     let mut hw_fallback_used = false;
+    let mut allow_stream_copy = true;
+    let mut two_pass_retry_done = false;
+    let mut bitrate_scale = 1.0_f64;
     let total_secs = (info.duration_secs > 0.0).then_some(info.duration_secs);
 
     let (encoder_used, plan_w, plan_h) = loop {
-        let plan = build_encode_plan(&effective_cfg, &status, &info, in_path, &tmp_out)?;
-        let outcome = run_ffmpeg_attempt(&ffmpeg_path, &plan.args, total_secs, cancel, &mut on_progress)?;
+        let plan = build_encode_plan_for_run_with_remux(
+            &effective_cfg,
+            &status,
+            &info,
+            in_path,
+            &tmp_out,
+            input_bytes,
+            passlog_prefix.as_deref(),
+            bitrate_scale,
+            allow_stream_copy,
+        )?;
+
+        let outcome = if let Some(p1_args) = &plan.pass1_args {
+            let p1 = run_ffmpeg_attempt(
+                &ffmpeg_path,
+                p1_args,
+                total_secs,
+                0.0,
+                40.0,
+                "Analyzing video (Pass 1/2)",
+                cancel,
+                &mut on_progress,
+            )?;
+            if p1.cancelled {
+                let _ = fs::remove_file(&tmp_out);
+                return Err(OptError::Cancelled);
+            }
+            if !p1.success() {
+                p1
+            } else {
+                run_ffmpeg_attempt(
+                    &ffmpeg_path,
+                    &plan.args,
+                    total_secs,
+                    40.0,
+                    60.0,
+                    "Encoding video (Pass 2/2)",
+                    cancel,
+                    &mut on_progress,
+                )?
+            }
+        } else {
+            let label = if plan.is_stream_copy {
+                "Remuxing video (stream copy)"
+            } else {
+                "Encoding video"
+            };
+            run_ffmpeg_attempt(
+                &ffmpeg_path,
+                &plan.args,
+                total_secs,
+                0.0,
+                100.0,
+                label,
+                cancel,
+                &mut on_progress,
+            )?
+        };
 
         if outcome.cancelled {
             let _ = fs::remove_file(&tmp_out);
             return Err(OptError::Cancelled);
         }
         if outcome.success() {
+            let out_len = fs::metadata(&tmp_out).map(|m| m.len()).unwrap_or(0);
+
+            // P4: Max 1 deterministic 2-pass overshoot retry when output exceeds target_size_mb by > 1.5%.
+            if !two_pass_retry_done && plan.pass1_args.is_some() {
+                if let Some(target_mb) = effective_cfg.target_size_mb {
+                    let target_bytes = (target_mb.clamp(1.0, 2000.0) * 1_048_576.0).round() as u64;
+                    if out_len > 0 && target_bytes > 0 && out_len as f64 > target_bytes as f64 * 1.015 {
+                        two_pass_retry_done = true;
+                        bitrate_scale = ((target_bytes as f64 / out_len as f64) * 0.98).clamp(0.55, 0.96);
+                        let _ = fs::remove_file(&tmp_out);
+                        tmp_guard.cleanup_extras();
+                        warnings.push(format!(
+                            "Initial 2-pass output ({:.1} MB) exceeded target {:.1} MB; refined bitrate scale to {:.2}x.",
+                            out_len as f64 / 1_048_576.0,
+                            target_mb,
+                            bitrate_scale
+                        ));
+                        on_progress(ProgressEvent {
+                            phase: "video_encode".to_string(),
+                            done: 0,
+                            total: 100,
+                            message: "Refining 2-pass bitrate to fit target MB...".to_string(),
+                        });
+                        continue;
+                    }
+                }
+            }
+
+            // P2 Anti-Bloat Guard: if HW encode bloated >= input_bytes and CPU libx264 is available,
+            // retry once on CPU libx264 and keep whichever valid output is smaller.
+            if input_bytes > 0 && out_len >= input_bytes && plan.hw_encoder.is_some() && status.has_x264 {
+                let hw_backup = make_temp_output_path(out_path, out_ext)?;
+                tmp_guard.track_extra(hw_backup.clone());
+                if fs::rename(&tmp_out, &hw_backup).is_ok() {
+                    let mut cpu_cfg = effective_cfg.clone();
+                    cpu_cfg.hw_accel = false;
+                    let cpu_plan = build_encode_plan_for_run_with_remux(
+                        &cpu_cfg,
+                        &status,
+                        &info,
+                        in_path,
+                        &tmp_out,
+                        input_bytes,
+                        None,
+                        1.0,
+                        false,
+                    )?;
+                    on_progress(ProgressEvent {
+                        phase: "video_encode".to_string(),
+                        done: 0,
+                        total: 100,
+                        message: "Hardware output inflated; retrying with CPU libx264...".to_string(),
+                    });
+                    let cpu_out = run_ffmpeg_attempt(
+                        &ffmpeg_path,
+                        &cpu_plan.args,
+                        total_secs,
+                        0.0,
+                        100.0,
+                        "Re-encoding with CPU libx264",
+                        cancel,
+                        &mut on_progress,
+                    )?;
+                    if cpu_out.cancelled {
+                        let _ = fs::remove_file(&tmp_out);
+                        return Err(OptError::Cancelled);
+                    }
+                    let cpu_len = if cpu_out.success() {
+                        fs::metadata(&tmp_out).map(|m| m.len()).unwrap_or(0)
+                    } else {
+                        0
+                    };
+                    if cpu_len > 0 && cpu_len < out_len {
+                        hw_fallback_used = true;
+                        warnings.extend(cpu_plan.notes);
+                        warnings.push(format!(
+                            "Hardware encoder '{}' inflated output ({:.1} MB >= {:.1} MB); kept smaller CPU libx264 result ({:.1} MB).",
+                            plan.encoder_used,
+                            out_len as f64 / 1_048_576.0,
+                            input_bytes as f64 / 1_048_576.0,
+                            cpu_len as f64 / 1_048_576.0
+                        ));
+                        break (cpu_plan.encoder_used, cpu_plan.target_width, cpu_plan.target_height);
+                    } else {
+                        let _ = fs::remove_file(&tmp_out);
+                        let _ = fs::rename(&hw_backup, &tmp_out);
+                    }
+                }
+            }
+
+            warnings.extend(plan.notes);
             break (plan.encoder_used, plan.target_width, plan.target_height);
+        }
+
+        // Stream-copy remux failed at runtime -> clean up partial temp and fall back once to re-encoding.
+        if plan.is_stream_copy && allow_stream_copy {
+            let _ = fs::remove_file(&tmp_out);
+            allow_stream_copy = false;
+            warnings.push(
+                "Stream-copy remux failed at runtime; automatically fell back to re-encoding."
+                    .to_string(),
+            );
+            on_progress(ProgressEvent {
+                phase: "video_encode".to_string(),
+                done: 0,
+                total: 100,
+                message: "Stream-copy remux failed; re-encoding video...".to_string(),
+            });
+            continue;
         }
 
         // Hardware encoder failed at runtime -> clean up partial temp and retry once on CPU.
@@ -391,7 +613,7 @@ where
         Err(_) => (plan_w, plan_h),
     };
 
-    if input_bytes > 0 && output_bytes >= input_bytes {
+    if input_bytes > 0 && output_bytes >= input_bytes && encoder_used != "copy" {
         warnings.push(format!(
             "Compressed output ({output_bytes} bytes) is not smaller than input ({input_bytes} bytes). Consider a higher CRF or lower resolution."
         ));
@@ -471,6 +693,34 @@ mod tests {
         assert!(replace_file_atomic(&good_tmp, &existing_dir).is_err());
         assert!(existing_dir.is_dir(), "existing directory must remain a directory");
         assert_eq!(fs::read(&sentinel).unwrap(), b"do-not-clobber");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bug_9_temp_file_guard_cleans_passlog_and_mbtree_on_drop() {
+        let dir = std::env::temp_dir().join(format!(
+            "alpha_mesh_opt_2pass_guard_{}",
+            std::process::id()
+        ));
+        let _ = fs::create_dir_all(&dir);
+        let out_tmp = dir.join(".out.tmp.mp4");
+        let log_prefix = dir.join(".alpha_2pass_test");
+        let log_file = PathBuf::from(format!("{}-0.log", log_prefix.display()));
+        let mbtree_file = PathBuf::from(format!("{}-0.log.mbtree", log_prefix.display()));
+        fs::write(&out_tmp, b"mp4").unwrap();
+        fs::write(&log_file, b"pass1-stats").unwrap();
+        fs::write(&mbtree_file, b"mbtree-stats").unwrap();
+
+        // Even when the main output is disarmed (renamed successfully), passlogs MUST still be deleted.
+        {
+            let mut g = TempFileGuard::new(out_tmp.clone());
+            g.track_passlog(&log_prefix);
+            g.disarm();
+        }
+        assert!(out_tmp.exists(), "disarmed main temp stays untouched");
+        assert!(!log_file.exists(), "passlog -0.log must be cleaned up on drop");
+        assert!(!mbtree_file.exists(), "passlog -0.log.mbtree must be cleaned up on drop");
+
         let _ = fs::remove_dir_all(&dir);
     }
 

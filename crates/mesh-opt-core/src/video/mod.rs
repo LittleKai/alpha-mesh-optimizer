@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::Path;
 
-pub use detect::{detect_ffmpeg, FfmpegStatus, HwAccelStatus};
+pub use detect::{detect_ffmpeg, AmfQvbrPolarity, FfmpegStatus, HwAccelStatus, HwEncoderProfile};
 pub use presets::{
     compute_scaled_dimensions, plan_target_size_video, scale_filter_no_upscale, TargetSizePlan,
     VideoCodec, VideoJobConfig, ALPHA_VIDEO_STAMP,

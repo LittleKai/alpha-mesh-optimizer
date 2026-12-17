@@ -7,23 +7,22 @@ use crate::glb_writer::{encode_scene_glb_with_options, write_glb_atomic};
 use crate::ingest::load_stage_scene;
 use crate::meshopt_facade::{
     compute_indexed_aabb_extents, compute_surface_area, count_structural_components,
-    init_meshopt_once, optimize_cache_and_fetch, preserves_ref_bounds_and_area,
-    simplify_sloppy_with_guard_checked, simplify_with_attributes_checked,
-    simplify_with_options_checked, CompactOptimizedMesh, SIMPLIFY_ERROR_ABSOLUTE,
-    SIMPLIFY_LOCK_BORDER, SIMPLIFY_PERMISSIVE, SIMPLIFY_PRUNE,
+    init_meshopt_once, optimize_cache_and_fetch_ext, preserves_ref_bounds_and_area,
+    simplify_sloppy_with_guard_ext, simplify_with_options_ext, CompactOptimizedMesh,
+    SIMPLIFY_ERROR_ABSOLUTE, SIMPLIFY_LOCK_BORDER, SIMPLIFY_PERMISSIVE, SIMPLIFY_PRUNE,
 };
 use crate::texture::process_textures_with_format;
 use crate::types::{
     AlphaOptimizerStamp, AnalysisReport, CancelToken, ExportCompatMode, JobConfig,
-    MeshOptResultItem, OptError, OptimizationReport, ProgressEvent, StageMesh, StageScene,
-    WEB_IMPORT_MAX_TRIS, WEB_STAGE_MAX_BYTES, WEB_STAGE_MAX_MESHES, WEB_STAGE_MAX_RENDERED_TRIS,
-    WEB_STAGE_MAX_TEX_VRAM_BYTES, WEB_STAGE_MAX_TRIS, WEB_STAGE_SMOOTH_RENDERED_TRIS,
-    WEB_STAGE_STAMPED_SAFE_TRIS, WEB_STAGE_STAMPED_TARGET_TRIS, WEB_STAGE_TARGET_RENDERED_TRIS,
-    WEB_STAGE_TARGET_TRIS,
+    MeshOptResultItem, OptError, OptimizationReport, ProgressEvent, StageMaterial, StageMesh,
+    StageScene, WEB_IMPORT_MAX_TRIS, WEB_STAGE_MAX_BYTES, WEB_STAGE_MAX_MESHES,
+    WEB_STAGE_MAX_RENDERED_TRIS, WEB_STAGE_MAX_TEX_VRAM_BYTES, WEB_STAGE_MAX_TRIS,
+    WEB_STAGE_SMOOTH_RENDERED_TRIS, WEB_STAGE_STAMPED_SAFE_TRIS, WEB_STAGE_STAMPED_TARGET_TRIS,
+    WEB_STAGE_TARGET_RENDERED_TRIS, WEB_STAGE_TARGET_TRIS,
 };
 use crate::weld::weld_mesh;
 use rayon::prelude::*;
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -243,7 +242,52 @@ fn capped_relative_error(pass_rel: f32, cap_m: f32, world_extent_m: f32) -> f32 
 fn material_has_texture(scene: &StageScene, material_index: Option<usize>) -> bool {
     material_index
         .and_then(|mi| scene.materials.get(mi))
-        .is_some_and(|m| m.base_color_texture.is_some())
+        .is_some_and(StageMaterial::has_any_texture)
+}
+
+/// Syncs `is_linear_data` flags on `scene.textures` from material slot semantics and prunes
+/// truly unreferenced orphan images across all 5 PBR slots before texture encoding & GLB packing.
+fn prune_orphan_textures_and_tag_linear_data(scene: &mut StageScene) {
+    if scene.textures.is_empty() {
+        return;
+    }
+    let tex_len = scene.textures.len();
+    let mut referenced: BTreeSet<usize> = BTreeSet::new();
+    for mat in &scene.materials {
+        for slot in mat.texture_slots().into_iter().flatten() {
+            if slot.image_index < tex_len {
+                referenced.insert(slot.image_index);
+            }
+        }
+        for slot in mat.linear_data_slots().into_iter().flatten() {
+            if let Some(tex) = scene.textures.get_mut(slot.image_index) {
+                tex.is_linear_data = true;
+            }
+        }
+    }
+    if referenced.len() == tex_len {
+        return;
+    }
+    let mut remap: HashMap<usize, usize> = HashMap::with_capacity(referenced.len());
+    let mut kept = Vec::with_capacity(referenced.len());
+    for old_idx in referenced {
+        if let Some(tex) = scene.textures.get(old_idx) {
+            remap.insert(old_idx, kept.len());
+            kept.push(tex.clone());
+        }
+    }
+    scene.textures = kept;
+    for mat in &mut scene.materials {
+        for slot_opt in mat.texture_slots_mut() {
+            if let Some(slot) = slot_opt {
+                if let Some(&new_idx) = remap.get(&slot.image_index) {
+                    slot.image_index = new_idx;
+                } else {
+                    *slot_opt = None;
+                }
+            }
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -270,10 +314,12 @@ fn try_simplify_with_half_retry(
             _ => true,
         }
     };
-    if let Some(sim) = simplify_with_options_checked(
+    if let Some(sim) = simplify_with_options_ext(
         &welded.positions,
         &welded.normals,
         &welded.uvs,
+        &welded.uvs_1,
+        &welded.tangents,
         &welded.indices,
         None,
         clamped_target * 3,
@@ -295,10 +341,12 @@ fn try_simplify_with_half_retry(
         .div_ceil(2)
         .max(floor_tris);
     if mid_tris < cur_tris && mid_tris > clamped_target {
-        if let Some(sim) = simplify_with_options_checked(
+        if let Some(sim) = simplify_with_options_ext(
             &welded.positions,
             &welded.normals,
             &welded.uvs,
+            &welded.uvs_1,
+            &welded.tangents,
             &welded.indices,
             None,
             mid_tris * 3,
@@ -432,6 +480,8 @@ fn run_local_qem_convergence_pass(
                             positions: sim.positions,
                             normals: sim.normals,
                             uvs: sim.uvs,
+                            uvs_1: sim.uvs_1,
+                            tangents: sim.tangents,
                             indices: sim.indices,
                             material_index: mesh.material_index,
                             has_skin_or_morph: mesh.has_skin_or_morph,
@@ -576,6 +626,8 @@ fn run_local_qem_convergence_pass(
                 positions: sim.positions,
                 normals: sim.normals,
                 uvs: sim.uvs,
+                uvs_1: sim.uvs_1,
+                tangents: sim.tangents,
                 indices: sim.indices,
                 material_index: mesh.material_index,
                 has_skin_or_morph: mesh.has_skin_or_morph,
@@ -706,10 +758,12 @@ fn run_bounded_local_sloppy_pass(
         let welded = weld_mesh(mesh, 1e-4)?;
 
         let mut adopted = None;
-        if let Some(sim) = simplify_sloppy_with_guard_checked(
+        if let Some(sim) = simplify_sloppy_with_guard_ext(
             &welded.positions,
             &welded.normals,
             &welded.uvs,
+            &welded.uvs_1,
+            &welded.tangents,
             &welded.indices,
             target_tris * 3,
             safe_err,
@@ -723,10 +777,12 @@ fn run_bounded_local_sloppy_pass(
         if adopted.is_none() {
             let mid_tris = cur_tris.saturating_add(target_tris).div_ceil(2).max(floor);
             if mid_tris < cur_tris && mid_tris > target_tris {
-                if let Some(sim) = simplify_sloppy_with_guard_checked(
+                if let Some(sim) = simplify_sloppy_with_guard_ext(
                     &welded.positions,
                     &welded.normals,
                     &welded.uvs,
+                    &welded.uvs_1,
+                    &welded.tangents,
                     &welded.indices,
                     mid_tris * 3,
                     safe_err,
@@ -750,6 +806,8 @@ fn run_bounded_local_sloppy_pass(
                 positions: sim.positions,
                 normals: sim.normals,
                 uvs: sim.uvs,
+                uvs_1: sim.uvs_1,
+                tangents: sim.tangents,
                 indices: sim.indices,
                 material_index: mesh.material_index,
                 has_skin_or_morph: mesh.has_skin_or_morph,
@@ -856,6 +914,8 @@ fn run_post_merge_absolute_qem_pass(
                 positions: sim.positions,
                 normals: sim.normals,
                 uvs: sim.uvs,
+                uvs_1: sim.uvs_1,
+                tangents: sim.tangents,
                 indices: sim.indices,
                 material_index: mesh.material_index,
                 has_skin_or_morph: mesh.has_skin_or_morph,
@@ -1049,7 +1109,7 @@ where
                 "target_not_smaller".to_string()
             };
 
-            let (final_pos, final_nrm, final_uv, final_idx) = if !is_locked {
+            let (final_pos, final_nrm, final_uv, final_uv1, final_tan, final_idx) = if !is_locked {
                 let floor = if config.fit_web_budget {
                     pre_floors[idx]
                 } else {
@@ -1076,7 +1136,7 @@ where
                         } else {
                             (0.70, 0.65)
                         };
-                        let protect_uv = mat.is_some_and(|m| m.base_color_texture.is_some());
+                        let protect_uv = mat.is_some_and(StageMaterial::has_any_texture);
                         try_simplify_with_half_retry(
                             &welded,
                             before_tris,
@@ -1089,15 +1149,19 @@ where
                             Some(pre_orig_refs[idx]),
                         )?
                     } else {
-                        simplify_with_attributes_checked(
+                        simplify_with_options_ext(
                             &welded.positions,
                             &welded.normals,
                             &welded.uvs,
+                            &welded.uvs_1,
+                            &welded.tangents,
                             &welded.indices,
                             None,
                             target_idx,
                             target_error,
+                            SIMPLIFY_LOCK_BORDER,
                             true,
+                            None,
                         )?
                     };
                     match sim_opt {
@@ -1106,31 +1170,44 @@ where
                             actual_error = sim.actual_error;
                             skipped = false;
                             reason = "simplified".to_string();
-                            (sim.positions, sim.normals, sim.uvs, sim.indices)
+                            (
+                                sim.positions,
+                                sim.normals,
+                                sim.uvs,
+                                sim.uvs_1,
+                                sim.tangents,
+                                sim.indices,
+                            )
                         }
                         None => {
                             reason = "no_reduction".to_string();
-                            optimize_cache_and_fetch(
+                            optimize_cache_and_fetch_ext(
                                 &welded.positions,
                                 &welded.normals,
                                 &welded.uvs,
+                                &welded.uvs_1,
+                                &welded.tangents,
                                 &welded.indices,
                             )?
                         }
                     }
                 } else {
-                    optimize_cache_and_fetch(
+                    optimize_cache_and_fetch_ext(
                         &welded.positions,
                         &welded.normals,
                         &welded.uvs,
+                        &welded.uvs_1,
+                        &welded.tangents,
                         &welded.indices,
                     )?
                 }
             } else {
-                optimize_cache_and_fetch(
+                optimize_cache_and_fetch_ext(
                     &welded.positions,
                     &welded.normals,
                     &welded.uvs,
+                    &welded.uvs_1,
+                    &welded.tangents,
                     &welded.indices,
                 )?
             };
@@ -1141,6 +1218,8 @@ where
                 positions: final_pos,
                 normals: final_nrm,
                 uvs: final_uv,
+                uvs_1: final_uv1,
+                tangents: final_tan,
                 indices: final_idx,
                 material_index: mesh.material_index,
                 has_skin_or_morph: mesh.has_skin_or_morph,
@@ -1571,6 +1650,8 @@ where
             }
         }
     }
+
+    prune_orphan_textures_and_tag_linear_data(&mut scene);
 
     let tex_total = scene.textures.len();
     on_progress(ProgressEvent {
@@ -2142,6 +2223,8 @@ mod tests {
                 positions: vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
                 normals: vec![[0.0, 0.0, 1.0]; 3],
                 uvs: vec![[0.0, 0.0]; 3],
+                uvs_1: vec![],
+                tangents: vec![],
                 indices: vec![0, 1, 2],
                 material_index: Some(0),
                 has_skin_or_morph: false,
@@ -2262,6 +2345,7 @@ f 9 11 12
             indices,
             material_index: Some(0),
             has_skin_or_morph: false,
+            ..Default::default()
         }
     }
 
@@ -2287,13 +2371,14 @@ f 9 11 12
                     width: 2048,
                     height: 2048,
                     content_hash: hash,
+                    is_linear_data: false,
                 }
             })
             .collect();
         let materials: Vec<StageMaterial> = (0..7)
             .map(|i| StageMaterial {
                 name: format!("mat_{i}"),
-                base_color_texture: Some(i),
+                base_color_texture: Some(crate::types::TextureSlotInfo::new(i)),
                 ..Default::default()
             })
             .collect();
@@ -2410,6 +2495,7 @@ f 9 11 12
             indices,
             material_index: Some(0),
             has_skin_or_morph: false,
+            ..Default::default()
         }
     }
 
@@ -2581,6 +2667,7 @@ f 9 11 12
             indices,
             material_index: Some(mat_idx),
             has_skin_or_morph: false,
+            ..Default::default()
         }
     }
 
@@ -2620,6 +2707,7 @@ f 9 11 12
             indices,
             material_index: Some(mat_idx),
             has_skin_or_morph: false,
+            ..Default::default()
         }
     }
 
@@ -2867,6 +2955,7 @@ f 9 11 12
             indices,
             material_index: Some(0),
             has_skin_or_morph: false,
+            ..Default::default()
         };
         assert_eq!(prop.tri_count(), 512);
 
@@ -2970,6 +3059,7 @@ f 9 11 12
                 indices,
                 material_index: None,
                 has_skin_or_morph: false,
+                ..Default::default()
             }
         };
         let make_scale = |s: f32| [
@@ -3154,6 +3244,7 @@ f 9 11 12
             indices: fi,
             material_index: Some(0),
             has_skin_or_morph: false,
+            ..Default::default()
         };
 
         // Tiny sub-2cm plastic floor foot-caps (4 caps x 32 tris = 128 tris, area ~0.006 m² < 0.025 m²)
@@ -3170,6 +3261,7 @@ f 9 11 12
             indices: ci,
             material_index: Some(1),
             has_skin_or_morph: false,
+            ..Default::default()
         };
 
         // 2,400 Tiffany chairs -> 3,993,600 expanded tris (floor alone = 2,400 * 96 = 230,400 + overhead)
@@ -3391,6 +3483,7 @@ f 9 11 12
                 indices,
                 material_index: None,
                 has_skin_or_morph: false,
+                ..Default::default()
             }
         };
         let cap48 = make_subdivided_cube(0, "TinyCap", 0.0075);
@@ -3569,6 +3662,7 @@ f 9 11 12
             height: 2048,
             raw_bytes: png_bytes.clone(),
             content_hash: fnv1a_64(&png_bytes),
+            is_linear_data: false,
         };
 
         let scene = StageScene {
@@ -3584,7 +3678,7 @@ f 9 11 12
             meshes: vec![big],
             materials: vec![StageMaterial {
                 name: "BackdropMat".to_string(),
-                base_color_texture: Some(0),
+                base_color_texture: Some(crate::types::TextureSlotInfo::new(0)),
                 ..Default::default()
             }],
             textures: vec![tex],
@@ -3689,6 +3783,7 @@ f 9 11 12
                 indices,
                 material_index: Some(mat),
                 has_skin_or_morph: false,
+                ..Default::default()
             }
         };
 
@@ -3861,6 +3956,7 @@ f 9 11 12
                 indices: vec![0, 1, 2, 0, 2, 3],
                 material_index: Some(mat),
                 has_skin_or_morph: false,
+                ..Default::default()
             }
         };
 
@@ -3988,5 +4084,358 @@ f 9 11 12
             out_b.mesh_results.iter().map(|r| r.index).collect::<Vec<_>>(),
             vec![0, 1, 2]
         );
+    }
+
+    #[test]
+    fn full_pbr_roundtrip_preserves_slots_tangents_linear_maps_prunes_orphans_and_decodes_meshopt() {
+        use crate::meshopt_facade::decode_gltf_buffer;
+        use image::{ImageBuffer, ImageFormat, Rgba};
+        use serde_json::{json, Value};
+        use std::io::Cursor;
+
+        let make_png = |rgba_fn: &dyn Fn(u32, u32) -> [u8; 4]| -> Vec<u8> {
+            let img: ImageBuffer<Rgba<u8>, Vec<u8>> =
+                ImageBuffer::from_fn(16, 16, |x, y| Rgba(rgba_fn(x, y)));
+            let mut buf = Vec::new();
+            img.write_to(&mut Cursor::new(&mut buf), ImageFormat::Png)
+                .unwrap();
+            buf
+        };
+
+        // 0: baseColor (sRGB), 1: normal (linear), 2: packed ORM (linear), 3: emissive (sRGB), 4: ORPHAN
+        let img_base = make_png(&|x, y| [(x * 15) as u8, (y * 15) as u8, 200, 255]);
+        let img_normal = make_png(&|x, _y| [128u8.saturating_add((x * 4) as u8), 120, 245, 255]);
+        let img_orm = make_png(&|x, y| [180, (80 + x * 6) as u8, (40 + y * 8) as u8, 255]);
+        let img_emissive = make_png(&|x, _| [220, (x * 12) as u8, 30, 255]);
+        let img_orphan = make_png(&|_, _| [10, 20, 30, 255]);
+
+        // 12x12 curved grid (288 tris) with POSITION, NORMAL, TEXCOORD_0, TEXCOORD_1, TANGENT (mixed +-1 w)
+        let segs = 12usize;
+        let v_side = segs + 1;
+        let v_count = v_side * v_side;
+        let mut pos_bytes = Vec::with_capacity(v_count * 12);
+        let mut nrm_bytes = Vec::with_capacity(v_count * 12);
+        let mut uv0_bytes = Vec::with_capacity(v_count * 8);
+        let mut uv1_bytes = Vec::with_capacity(v_count * 8);
+        let mut tan_bytes = Vec::with_capacity(v_count * 16);
+        for iy in 0..=segs {
+            for ix in 0..=segs {
+                let u = ix as f32 / segs as f32;
+                let v = iy as f32 / segs as f32;
+                let x = u * 4.0;
+                let y = v * 4.0;
+                let z = (u * std::f32::consts::PI).sin() * 0.4;
+                for f in [x, y, z] {
+                    pos_bytes.extend_from_slice(&f.to_le_bytes());
+                }
+                for f in [0.0f32, 0.0, 1.0] {
+                    nrm_bytes.extend_from_slice(&f.to_le_bytes());
+                }
+                for f in [u, v] {
+                    uv0_bytes.extend_from_slice(&f.to_le_bytes());
+                }
+                for f in [u * 0.5 + 0.25, v * 0.5 + 0.25] {
+                    uv1_bytes.extend_from_slice(&f.to_le_bytes());
+                }
+                let w = if ix < segs / 2 { 1.0f32 } else { -1.0f32 };
+                for f in [1.0f32, 0.0, 0.0, w] {
+                    tan_bytes.extend_from_slice(&f.to_le_bytes());
+                }
+            }
+        }
+        let mut idx_bytes = Vec::new();
+        for iy in 0..segs as u16 {
+            for ix in 0..segs as u16 {
+                let a = iy * v_side as u16 + ix;
+                let b = a + 1;
+                let c = a + v_side as u16;
+                let d = c + 1;
+                for i in [a, b, d, a, d, c] {
+                    idx_bytes.extend_from_slice(&i.to_le_bytes());
+                }
+            }
+        }
+
+        let mut bin = Vec::new();
+        let mut bvs = Vec::new();
+        let mut push_bv = |bytes: &[u8]| -> usize {
+            while !bin.len().is_multiple_of(4) {
+                bin.push(0);
+            }
+            let off = bin.len();
+            bin.extend_from_slice(bytes);
+            let idx = bvs.len();
+            bvs.push(json!({ "buffer": 0, "byteOffset": off, "byteLength": bytes.len() }));
+            idx
+        };
+
+        let bv_pos = push_bv(&pos_bytes);
+        let bv_nrm = push_bv(&nrm_bytes);
+        let bv_uv0 = push_bv(&uv0_bytes);
+        let bv_uv1 = push_bv(&uv1_bytes);
+        let bv_tan = push_bv(&tan_bytes);
+        let bv_idx = push_bv(&idx_bytes);
+        let bv_img0 = push_bv(&img_base);
+        let bv_img1 = push_bv(&img_normal);
+        let bv_img2 = push_bv(&img_orm);
+        let bv_img3 = push_bv(&img_emissive);
+        let bv_img4 = push_bv(&img_orphan);
+
+        let gltf_json = json!({
+            "asset": { "version": "2.0" },
+            "extensionsUsed": ["KHR_texture_transform"],
+            "scene": 0,
+            "scenes": [{ "nodes": [0] }],
+            "nodes": [{ "name": "PbrPanel", "mesh": 0 }],
+            "meshes": [{
+                "name": "PbrPanel",
+                "primitives": [{
+                    "attributes": {
+                        "POSITION": 0,
+                        "NORMAL": 1,
+                        "TEXCOORD_0": 2,
+                        "TEXCOORD_1": 3,
+                        "TANGENT": 4
+                    },
+                    "indices": 5,
+                    "material": 0
+                }]
+            }],
+            "samplers": [
+                { "magFilter": 9728, "minFilter": 9987, "wrapS": 33071, "wrapT": 33648 }
+            ],
+            "images": [
+                { "bufferView": bv_img0, "mimeType": "image/png" },
+                { "bufferView": bv_img1, "mimeType": "image/png" },
+                { "bufferView": bv_img2, "mimeType": "image/png" },
+                { "bufferView": bv_img3, "mimeType": "image/png" },
+                { "bufferView": bv_img4, "mimeType": "image/png" }
+            ],
+            "textures": [
+                { "source": 0, "sampler": 0 },
+                { "source": 1 },
+                { "source": 2 },
+                { "source": 3 },
+                { "source": 4 }
+            ],
+            "materials": [{
+                "name": "BarrelStovePBR",
+                "pbrMetallicRoughness": {
+                    "baseColorFactor": [0.9, 0.85, 0.8, 1.0],
+                    "metallicFactor": 1.0,
+                    "roughnessFactor": 1.0,
+                    "baseColorTexture": {
+                        "index": 0,
+                        "texCoord": 0,
+                        "extensions": {
+                            "KHR_texture_transform": {
+                                "offset": [0.25, 0.5],
+                                "rotation": 0.5,
+                                "scale": [2.0, 3.0],
+                                "texCoord": 0
+                            }
+                        }
+                    },
+                    "metallicRoughnessTexture": { "index": 2, "texCoord": 0 }
+                },
+                "normalTexture": { "index": 1, "texCoord": 1, "scale": 0.65 },
+                "occlusionTexture": { "index": 2, "texCoord": 1, "strength": 0.75 },
+                "emissiveTexture": { "index": 3, "texCoord": 0 },
+                "emissiveFactor": [0.8, 0.4, 0.1]
+            }],
+            "accessors": [
+                { "bufferView": bv_pos, "componentType": 5126, "count": v_count, "type": "VEC3", "min": [0.0, 0.0, 0.0], "max": [4.0, 4.0, 0.4] },
+                { "bufferView": bv_nrm, "componentType": 5126, "count": v_count, "type": "VEC3" },
+                { "bufferView": bv_uv0, "componentType": 5126, "count": v_count, "type": "VEC2" },
+                { "bufferView": bv_uv1, "componentType": 5126, "count": v_count, "type": "VEC2" },
+                { "bufferView": bv_tan, "componentType": 5126, "count": v_count, "type": "VEC4" },
+                { "bufferView": bv_idx, "componentType": 5123, "count": segs * segs * 6, "type": "SCALAR" }
+            ],
+            "bufferViews": bvs,
+            "buffers": [{ "byteLength": bin.len() }]
+        });
+
+        let mut json_bytes = serde_json::to_vec(&gltf_json).unwrap();
+        while !json_bytes.len().is_multiple_of(4) {
+            json_bytes.push(b' ');
+        }
+        while !bin.len().is_multiple_of(4) {
+            bin.push(0);
+        }
+        let total_len = 12 + 8 + json_bytes.len() + 8 + bin.len();
+        let mut glb_in = Vec::with_capacity(total_len);
+        glb_in.extend_from_slice(&0x4654_6C67u32.to_le_bytes());
+        glb_in.extend_from_slice(&2u32.to_le_bytes());
+        glb_in.extend_from_slice(&(total_len as u32).to_le_bytes());
+        glb_in.extend_from_slice(&(json_bytes.len() as u32).to_le_bytes());
+        glb_in.extend_from_slice(&0x4E4F_534Au32.to_le_bytes());
+        glb_in.extend_from_slice(&json_bytes);
+        glb_in.extend_from_slice(&(bin.len() as u32).to_le_bytes());
+        glb_in.extend_from_slice(&0x004E_4942u32.to_le_bytes());
+        glb_in.extend_from_slice(&bin);
+
+        let dir = std::env::temp_dir().join(format!(
+            "mesh_opt_full_pbr_roundtrip_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let in_path = dir.join("pbr_in.glb");
+        let out_meshopt = dir.join("pbr_out_meshopt.glb");
+        let out_universal = dir.join("pbr_out_universal.glb");
+        fs::write(&in_path, &glb_in).unwrap();
+
+        let cfg_meshopt = JobConfig {
+            ratio: 0.6,
+            target_error: 0.03,
+            max_tex_size: 2048,
+            webp_quality: 0.80,
+            export_compat: ExportCompatMode::Meshopt,
+            ..Default::default()
+        };
+        let rep_mo =
+            optimize_file(&in_path, &out_meshopt, &cfg_meshopt, &CancelToken::new(), |_| {})
+                .unwrap();
+        assert!(rep_mo.used_meshopt);
+        assert_eq!(rep_mo.texture_count, 4, "Orphan image must be pruned");
+
+        let mo_bytes = fs::read(&out_meshopt).unwrap();
+        let j_len = u32::from_le_bytes(mo_bytes[12..16].try_into().unwrap()) as usize;
+        let mo_json: Value = serde_json::from_slice(&mo_bytes[20..20 + j_len]).unwrap();
+        let bin_hdr = 20 + j_len;
+        let b_len = u32::from_le_bytes(mo_bytes[bin_hdr..bin_hdr + 4].try_into().unwrap()) as usize;
+        let mo_bin = &mo_bytes[bin_hdr + 8..bin_hdr + 8 + b_len];
+
+        assert_eq!(mo_json["images"].as_array().unwrap().len(), 4, "0 orphan images");
+        let ext_used: Vec<&str> = mo_json["extensionsUsed"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert!(ext_used.contains(&"EXT_meshopt_compression"));
+        assert!(ext_used.contains(&"EXT_texture_webp"));
+        assert!(ext_used.contains(&"KHR_texture_transform"));
+
+        let mat0 = &mo_json["materials"][0];
+        let pbr0 = &mat0["pbrMetallicRoughness"];
+        assert!(pbr0["baseColorTexture"]["extensions"]["KHR_texture_transform"].is_object());
+        assert_eq!(
+            pbr0["baseColorTexture"]["extensions"]["KHR_texture_transform"]["scale"],
+            json!([2.0, 3.0])
+        );
+        assert_eq!(mat0["normalTexture"]["texCoord"], json!(1));
+        assert!((mat0["normalTexture"]["scale"].as_f64().unwrap() - 0.65).abs() < 1e-4);
+        assert_eq!(mat0["occlusionTexture"]["texCoord"], json!(1));
+        assert!((mat0["occlusionTexture"]["strength"].as_f64().unwrap() - 0.75).abs() < 1e-4);
+        assert!(pbr0["metallicRoughnessTexture"].is_object());
+        assert!(mat0["emissiveTexture"].is_object());
+        assert!((mat0["emissiveFactor"][0].as_f64().unwrap() - 0.8).abs() < 1e-4);
+        assert_eq!(mo_json["samplers"].as_array().unwrap().len(), 1);
+        assert_eq!(mo_json["samplers"][0]["magFilter"], json!(9728));
+        assert_eq!(mo_json["samplers"][0]["wrapS"], json!(33071));
+
+        // Verify packed ORM shares the same underlying image between metallicRoughness & occlusion
+        let mr_tex = pbr0["metallicRoughnessTexture"]["index"].as_u64().unwrap() as usize;
+        let occ_tex = mat0["occlusionTexture"]["index"].as_u64().unwrap() as usize;
+        assert_eq!(
+            mo_json["textures"][mr_tex]["extensions"]["EXT_texture_webp"]["source"],
+            mo_json["textures"][occ_tex]["extensions"]["EXT_texture_webp"]["source"]
+        );
+
+        // Verify linear data maps (normal & ORM) decoded from WebP are bit-exact lossless
+        let extract_img_bytes = |tex_idx: usize| -> Vec<u8> {
+            let img_idx = mo_json["textures"][tex_idx]["extensions"]["EXT_texture_webp"]["source"]
+                .as_u64()
+                .unwrap() as usize;
+            let bv_idx = mo_json["images"][img_idx]["bufferView"].as_u64().unwrap() as usize;
+            let off = mo_json["bufferViews"][bv_idx]["byteOffset"].as_u64().unwrap() as usize;
+            let len = mo_json["bufferViews"][bv_idx]["byteLength"].as_u64().unwrap() as usize;
+            mo_bin[off..off + len].to_vec()
+        };
+        let nrm_tex_idx = mat0["normalTexture"]["index"].as_u64().unwrap() as usize;
+        let decoded_nrm = image::load_from_memory(&extract_img_bytes(nrm_tex_idx))
+            .unwrap()
+            .to_rgba8();
+        let expected_nrm = image::load_from_memory(&img_normal).unwrap().to_rgba8();
+        assert_eq!(decoded_nrm, expected_nrm, "Normal map must stay bit-exact lossless in WebP");
+        let decoded_orm = image::load_from_memory(&extract_img_bytes(mr_tex))
+            .unwrap()
+            .to_rgba8();
+        let expected_orm = image::load_from_memory(&img_orm).unwrap().to_rgba8();
+        assert_eq!(decoded_orm, expected_orm, "ORM map must stay bit-exact lossless in WebP");
+
+        // Verify TANGENT & TEXCOORD_1 presence + Meshopt decode integrity
+        let prim_attrs = &mo_json["meshes"][0]["primitives"][0]["attributes"];
+        let tan_acc_idx = prim_attrs["TANGENT"].as_u64().unwrap() as usize;
+        assert!(prim_attrs.get("TEXCOORD_1").is_some());
+        let tan_bv_idx = mo_json["accessors"][tan_acc_idx]["bufferView"].as_u64().unwrap() as usize;
+        let tan_ext = &mo_json["bufferViews"][tan_bv_idx]["extensions"]["EXT_meshopt_compression"];
+        let tan_count = tan_ext["count"].as_u64().unwrap() as usize;
+        let tan_off = tan_ext["byteOffset"].as_u64().unwrap() as usize;
+        let tan_len = tan_ext["byteLength"].as_u64().unwrap() as usize;
+        let dec_tan = decode_gltf_buffer(
+            &mo_bin[tan_off..tan_off + tan_len],
+            tan_count,
+            16,
+            "ATTRIBUTES",
+            "NONE",
+            1024 * 1024,
+        )
+        .unwrap();
+        for chunk in dec_tan.as_chunks::<16>().0 {
+            let tx = f32::from_le_bytes(chunk[0..4].try_into().unwrap());
+            let ty = f32::from_le_bytes(chunk[4..8].try_into().unwrap());
+            let tz = f32::from_le_bytes(chunk[8..12].try_into().unwrap());
+            let tw = f32::from_le_bytes(chunk[12..16].try_into().unwrap());
+            let len = (tx * tx + ty * ty + tz * tz).sqrt();
+            assert!((len - 1.0).abs() < 1e-4, "Tangent XYZ must stay unit-length");
+            assert!((tw.abs() - 1.0).abs() < 1e-6, "Tangent W handedness must be +-1");
+        }
+
+        // Re-ingest Meshopt GLB and verify full round-trip semantics
+        let reloaded = load_stage_scene(&out_meshopt, 64 * 1024 * 1024, &CancelToken::new()).unwrap();
+        assert_eq!(reloaded.textures.len(), 4);
+        assert_eq!(reloaded.meshes[0].tangents.len(), reloaded.meshes[0].positions.len());
+        assert_eq!(reloaded.meshes[0].uvs_1.len(), reloaded.meshes[0].positions.len());
+        let r_mat = &reloaded.materials[0];
+        assert!(r_mat.base_color_texture.as_ref().unwrap().transform.is_some());
+        assert!(r_mat.base_color_texture.as_ref().unwrap().sampler.is_some());
+        assert_eq!(r_mat.normal_texture.as_ref().unwrap().tex_coord, 1);
+        assert!((r_mat.normal_scale - 0.65).abs() < 1e-4);
+        assert!(r_mat.metallic_roughness_texture.is_some());
+        assert_eq!(r_mat.occlusion_texture.as_ref().unwrap().tex_coord, 1);
+        assert!((r_mat.occlusion_strength - 0.75).abs() < 1e-4);
+        assert!(r_mat.emissive_texture.is_some());
+
+        // Also verify Universal mode encodes linear data maps as PNG (never JPEG) and prunes orphan
+        let cfg_uni = JobConfig {
+            ratio: 0.6,
+            target_error: 0.03,
+            max_tex_size: 2048,
+            export_compat: ExportCompatMode::Universal,
+            ..Default::default()
+        };
+        let rep_uni =
+            optimize_file(&in_path, &out_universal, &cfg_uni, &CancelToken::new(), |_| {})
+                .unwrap();
+        assert!(!rep_uni.used_meshopt);
+        assert_eq!(rep_uni.texture_count, 4);
+        let uni_bytes = fs::read(&out_universal).unwrap();
+        let uj_len = u32::from_le_bytes(uni_bytes[12..16].try_into().unwrap()) as usize;
+        let uni_json: Value = serde_json::from_slice(&uni_bytes[20..20 + uj_len]).unwrap();
+        assert_eq!(uni_json["images"].as_array().unwrap().len(), 4);
+        let u_nrm_tex = uni_json["materials"][0]["normalTexture"]["index"].as_u64().unwrap() as usize;
+        let u_nrm_img = uni_json["textures"][u_nrm_tex]["source"].as_u64().unwrap() as usize;
+        assert_eq!(uni_json["images"][u_nrm_img]["mimeType"], json!("image/png"));
+        let u_mr_tex = uni_json["materials"][0]["pbrMetallicRoughness"]["metallicRoughnessTexture"]["index"]
+            .as_u64()
+            .unwrap() as usize;
+        let u_mr_img = uni_json["textures"][u_mr_tex]["source"].as_u64().unwrap() as usize;
+        assert_eq!(uni_json["images"][u_mr_img]["mimeType"], json!("image/png"));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

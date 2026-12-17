@@ -6,6 +6,7 @@
 
 use crate::types::{CancelToken, OptError};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::OnceLock;
@@ -26,12 +27,38 @@ pub(crate) fn configure_background_command(cmd: &mut Command) -> &mut Command {
     cmd
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AmfQvbrPolarity {
+    #[default]
+    Unknown,
+    /// Higher `-qvbr_quality_level` produces larger bitrate (inverted relative to x264 CRF).
+    HigherIsLarger,
+    /// Lower `-qvbr_quality_level` produces larger bitrate (same direction as x264 CRF).
+    LowerIsLarger,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HwEncoderProfile {
+    #[default]
+    Baseline,
+    /// Vendor enhanced flags verified via multi-frame 640x360 testsrc2 probe.
+    Enhanced,
+    /// AMF enhanced QVBR+VBAQ+preanalysis without B-frames (RDNA 2 / VCN 3.0 fallback).
+    EnhancedNoBframes,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct HwAccelStatus {
     pub available: bool,
     pub encoders: Vec<String>,
     pub vendor: Option<String>,
+    #[serde(default)]
+    pub encoder_profiles: BTreeMap<String, HwEncoderProfile>,
+    #[serde(default)]
+    pub amf_qvbr_polarity: AmfQvbrPolarity,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -369,7 +396,7 @@ fn list_encoders(ffmpeg_path: &Path) -> Vec<String> {
     names
 }
 
-fn hw_verify_args(encoder: &str) -> Vec<&str> {
+fn hw_verify_args_for_profile(encoder: &str, profile: HwEncoderProfile) -> Vec<&str> {
     let mut args = vec!["-hide_banner", "-v", "error", "-nostdin"];
     if encoder.ends_with("vaapi") {
         args.extend([
@@ -380,42 +407,262 @@ fn hw_verify_args(encoder: &str) -> Vec<&str> {
             "-f",
             "lavfi",
             "-i",
-            "color=c=black:s=256x144:d=0.04",
+            "testsrc2=s=640x360:r=24:d=0.35",
             "-vf",
             "format=nv12,hwupload=extra_hw_frames=8",
         ]);
     } else {
-        args.extend(["-f", "lavfi", "-i", "color=c=black:s=256x144:d=0.04"]);
+        args.extend(["-f", "lavfi", "-i", "testsrc2=s=640x360:r=24:d=0.35"]);
     }
     args.extend(["-c:v", encoder]);
-    if encoder == "h264_mf" {
-        // Require a real hardware Media Foundation MFT; without `-hw_encoding 1`,
-        // Windows silently falls back to the software Constrained Baseline MFT.
-        args.extend(["-hw_encoding", "1"]);
+    match (encoder, profile) {
+        ("h264_amf", HwEncoderProfile::Enhanced) => args.extend([
+            "-quality",
+            "quality",
+            "-rc",
+            "qvbr",
+            "-qvbr_quality_level",
+            "24",
+            "-vbaq",
+            "1",
+            "-preanalysis",
+            "1",
+            "-bf",
+            "3",
+            "-pix_fmt",
+            "yuv420p",
+        ]),
+        ("h264_amf", HwEncoderProfile::EnhancedNoBframes) => args.extend([
+            "-quality",
+            "quality",
+            "-rc",
+            "qvbr",
+            "-qvbr_quality_level",
+            "24",
+            "-vbaq",
+            "1",
+            "-preanalysis",
+            "1",
+            "-pix_fmt",
+            "yuv420p",
+        ]),
+        ("h264_amf", HwEncoderProfile::Baseline) => args.extend([
+            "-quality",
+            "balanced",
+            "-rc",
+            "vbr_peak",
+            "-b:v",
+            "1500k",
+            "-maxrate",
+            "2250k",
+            "-bufsize",
+            "3000k",
+            "-pix_fmt",
+            "yuv420p",
+        ]),
+        ("h264_nvenc", HwEncoderProfile::Enhanced) => args.extend([
+            "-preset",
+            "p5",
+            "-tune",
+            "hq",
+            "-rc",
+            "vbr",
+            "-cq",
+            "24",
+            "-b:v",
+            "0",
+            "-spatial-aq",
+            "1",
+            "-temporal-aq",
+            "1",
+            "-rc-lookahead",
+            "32",
+            "-aq-strength",
+            "8",
+            "-bf",
+            "4",
+            "-b_ref_mode",
+            "middle",
+            "-pix_fmt",
+            "yuv420p",
+        ]),
+        ("h264_nvenc", _) => args.extend([
+            "-preset",
+            "p5",
+            "-rc",
+            "vbr",
+            "-cq",
+            "24",
+            "-b:v",
+            "0",
+            "-spatial-aq",
+            "1",
+            "-pix_fmt",
+            "yuv420p",
+        ]),
+        ("h264_qsv", HwEncoderProfile::Enhanced) => args.extend([
+            "-preset",
+            "medium",
+            "-global_quality",
+            "24",
+            "-look_ahead",
+            "1",
+            "-extbrc",
+            "1",
+            "-pix_fmt",
+            "yuv420p",
+        ]),
+        ("h264_qsv", _) => args.extend([
+            "-preset",
+            "medium",
+            "-global_quality",
+            "24",
+            "-pix_fmt",
+            "yuv420p",
+        ]),
+        ("h264_videotoolbox", HwEncoderProfile::Enhanced) => args.extend([
+            "-profile:v",
+            "high",
+            "-q:v",
+            "68",
+            "-allow_sw",
+            "0",
+            "-g",
+            "48",
+            "-bf",
+            "3",
+            "-pix_fmt",
+            "yuv420p",
+        ]),
+        ("h264_videotoolbox", _) => args.extend(["-q:v", "68", "-g", "48", "-pix_fmt", "yuv420p"]),
+        ("h264_vaapi", HwEncoderProfile::Enhanced) => args.extend(["-qp", "24", "-bf", "3", "-g", "48"]),
+        ("h264_vaapi", _) => args.extend(["-qp", "24", "-g", "48"]),
+        ("h264_mf", _) => {
+            // Require a real hardware Media Foundation MFT; without `-hw_encoding 1`,
+            // Windows silently falls back to the software Constrained Baseline MFT.
+            args.extend(["-hw_encoding", "1", "-pix_fmt", "yuv420p"]);
+        }
+        _ => {}
     }
-    args.extend(["-frames:v", "1", "-f", "null", "-"]);
+    args.extend(["-frames:v", "8", "-f", "null", "-"]);
     args
 }
 
-fn verify_hw_encoder(ffmpeg_path: &Path, encoder: &str) -> bool {
+pub(crate) fn classify_amf_qvbr_polarity(bytes_q18: usize, bytes_q38: usize) -> AmfQvbrPolarity {
+    if bytes_q18 == 0 || bytes_q38 == 0 {
+        return AmfQvbrPolarity::Unknown;
+    }
+    if bytes_q38.saturating_mul(100) >= bytes_q18.saturating_mul(115) {
+        AmfQvbrPolarity::HigherIsLarger
+    } else if bytes_q18.saturating_mul(100) >= bytes_q38.saturating_mul(115) {
+        AmfQvbrPolarity::LowerIsLarger
+    } else {
+        AmfQvbrPolarity::Unknown
+    }
+}
+
+fn measure_amf_qvbr_bytes(ffmpeg_path: &Path, profile: HwEncoderProfile, q: &str) -> Option<usize> {
+    let mut args = vec![
+        "-hide_banner",
+        "-v",
+        "error",
+        "-nostdin",
+        "-f",
+        "lavfi",
+        "-i",
+        "testsrc2=s=640x360:r=24:d=0.6",
+        "-c:v",
+        "h264_amf",
+        "-quality",
+        "quality",
+        "-rc",
+        "qvbr",
+        "-qvbr_quality_level",
+        q,
+        "-vbaq",
+        "1",
+        "-preanalysis",
+        "1",
+    ];
+    if profile == HwEncoderProfile::Enhanced {
+        args.extend(["-bf", "3"]);
+    }
+    args.extend(["-pix_fmt", "yuv420p", "-frames:v", "14", "-f", "h264", "pipe:1"]);
+
     let mut cmd = Command::new(ffmpeg_path);
-    cmd.args(hw_verify_args(encoder));
-    run_with_timeout(&mut cmd, Duration::from_secs(10))
-        .is_some_and(|output| output.status.success())
+    cmd.args(args);
+    let out = run_with_timeout(&mut cmd, Duration::from_secs(6))?;
+    if out.status.success() && !out.stdout.is_empty() {
+        Some(out.stdout.len())
+    } else {
+        None
+    }
+}
+
+fn probe_amf_qvbr_polarity(ffmpeg_path: &Path, profile: HwEncoderProfile) -> AmfQvbrPolarity {
+    let Some(b18) = measure_amf_qvbr_bytes(ffmpeg_path, profile, "18") else {
+        return AmfQvbrPolarity::Unknown;
+    };
+    let Some(b38) = measure_amf_qvbr_bytes(ffmpeg_path, profile, "38") else {
+        return AmfQvbrPolarity::Unknown;
+    };
+    classify_amf_qvbr_polarity(b18, b38)
+}
+
+fn candidate_profiles_for(encoder: &str) -> &'static [HwEncoderProfile] {
+    match encoder {
+        "h264_amf" => &[
+            HwEncoderProfile::Enhanced,
+            HwEncoderProfile::EnhancedNoBframes,
+            HwEncoderProfile::Baseline,
+        ],
+        "h264_nvenc" | "h264_qsv" | "h264_videotoolbox" | "h264_vaapi" => {
+            &[HwEncoderProfile::Enhanced, HwEncoderProfile::Baseline]
+        }
+        _ => &[HwEncoderProfile::Baseline],
+    }
+}
+
+fn verify_hw_encoder_profile(ffmpeg_path: &Path, encoder: &str) -> Option<HwEncoderProfile> {
+    for &profile in candidate_profiles_for(encoder) {
+        let mut cmd = Command::new(ffmpeg_path);
+        cmd.args(hw_verify_args_for_profile(encoder, profile));
+        if run_with_timeout(&mut cmd, Duration::from_secs(8))
+            .is_some_and(|output| output.status.success())
+        {
+            return Some(profile);
+        }
+    }
+    None
 }
 
 fn detect_hw_accel(ffmpeg_path: &Path, listed: &[String]) -> HwAccelStatus {
     let mut encoders = Vec::new();
     let mut vendor = None;
+    let mut encoder_profiles = BTreeMap::new();
+    let mut amf_qvbr_polarity = AmfQvbrPolarity::Unknown;
 
     for &candidate in HW_H264_CANDIDATES {
         if !encoder_supported_on_platform(candidate) || !listed.iter().any(|e| e == candidate) {
             continue;
         }
-        if verify_hw_encoder(ffmpeg_path, candidate) {
+        if let Some(mut profile) = verify_hw_encoder_profile(ffmpeg_path, candidate) {
+            if candidate == "h264_amf"
+                && matches!(
+                    profile,
+                    HwEncoderProfile::Enhanced | HwEncoderProfile::EnhancedNoBframes
+                )
+            {
+                amf_qvbr_polarity = probe_amf_qvbr_polarity(ffmpeg_path, profile);
+                if amf_qvbr_polarity == AmfQvbrPolarity::Unknown {
+                    // Polarity ambiguous/non-monotonic on this driver -> lock AMF to monotonic vbr_peak.
+                    profile = HwEncoderProfile::Baseline;
+                }
+            }
             if vendor.is_none() {
                 vendor = vendor_of(candidate).map(String::from);
             }
+            encoder_profiles.insert(candidate.to_string(), profile);
             encoders.push(candidate.to_string());
         }
     }
@@ -427,6 +674,8 @@ fn detect_hw_accel(ffmpeg_path: &Path, listed: &[String]) -> HwAccelStatus {
             available: true,
             encoders,
             vendor,
+            encoder_profiles,
+            amf_qvbr_polarity,
         }
     }
 }
@@ -635,17 +884,35 @@ mod tests {
 
     #[test]
     fn bug_8_h264_mf_verify_requires_hw_encoding() {
-        let mf_args = hw_verify_args("h264_mf");
+        let mf_args = hw_verify_args_for_profile("h264_mf", HwEncoderProfile::Baseline);
         assert!(
             mf_args.windows(2).any(|w| w == ["-hw_encoding", "1"]),
             "h264_mf probe must enforce -hw_encoding 1 so software MFT never masquerades as GPU HW"
         );
         assert!(
-            mf_args.iter().any(|a| a.contains("s=256x144")),
-            "HW probe must use >=256x144 so GPU encoders like h264_amf do not fail minimum-frame init"
+            mf_args.iter().any(|a| a.contains("testsrc2=s=640x360")),
+            "HW probe must use 640x360 multi-frame testsrc2 so AMF/NVENC/QSV validate real flags"
         );
-        let nv_args = hw_verify_args("h264_nvenc");
+        let nv_args = hw_verify_args_for_profile("h264_nvenc", HwEncoderProfile::Enhanced);
         assert!(!nv_args.contains(&"-hw_encoding"));
-        assert!(nv_args.iter().any(|a| a.contains("s=256x144")));
+        assert!(!nv_args.contains(&"-lookahead_level"), "RTX 5090 ENOSYS trap");
+        assert!(nv_args.iter().any(|a| a.contains("testsrc2=s=640x360")));
+    }
+
+    #[test]
+    fn bug_9_amf_polarity_classifier_handles_both_directions_and_ambiguous() {
+        assert_eq!(
+            classify_amf_qvbr_polarity(640_000, 1_732_000),
+            AmfQvbrPolarity::HigherIsLarger
+        );
+        assert_eq!(
+            classify_amf_qvbr_polarity(1_732_000, 640_000),
+            AmfQvbrPolarity::LowerIsLarger
+        );
+        assert_eq!(
+            classify_amf_qvbr_polarity(1_000_000, 1_050_000),
+            AmfQvbrPolarity::Unknown
+        );
+        assert_eq!(classify_amf_qvbr_polarity(0, 500_000), AmfQvbrPolarity::Unknown);
     }
 }
