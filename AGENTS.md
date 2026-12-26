@@ -24,6 +24,7 @@ Text files are UTF-8 without BOM. In PowerShell read them with `Get-Content -Enc
 | Task đụng tới | Đọc trước |
 |---|---|
 | `glb_reader`, `ufbx_reader`, `meshopt_facade`, `glb_writer`, phiên bản Tauri hoặc script PowerShell | `.claude/IMPORTANT_FIXED_BUGS.md` — **BẮT BUỘC**: đọc Bảng bẫy, rồi mục đánh số liên quan |
+| Thuật toán hoặc ngưỡng giảm lưới, đo chất lượng, gộp bản sao, đơn vị đo, cấu hình mặc định (`quality`, `world_error`, `instancing`, `weld`, `merge`, `analyze`, `types.rs::JobConfig::web_profile`, `bridge`) | `.claude/DESIGN_DECISIONS.md` mục ADR liên quan + `.claude/IMPORTANT_FIXED_BUGS.md` Bảng bẫy; nghiệm thu theo mục 11–12 của `.claude/SMOKE_TEST_CHECKLIST.md` |
 | Build release, cập nhật version, upload B2 CDN `mesh-optimizer-app/` | `.agents/skills/build-and-release/SKILL.md` |
 | Nghiệm thu bản build Windows / trước khi phát hành | `.claude/SMOKE_TEST_CHECKLIST.md` |
 | Vá nợ kỹ thuật / kiểm tra lỗ hổng đang mở (nếu file tồn tại) | thư mục `.claude/` tệp `OPEN_GAPS.md` |
@@ -55,6 +56,7 @@ Bắt buộc trước khi kết thúc task có đụng code Rust, TypeScript/CSS
 | Loại tri thức bền | Ghi vào | Viết thế nào |
 |---|---|---|
 | Lỗi im lặng, dễ tái phát | `.claude/IMPORTANT_FIXED_BUGS.md` | Triệu chứng → nguyên nhân → Do Not Repeat + một dòng trong Bảng bẫy |
+| Cơ chế + vì sao của thuật toán, ngưỡng, cấu hình mặc định | `.claude/DESIGN_DECISIONS.md` | Dưới ADR của tính năng đó; quyết định bị thay thì sửa tại chỗ, không để hai ADR nói ngược nhau |
 | Bước kiểm tra mới trước khi phát hành | `.claude/SMOKE_TEST_CHECKLIST.md` | Một dòng checkbox |
 | Lỗ hổng code/CLI chưa vá xong (khi phát sinh `≥1` mục) | thư mục `.claude/` tệp `OPEN_GAPS.md` | **Fix-Now vs Log-Gap:** rõ+cục bộ hỏng đầu ra/lặp pipeline hoặc sửa rẻ ≤1–2 file có test nhanh (kể cả task nội dung) ⇒ vá+test ngay, **CẤM** workaround tay+ghi gap; chỉ ghi `GAP-NNN` khi nêu **`Lý do chưa vá ngay`** (ngoài quyền/kiến trúc rộng/chưa rõ gốc); đóng bằng code+test mới chuyển archive |
 | Hàm dùng chung giữa GUI & CLI | `crates/mesh-opt-core/src/lib.rs` (submodule core) | Không nhân bản logic xử lý giữa `src-tauri/` và `crates/mesh-opt-cli/` |
@@ -92,8 +94,8 @@ Khi đã có rào chắn code + test `bug_<N>` khoá hoàn toàn một bẫy, r�
 | Tầng | Ở đâu | Vai trò |
 |---|---|---|
 | Điều hướng | `AGENTS.md` + `CLAUDE.md` shim | Định tuyến tài liệu, VERIFY & quy tắc cốt lõi |
-| Văn bản dùng chung | `.claude/*.md` | `PROJECT_SUMMARY.md`, `IMPORTANT_FIXED_BUGS.md`, `SMOKE_TEST_CHECKLIST.md` |
-| Lõi dùng chung | `crates/mesh-opt-core/` | Ingest (`ufbx`/`glb`), analyze, QEM simplify, WebP texture, GLB writer |
+| Văn bản dùng chung | `.claude/*.md` | `PROJECT_SUMMARY.md`, `DESIGN_DECISIONS.md`, `IMPORTANT_FIXED_BUGS.md`, `SMOKE_TEST_CHECKLIST.md` |
+| Lõi dùng chung | `crates/mesh-opt-core/` | Ingest (`ufbx`/`glb`), analyze, `world_error`, `quality`, `instancing`, QEM simplify, WebP texture, GLB writer |
 | Ứng dụng & CLI | `src/`, `src-tauri/`, `crates/mesh-opt-cli/` | Giao diện Tauri Desktop và headless batch CLI |
 
 ---

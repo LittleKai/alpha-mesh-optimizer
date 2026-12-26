@@ -15,6 +15,25 @@ pub const WEB_STAGE_STAMPED_SAFE_TRIS: usize = 575_000;
 pub const WEB_STAGE_STAMPED_TARGET_TRIS: usize = 540_000;
 /// GPU Instancing limits mirroring `IMPORT_HARD_LIMITS.stage` / `IMPORT_WEIGHT_LIMITS.stage` in LumiStage Web Phase 1.
 pub const DEFAULT_INSTANCE_MIN_COUNT: usize = 3;
+/// Version of the single-source-of-truth Web mesh optimization profile shared across Core, Bridge, CLI, App, and Web.
+pub const WEB_PROFILE_VERSION: u32 = 4;
+/// Calibrated strict per-mesh quality-gate thresholds (5–15 mm surface p95 cap after Phase 3 visual review;
+/// feature-edge p95 allows 2× the surface cap so organic creases do not starve main hero bodies).
+pub const QUALITY_P95_MIN_MM: f32 = 5.0;
+pub const QUALITY_P95_MAX_MM: f32 = 15.0;
+pub const QUALITY_P95_REL_EXTENT: f32 = 0.02;
+pub const QUALITY_EDGE_P95_FACTOR: f32 = 2.0;
+pub const QUALITY_PRUNED_LIMIT_MM: f32 = 30.0;
+pub const QUALITY_LOST_COMP_MIN_TRIS: usize = 4;
+
+pub fn quality_p95_threshold_mm(world_extent_m: f32) -> f32 {
+    let ext_mm = world_extent_m.max(0.0) * 1000.0;
+    (ext_mm * QUALITY_P95_REL_EXTENT).clamp(QUALITY_P95_MIN_MM, QUALITY_P95_MAX_MM)
+}
+
+pub fn quality_edge_p95_threshold_mm(surface_threshold_mm: f32) -> f32 {
+    surface_threshold_mm * QUALITY_EDGE_P95_FACTOR
+}
 pub const WEB_STAGE_SMOOTH_RENDERED_TRIS: usize = 2_500_000;
 pub const WEB_STAGE_TARGET_RENDERED_TRIS: usize = 2_200_000;
 pub const WEB_STAGE_MAX_RENDERED_TRIS: usize = 4_000_000;
@@ -506,6 +525,8 @@ pub struct StageMesh {
     pub uvs: Vec<[f32; 2]>,
     pub uvs_1: Vec<[f32; 2]>,
     pub tangents: Vec<[f32; 4]>,
+    /// Optional vertex colors (`COLOR_0`, RGBA float32 linear). Empty when absent.
+    pub colors: Vec<[f32; 4]>,
     pub indices: Vec<u32>,
     pub material_index: Option<usize>,
     pub has_skin_or_morph: bool,
@@ -517,6 +538,67 @@ impl StageMesh {
     }
 }
 
+/// Per-instance transform for `EXT_mesh_gpu_instancing` nodes.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GpuInstanceTrs {
+    pub translation: [f32; 3],
+    /// Unit quaternion `[x, y, z, w]`.
+    pub rotation: [f32; 4],
+    pub scale: [f32; 3],
+}
+
+impl Default for GpuInstanceTrs {
+    fn default() -> Self {
+        Self {
+            translation: [0.0, 0.0, 0.0],
+            rotation: [0.0, 0.0, 0.0, 1.0],
+            scale: [1.0, 1.0, 1.0],
+        }
+    }
+}
+
+/// Builds a column-major 4x4 matrix from a `GpuInstanceTrs` (`T * R * S`).
+pub fn trs_to_mat4(tr: &GpuInstanceTrs) -> [f32; 16] {
+    let [qx, qy, qz, qw] = tr.rotation;
+    let qlen = (qx * qx + qy * qy + qz * qz + qw * qw).sqrt();
+    let (x, y, z, w) = if qlen.is_finite() && qlen > 1e-8 {
+        (qx / qlen, qy / qlen, qz / qlen, qw / qlen)
+    } else {
+        (0.0, 0.0, 0.0, 1.0)
+    };
+    let (sx, sy, sz) = (tr.scale[0], tr.scale[1], tr.scale[2]);
+    let x2 = x + x;
+    let y2 = y + y;
+    let z2 = z + z;
+    let xx = x * x2;
+    let xy = x * y2;
+    let xz = x * z2;
+    let yy = y * y2;
+    let yz = y * z2;
+    let zz = z * z2;
+    let wx = w * x2;
+    let wy = w * y2;
+    let wz = w * z2;
+    [
+        (1.0 - (yy + zz)) * sx,
+        (xy + wz) * sx,
+        (xz - wy) * sx,
+        0.0,
+        (xy - wz) * sy,
+        (1.0 - (xx + zz)) * sy,
+        (yz + wx) * sy,
+        0.0,
+        (xz + wy) * sz,
+        (yz - wx) * sz,
+        (1.0 - (xx + yy)) * sz,
+        0.0,
+        tr.translation[0],
+        tr.translation[1],
+        tr.translation[2],
+        1.0,
+    ]
+}
+
 #[derive(Debug, Clone)]
 pub struct StageNode {
     pub name: String,
@@ -525,6 +607,26 @@ pub struct StageNode {
     pub mesh_index: Option<usize>,
     pub children: Vec<usize>,
     pub is_animated: bool,
+    /// Optional `EXT_mesh_gpu_instancing` per-instance transforms local to this node.
+    pub gpu_instances: Vec<GpuInstanceTrs>,
+}
+
+impl Default for StageNode {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            matrix: [
+                1.0, 0.0, 0.0, 0.0,
+                0.0, 1.0, 0.0, 0.0,
+                0.0, 0.0, 1.0, 0.0,
+                0.0, 0.0, 0.0, 1.0,
+            ],
+            mesh_index: None,
+            children: Vec::new(),
+            is_animated: false,
+            gpu_instances: Vec::new(),
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -551,7 +653,55 @@ pub enum ExportCompatMode {
     Meshopt,
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SimplifyEngine {
+    Legacy,
+    #[default]
+    WorldError,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MeshProfile {
+    pub ratio: f32,
+    pub target_error: f32,
+    pub max_tex_size: u32,
+    pub webp_quality: f32,
+    pub strip_textures: bool,
+    pub use_auto_locks: bool,
+    pub merge_static_by_material: bool,
+    pub preserve_instances: bool,
+    pub instance_min_count: usize,
+    pub fit_web_budget: bool,
+    pub export_compat: ExportCompatMode,
+    #[serde(default)]
+    pub shape_first: bool,
+}
+
+impl MeshProfile {
+    pub fn web() -> Self {
+        JobConfig::web_profile().to_profile()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WebProfileInfo {
+    pub version: u32,
+    pub profile: MeshProfile,
+}
+
+impl WebProfileInfo {
+    pub fn current() -> Self {
+        Self {
+            version: WEB_PROFILE_VERSION,
+            profile: MeshProfile::web(),
+        }
+    }
+}
+
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct JobConfig {
     pub ratio: f32,
@@ -573,6 +723,12 @@ pub struct JobConfig {
     pub fit_web_budget: bool,
     #[serde(default)]
     pub export_compat: ExportCompatMode,
+    #[serde(default)]
+    pub simplify_engine: SimplifyEngine,
+    #[serde(default)]
+    pub shape_first: bool,
+    #[serde(default)]
+    pub drop_meshes: HashSet<usize>,
     pub locked_meshes: HashSet<usize>,
     pub memory_limit_bytes: usize,
     #[serde(default, skip_serializing)]
@@ -599,6 +755,9 @@ impl std::fmt::Debug for JobConfig {
             .field("instance_min_count", &self.instance_min_count)
             .field("fit_web_budget", &self.fit_web_budget)
             .field("export_compat", &self.export_compat)
+            .field("simplify_engine", &self.simplify_engine)
+            .field("shape_first", &self.shape_first)
+            .field("drop_meshes", &self.drop_meshes)
             .field("locked_meshes", &self.locked_meshes)
             .field("memory_limit_bytes", &self.memory_limit_bytes)
             .field("password", &self.password.as_ref().map(|_| "<redacted>"))
@@ -631,6 +790,9 @@ impl Default for JobConfig {
             instance_min_count: DEFAULT_INSTANCE_MIN_COUNT,
             fit_web_budget: false,
             export_compat: ExportCompatMode::Auto,
+            simplify_engine: SimplifyEngine::WorldError,
+            shape_first: false,
+            drop_meshes: HashSet::new(),
             locked_meshes: HashSet::new(),
             memory_limit_bytes: 2 * 1024 * 1024 * 1024,
             password: None,
@@ -639,6 +801,46 @@ impl Default for JobConfig {
             video_config: None,
         }
     }
+}
+
+impl JobConfig {
+    pub fn web_profile() -> Self {
+        Self {
+            ratio: 1.0,
+            target_error: 0.02,
+            max_tex_size: 2048,
+            webp_quality: 0.80,
+            strip_textures: false,
+            use_auto_locks: true,
+            merge_static_by_material: true,
+            preserve_instances: true,
+            instance_min_count: DEFAULT_INSTANCE_MIN_COUNT,
+            fit_web_budget: true,
+            export_compat: ExportCompatMode::Auto,
+            ..Self::default()
+        }
+    }
+
+    pub fn to_profile(&self) -> MeshProfile {
+        MeshProfile {
+            ratio: self.ratio,
+            target_error: self.target_error,
+            max_tex_size: self.max_tex_size,
+            webp_quality: self.webp_quality,
+            strip_textures: self.strip_textures,
+            use_auto_locks: self.use_auto_locks,
+            merge_static_by_material: self.merge_static_by_material,
+            preserve_instances: self.preserve_instances,
+            instance_min_count: self.instance_min_count,
+            fit_web_budget: self.fit_web_budget,
+            export_compat: self.export_compat,
+            shape_first: self.shape_first,
+        }
+    }
+}
+
+fn default_web_profile_version() -> u32 {
+    WEB_PROFILE_VERSION
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -689,6 +891,9 @@ pub struct AnalysisReport {
     pub surface_area_m2: f64,
     pub footprint_area_m2: f64,
     pub max_extent_m: f64,
+    /// Bulk-geometry extent (1st-99th percentile across rendered triangles) used for unit detection.
+    #[serde(default)]
+    pub bulk_max_extent_m: f64,
     pub tris_per_m2: u64,
     pub meshes_per_m2: f64,
     pub scale_anomaly: Option<String>,
@@ -732,6 +937,92 @@ pub struct MeshOptResultItem {
     pub actual_error: f32,
     pub skipped: bool,
     pub reason: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum QualityStatus {
+    #[default]
+    Ok,
+    Degraded,
+}
+
+fn default_one_f32() -> f32 {
+    1.0
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MeshQualityItem {
+    pub index: usize,
+    pub name: String,
+    pub orig_tris: usize,
+    pub opt_tris: usize,
+    pub world_extent_m: f32,
+    pub p50_mm: f32,
+    pub p95_mm: f32,
+    pub p99_mm: f32,
+    pub max_mm: f32,
+    pub fwd_p95_mm: f32,
+    pub rev_p95_mm: f32,
+    pub threshold_mm: f32,
+    pub normal_p95_deg: f32,
+    #[serde(default)]
+    pub edge_p95_mm: f32,
+    #[serde(default)]
+    pub edge_normal_p95_deg: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uv_p95: Option<f32>,
+    pub lost_components: usize,
+    #[serde(default)]
+    pub lost_minor_components: usize,
+    #[serde(default)]
+    pub prior_p95_mm: f32,
+    #[serde(default)]
+    pub unchecked_components: usize,
+    #[serde(default = "default_one_f32")]
+    pub area_ratio: f32,
+    pub degraded: bool,
+    pub post_merge: bool,
+    pub restored_original: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PrunedMeshInfo {
+    pub index: usize,
+    pub name: String,
+    pub orig_tris: usize,
+    pub reason: String,
+    #[serde(default)]
+    pub world_extent_m: f32,
+    #[serde(default)]
+    pub instance_count: usize,
+    #[serde(default)]
+    pub degraded: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QualityReport {
+    pub status: QualityStatus,
+    pub max_p95_mm: f32,
+    #[serde(default)]
+    pub max_edge_p95_mm: f32,
+    pub max_error_mm: f32,
+    pub degraded_mesh_count: usize,
+    #[serde(default)]
+    pub measured_mesh_count: usize,
+    #[serde(default)]
+    pub post_merge_degraded_count: usize,
+    #[serde(default)]
+    pub post_merge_measured_count: usize,
+    #[serde(default)]
+    pub unchecked_components: usize,
+    pub worst_meshes: Vec<MeshQualityItem>,
+    pub pruned_meshes: Vec<PrunedMeshInfo>,
+    pub reasons: Vec<String>,
+    pub measure_ms: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -794,6 +1085,16 @@ pub struct OptimizationReport {
     pub total_instances: usize,
     #[serde(default)]
     pub instance_vram_bytes: u64,
+    #[serde(default = "MeshProfile::web")]
+    pub effective_config: MeshProfile,
+    #[serde(default = "default_web_profile_version")]
+    pub profile_version: u32,
+    #[serde(default)]
+    pub config_adjustments: Vec<String>,
+    #[serde(default)]
+    pub quality: QualityReport,
+    #[serde(default)]
+    pub simplify_engine: SimplifyEngine,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -819,6 +1120,8 @@ pub struct AlphaOptimizerStamp {
     pub total_instances: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub instance_vram_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quality_status: Option<QualityStatus>,
 }
 
 pub fn fnv1a_64(bytes: &[u8]) -> u64 {

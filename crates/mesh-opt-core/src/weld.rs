@@ -8,6 +8,7 @@ pub struct WeldedMesh {
     pub uvs: Vec<[f32; 2]>,
     pub uvs_1: Vec<[f32; 2]>,
     pub tangents: Vec<[f32; 4]>,
+    pub colors: Vec<[f32; 4]>,
     pub indices: Vec<u32>,
 }
 
@@ -27,6 +28,10 @@ struct WeldKey {
     ty: i32,
     tz: i32,
     tw: i8,
+    cr: i32,
+    cg: i32,
+    cb: i32,
+    ca: i32,
 }
 
 fn quant_i64(val: f32, inv_scale: f64) -> i64 {
@@ -50,6 +55,7 @@ pub fn weld_mesh(mesh: &StageMesh, pos_quant: f32) -> Result<WeldedMesh, OptErro
     let has_uvs = mesh.uvs.len() == v_len;
     let has_uvs_1 = mesh.uvs_1.len() == v_len;
     let has_tangents = mesh.tangents.len() == v_len;
+    let has_colors = mesh.colors.len() == v_len;
 
     let inv_pos = if pos_quant > 0.0 {
         1.0 / (pos_quant as f64)
@@ -59,6 +65,7 @@ pub fn weld_mesh(mesh: &StageMesh, pos_quant: f32) -> Result<WeldedMesh, OptErro
     let inv_norm = 1000.0;
     let inv_uv = 1e4;
     let inv_tan = 100.0;
+    let inv_col = 1000.0;
 
     let mut map: HashMap<WeldKey, u32> = HashMap::with_capacity(v_len);
     let mut pos_canon: HashMap<(i64, i64, i64), [f32; 3]> = HashMap::with_capacity(v_len);
@@ -67,6 +74,7 @@ pub fn weld_mesh(mesh: &StageMesh, pos_quant: f32) -> Result<WeldedMesh, OptErro
     let mut uvs = Vec::with_capacity(v_len);
     let mut uvs_1 = if has_uvs_1 { Vec::with_capacity(v_len) } else { Vec::new() };
     let mut tangents = if has_tangents { Vec::with_capacity(v_len) } else { Vec::new() };
+    let mut colors = if has_colors { Vec::with_capacity(v_len) } else { Vec::new() };
     let mut indices = Vec::with_capacity(mesh.indices.len());
 
     for &src_idx in &mesh.indices {
@@ -129,6 +137,17 @@ pub fn weld_mesh(mesh: &StageMesh, pos_quant: f32) -> Result<WeldedMesh, OptErro
         } else {
             [0.0, 0.0, 0.0, 0.0]
         };
+        let col = if has_colors {
+            let raw = mesh.colors[vi];
+            [
+                if raw[0].is_finite() { raw[0].clamp(0.0, 1.0) } else { 0.0 },
+                if raw[1].is_finite() { raw[1].clamp(0.0, 1.0) } else { 0.0 },
+                if raw[2].is_finite() { raw[2].clamp(0.0, 1.0) } else { 0.0 },
+                if raw[3].is_finite() { raw[3].clamp(0.0, 1.0) } else { 1.0 },
+            ]
+        } else {
+            [1.0, 1.0, 1.0, 1.0]
+        };
 
         let pos_key = (
             quant_i64(p[0], inv_pos),
@@ -151,6 +170,10 @@ pub fn weld_mesh(mesh: &StageMesh, pos_quant: f32) -> Result<WeldedMesh, OptErro
             ty: if has_tangents { quant_i32(tan[1], inv_tan) } else { 0 },
             tz: if has_tangents { quant_i32(tan[2], inv_tan) } else { 0 },
             tw: if has_tangents { if tan[3] < 0.0 { -1 } else { 1 } } else { 0 },
+            cr: if has_colors { quant_i32(col[0], inv_col) } else { 0 },
+            cg: if has_colors { quant_i32(col[1], inv_col) } else { 0 },
+            cb: if has_colors { quant_i32(col[2], inv_col) } else { 0 },
+            ca: if has_colors { quant_i32(col[3], inv_col) } else { 0 },
         };
 
         let out_idx = match map.get(&key) {
@@ -167,6 +190,9 @@ pub fn weld_mesh(mesh: &StageMesh, pos_quant: f32) -> Result<WeldedMesh, OptErro
                 if has_tangents {
                     tangents.push(tan);
                 }
+                if has_colors {
+                    colors.push(col);
+                }
                 next
             }
         };
@@ -179,6 +205,7 @@ pub fn weld_mesh(mesh: &StageMesh, pos_quant: f32) -> Result<WeldedMesh, OptErro
         uvs,
         uvs_1,
         tangents,
+        colors,
         indices,
     })
 }

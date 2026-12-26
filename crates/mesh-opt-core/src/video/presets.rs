@@ -40,7 +40,7 @@ impl VideoCodec {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct VideoJobConfig {
     /// Maximum height in pixels for landscape (or width for portrait). 0 = keep original.

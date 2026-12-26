@@ -7,8 +7,14 @@ import vm from 'node:vm';
 import zlib from 'node:zlib';
 
 const TOOL_ROOT = path.resolve(new URL('..', import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1'));
-const STUDIO_ROOT = path.resolve(TOOL_ROOT, '../led-stage-studio');
-const CLI_EXE = path.join(TOOL_ROOT, 'target/release/mesh-opt-cli.exe');
+const STUDIO_ROOT = process.env.LED_STUDIO_ROOT
+  ? path.resolve(process.env.LED_STUDIO_ROOT)
+  : path.resolve(TOOL_ROOT, '../led-stage-studio');
+const CLI_EXE = process.env.MESH_OPT_CLI_EXE
+  ? path.resolve(process.env.MESH_OPT_CLI_EXE)
+  : process.env.CARGO_TARGET_DIR
+    ? path.join(path.resolve(process.env.CARGO_TARGET_DIR), 'release/mesh-opt-cli.exe')
+    : path.join(TOOL_ROOT, 'target/release/mesh-opt-cli.exe');
 
 function toWinPath(p) {
   if (process.platform === 'linux' && p.startsWith('/mnt/')) {
@@ -789,12 +795,20 @@ async function main() {
       fs.writeFileSync(instIn, Buffer.concat([hdr, jh, jsonBuf, bh, binBuf]));
     }
     const instRep = JSON.parse(
-      runCli(['optimize', toWinPath(instIn), '-o', toWinPath(instOut), '--fit-web', '--preserve-instances'])
+      runCli(['optimize', toWinPath(instIn), '-o', toWinPath(instOut), '--fit-web'])
     );
     assert.equal(instRep.preservedInstances, true);
+    assert.equal(instRep.profileVersion, 4);
     assert.equal(instRep.instancedGroups, 2);
     assert.equal(instRep.totalInstances, 16);
     assert.equal(instRep.drawCalls, 4, 'Expected 4 draw calls (pos + mirrored chair batches + 1 merged wall + 1 LED)');
+
+    const instLegacyOut = path.join(tmpDir, 'inst-legacy-output.glb');
+    const instLegacyRep = JSON.parse(
+      runCli(['optimize', toWinPath(instIn), '-o', toWinPath(instLegacyOut), '--fit-web', '--no-preserve-instances'])
+    );
+    assert.equal(instLegacyRep.preservedInstances, false, '--no-preserve-instances must disable instancing');
+    assert.equal(instLegacyRep.instancedGroups, 0, '--no-preserve-instances must produce 0 instanced groups');
     const instBytes = fs.readFileSync(instOut);
     const instJl = instBytes.readUInt32LE(12);
     const instJson = JSON.parse(instBytes.subarray(20, 20 + instJl).toString('utf8'));

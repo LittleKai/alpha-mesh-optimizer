@@ -1,9 +1,10 @@
 use crate::types::{
-    AnalysisReport, EncodedTexture, HotspotItem, MeshAnalysisItem, StageMaterial, StageMesh,
-    StageScene, TexturePayload, WEB_IMPORT_MAX_TRIS, WEB_STAGE_EXTREME_MIN_TRIS,
+    trs_to_mat4, AnalysisReport, EncodedTexture, HotspotItem, MeshAnalysisItem, StageMaterial,
+    StageMesh, StageScene, TexturePayload, WEB_IMPORT_MAX_TRIS, WEB_STAGE_EXTREME_MIN_TRIS,
     WEB_STAGE_EXTREME_TRIS_PER_M2, WEB_STAGE_HARD_TEX_DIM, WEB_STAGE_MAX_BYTES,
     WEB_STAGE_MAX_MESHES, WEB_STAGE_MAX_MESHOPT_DECODED_BYTES, WEB_STAGE_MAX_TEX_DIM,
-    WEB_STAGE_MAX_TEX_VRAM_BYTES, WEB_STAGE_MAX_TRIS, WEB_STAGE_TARGET_TRIS,
+    WEB_STAGE_MAX_TEX_VRAM_BYTES, WEB_STAGE_MAX_TRIS,
+    WEB_STAGE_SMOOTH_RENDERED_TRIS, WEB_STAGE_TARGET_TRIS,
 };
 use std::collections::HashSet;
 
@@ -493,7 +494,7 @@ pub(crate) fn collect_mesh_node_metadata(
         let is_anim = parent_anim || nd.is_animated;
         if let Some(mi) = nd.mesh_index {
             if mi < animated.len() {
-                inst_counts[mi] += 1;
+                inst_counts[mi] += nd.gpu_instances.len().max(1);
                 if is_anim {
                     animated[mi] = true;
                 }
@@ -580,9 +581,19 @@ pub(crate) fn collect_mesh_world_scales(scene: &StageScene) -> Vec<f32> {
         let world = mul_mat4(parent, &nd.matrix);
         if let Some(mi) = nd.mesh_index {
             if mi < max_scales.len() {
-                let sc = mat3_max_axis_scale(&world);
-                if sc > max_scales[mi] {
-                    max_scales[mi] = sc;
+                if nd.gpu_instances.is_empty() {
+                    let sc = mat3_max_axis_scale(&world);
+                    if sc > max_scales[mi] {
+                        max_scales[mi] = sc;
+                    }
+                } else {
+                    for inst in &nd.gpu_instances {
+                        let inst_world = mul_mat4(&world, &trs_to_mat4(inst));
+                        let sc = mat3_max_axis_scale(&inst_world);
+                        if sc > max_scales[mi] {
+                            max_scales[mi] = sc;
+                        }
+                    }
                 }
             }
         }
@@ -733,6 +744,85 @@ pub fn evaluate_web_hard_block_instanced(
     reasons
 }
 
+/// Instancing-aware post-export weight evaluator mirroring `assessImportWeight` /
+/// `IMPORT_WEIGHT_LIMITS.stage` in `tools/led-stage-studio/js/core/02-mapping-spatial.js`.
+/// Does NOT relax any Web threshold.
+pub fn evaluate_post_weight_instanced(
+    report: &AnalysisReport,
+    unique_tris: usize,
+    rendered_tris: usize,
+    draw_calls: usize,
+    instanced_groups: usize,
+) -> Vec<String> {
+    let mut reasons = Vec::new();
+    if unique_tris > STAGE_TRIS_LIMIT {
+        reasons.push(format!(
+            "{unique_tris} unique triangles (> {STAGE_TRIS_LIMIT})"
+        ));
+    }
+    if instanced_groups > 0 && rendered_tris > WEB_STAGE_SMOOTH_RENDERED_TRIS {
+        reasons.push(format!(
+            "{rendered_tris} instanced rendered tris (> {WEB_STAGE_SMOOTH_RENDERED_TRIS})"
+        ));
+    }
+    if report.file_bytes > STAGE_BYTES_LIMIT {
+        reasons.push(format!(
+            "{:.1} MB (> {} MB)",
+            report.file_bytes as f64 / 1_048_576.0,
+            STAGE_BYTES_LIMIT / 1_048_576
+        ));
+    }
+    if draw_calls > STAGE_MESHES_LIMIT {
+        reasons.push(format!(
+            "{draw_calls} draw calls (> {STAGE_MESHES_LIMIT})"
+        ));
+    }
+    if report.max_tex_dim >= STAGE_TEX_DIM_LIMIT {
+        if report.max_tex_dim >= WEB_STAGE_HARD_TEX_DIM {
+            reasons.push(format!("texture {}px (>= 4K)", report.max_tex_dim));
+        } else {
+            reasons.push(format!("texture {}px (> 2K)", report.max_tex_dim));
+        }
+    }
+    if report.scale_anomaly.is_none() {
+        let unique_tris_per_m2 = if report.surface_area_m2 > 0.0 {
+            unique_tris as f64 / report.surface_area_m2
+        } else {
+            0.0
+        };
+        if report.surface_area_m2 > 0.0
+            && unique_tris >= STAGE_MIN_TRIS_FOR_DENSITY
+            && unique_tris_per_m2 > STAGE_TRIS_PER_M2_LIMIT
+        {
+            reasons.push(format!(
+                "density ~{} tris/m² (> {})",
+                unique_tris_per_m2.round() as u64,
+                STAGE_TRIS_PER_M2_LIMIT as u64
+            ));
+        }
+        let dc_per_m2 = if report.footprint_area_m2 > 0.0 {
+            draw_calls as f64 / report.footprint_area_m2
+        } else {
+            0.0
+        };
+        if report.footprint_area_m2 >= 1.0
+            && draw_calls >= STAGE_MIN_MESHES_FOR_DENSITY
+            && dc_per_m2 > STAGE_MESHES_PER_M2_LIMIT
+        {
+            reasons.push(format!("fragmentation {:.2} draw calls/m²", dc_per_m2));
+        }
+        if let Some(top) = report.hotspots.first() {
+            reasons.push(format!(
+                "{} hotspot(s) (top '{}': ~{} tris/m²)",
+                report.hotspots.len(),
+                top.name,
+                top.tris_per_m2
+            ));
+        }
+    }
+    reasons
+}
+
 fn collect_world_instances(scene: &StageScene) -> Vec<(usize, [f32; 16])> {
     let mut out = Vec::new();
     let mut visited = HashSet::new();
@@ -757,7 +847,14 @@ fn collect_world_instances(scene: &StageScene) -> Vec<(usize, [f32; 16])> {
         let world = mul_mat4(parent, &nd.matrix);
         if let Some(mi) = nd.mesh_index {
             if mi < scene.meshes.len() {
-                out.push((mi, world));
+                if nd.gpu_instances.is_empty() {
+                    out.push((mi, world));
+                } else {
+                    out.reserve(nd.gpu_instances.len());
+                    for inst in &nd.gpu_instances {
+                        out.push((mi, mul_mat4(&world, &trs_to_mat4(inst))));
+                    }
+                }
             }
         }
         for &c in &nd.children {
@@ -778,6 +875,74 @@ fn collect_world_instances(scene: &StageScene) -> Vec<(usize, [f32; 16])> {
     out
 }
 
+/// Computes the symmetric 1st-99th percentile axis extent across rendered triangles so sparse
+/// giant floors/backdrops cannot hijack unit/scale inference. Mirrors Web `computeBulkBoundsForWeight`.
+fn compute_bulk_world_extent_m(scene: &StageScene, instances: &[(usize, [f32; 16])]) -> Option<f64> {
+    let total_tris: usize = instances
+        .iter()
+        .map(|&(mi, _)| scene.meshes[mi].tri_count())
+        .sum();
+    if total_tris == 0 {
+        return None;
+    }
+    let step = (total_tris / 66_667).max(1);
+    let cap = (total_tris / step + 1) * 3;
+    let mut xs = Vec::with_capacity(cap.min(250_000));
+    let mut ys = Vec::with_capacity(cap.min(250_000));
+    let mut zs = Vec::with_capacity(cap.min(250_000));
+    let mut tri_idx = 0usize;
+
+    for &(mi, ref world) in instances {
+        let mesh = &scene.meshes[mi];
+        let v_len = mesh.positions.len();
+        for &[i0u, i1u, i2u] in mesh.indices.as_chunks::<3>().0 {
+            let take = tri_idx.is_multiple_of(step);
+            tri_idx += 1;
+            if !take {
+                continue;
+            }
+            for &iu in &[i0u, i1u, i2u] {
+                let i = iu as usize;
+                if i < v_len {
+                    let wp = transform_point(world, mesh.positions[i]);
+                    if wp[0].is_finite() && wp[1].is_finite() && wp[2].is_finite() {
+                        xs.push(wp[0] as f64);
+                        ys.push(wp[1] as f64);
+                        zs.push(wp[2] as f64);
+                    }
+                }
+            }
+        }
+    }
+
+    let n = xs.len();
+    if n < 2 {
+        return None;
+    }
+    xs.sort_unstable_by(f64::total_cmp);
+    ys.sort_unstable_by(f64::total_cmp);
+    zs.sort_unstable_by(f64::total_cmp);
+    let lo = n / 100;
+    let hi = n - 1 - lo;
+    let sx = (xs[hi] - xs[lo]).max(0.0);
+    let sy = (ys[hi] - ys[lo]).max(0.0);
+    let sz = (zs[hi] - zs[lo]).max(0.0);
+    Some(sx.max(sy).max(sz))
+}
+
+fn mat3_uniform_scale_sq(m: &[f32; 16]) -> Option<f64> {
+    let sx2 = (m[0] as f64) * (m[0] as f64) + (m[1] as f64) * (m[1] as f64) + (m[2] as f64) * (m[2] as f64);
+    let sy2 = (m[4] as f64) * (m[4] as f64) + (m[5] as f64) * (m[5] as f64) + (m[6] as f64) * (m[6] as f64);
+    let sz2 = (m[8] as f64) * (m[8] as f64) + (m[9] as f64) * (m[9] as f64) + (m[10] as f64) * (m[10] as f64);
+    let mx = sx2.max(sy2).max(sz2);
+    let mn = sx2.min(sy2).min(sz2);
+    if mx > 1e-12 && (mx - mn) <= mx * 1e-3 {
+        Some(sx2)
+    } else {
+        None
+    }
+}
+
 pub fn analyze_scene(scene: &StageScene, file_name: &str, file_bytes: u64) -> AnalysisReport {
     let (animated_mesh_flags, mesh_node_names, _) = collect_mesh_node_metadata(scene);
 
@@ -789,33 +954,21 @@ pub fn analyze_scene(scene: &StageScene, file_name: &str, file_bytes: u64) -> An
     let mut has_bounds = false;
     let mut hotspot_candidates: Vec<HotspotItem> = Vec::new();
 
-    for &(mi, ref world) in &instances {
-        let mesh = &scene.meshes[mi];
-        let m_tris = mesh.tri_count();
-        total_tris += m_tris;
-
-        let mut world_pts: Vec<[f32; 3]> = Vec::with_capacity(mesh.positions.len());
-        for &p in &mesh.positions {
-            let wp = transform_point(world, p);
-            if wp[0].is_finite() && wp[1].is_finite() && wp[2].is_finite() {
-                has_bounds = true;
-                for k in 0..3 {
-                    min_w[k] = min_w[k].min(wp[k] as f64);
-                    max_w[k] = max_w[k].max(wp[k] as f64);
-                }
-            }
-            world_pts.push(wp);
-        }
-
-        let mut mesh_area = 0.0f64;
+    // Cache local AABB & surface area per mesh so 40k+ GPU instances run in milliseconds.
+    let mut local_bounds_cache: Vec<([f32; 3], [f32; 3], f64)> =
+        Vec::with_capacity(scene.meshes.len());
+    for mesh in &scene.meshes {
+        let (mn, mx, _, _) = mesh_local_extents(mesh);
+        let mut area = 0.0f64;
         for &[i0u, i1u, i2u] in mesh.indices.as_chunks::<3>().0 {
             let (i0, i1, i2) = (i0u as usize, i1u as usize, i2u as usize);
-            if i0 >= world_pts.len() || i1 >= world_pts.len() || i2 >= world_pts.len() {
+            if i0 >= mesh.positions.len() || i1 >= mesh.positions.len() || i2 >= mesh.positions.len()
+            {
                 continue;
             }
-            let a = world_pts[i0];
-            let b = world_pts[i1];
-            let c = world_pts[i2];
+            let a = mesh.positions[i0];
+            let b = mesh.positions[i1];
+            let c = mesh.positions[i2];
             let ux = (b[0] - a[0]) as f64;
             let uy = (b[1] - a[1]) as f64;
             let uz = (b[2] - a[2]) as f64;
@@ -825,8 +978,62 @@ pub fn analyze_scene(scene: &StageScene, file_name: &str, file_bytes: u64) -> An
             let nx = uy * vz - uz * vy;
             let ny = uz * vx - ux * vz;
             let nz = ux * vy - uy * vx;
-            mesh_area += 0.5 * (nx * nx + ny * ny + nz * nz).sqrt();
+            area += 0.5 * (nx * nx + ny * ny + nz * nz).sqrt();
         }
+        local_bounds_cache.push((mn, mx, area));
+    }
+
+    for &(mi, ref world) in &instances {
+        let mesh = &scene.meshes[mi];
+        let m_tris = mesh.tri_count();
+        total_tris += m_tris;
+
+        let (lmin, lmax, local_area) = local_bounds_cache[mi];
+        if lmin[0].is_finite() {
+            for &x in &[lmin[0], lmax[0]] {
+                for &y in &[lmin[1], lmax[1]] {
+                    for &z in &[lmin[2], lmax[2]] {
+                        let wp = transform_point(world, [x, y, z]);
+                        if wp[0].is_finite() && wp[1].is_finite() && wp[2].is_finite() {
+                            has_bounds = true;
+                            for k in 0..3 {
+                                min_w[k] = min_w[k].min(wp[k] as f64);
+                                max_w[k] = max_w[k].max(wp[k] as f64);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let mesh_area = if let Some(s2) = mat3_uniform_scale_sq(world) {
+            local_area * s2
+        } else {
+            let mut area = 0.0f64;
+            for &[i0u, i1u, i2u] in mesh.indices.as_chunks::<3>().0 {
+                let (i0, i1, i2) = (i0u as usize, i1u as usize, i2u as usize);
+                if i0 >= mesh.positions.len()
+                    || i1 >= mesh.positions.len()
+                    || i2 >= mesh.positions.len()
+                {
+                    continue;
+                }
+                let a = transform_point(world, mesh.positions[i0]);
+                let b = transform_point(world, mesh.positions[i1]);
+                let c = transform_point(world, mesh.positions[i2]);
+                let ux = (b[0] - a[0]) as f64;
+                let uy = (b[1] - a[1]) as f64;
+                let uz = (b[2] - a[2]) as f64;
+                let vx = (c[0] - a[0]) as f64;
+                let vy = (c[1] - a[1]) as f64;
+                let vz = (c[2] - a[2]) as f64;
+                let nx = uy * vz - uz * vy;
+                let ny = uz * vx - ux * vz;
+                let nz = ux * vy - uy * vx;
+                area += 0.5 * (nx * nx + ny * ny + nz * nz).sqrt();
+            }
+            area
+        };
         if mesh_area > 0.0 {
             total_area_m2 += mesh_area;
         }
@@ -847,10 +1054,11 @@ pub fn analyze_scene(scene: &StageScene, file_name: &str, file_bytes: u64) -> An
     let span_y = if has_bounds { (max_w[1] - min_w[1]).max(0.0) } else { 0.0 };
     let span_z = if has_bounds { (max_w[2] - min_w[2]).max(0.0) } else { 0.0 };
     let max_extent_m = span_x.max(span_y).max(span_z);
+    let bulk_max_extent_m = compute_bulk_world_extent_m(scene, &instances).unwrap_or(max_extent_m);
     let footprint_area_m2 = span_x * span_z;
 
     let scale_anomaly = if has_bounds && max_extent_m > 0.0 {
-        if max_extent_m > STAGE_MAX_EXTENT_M {
+        if bulk_max_extent_m > STAGE_MAX_EXTENT_M {
             Some("too_large".to_string())
         } else if max_extent_m < STAGE_MIN_EXTENT_M {
             Some("too_small".to_string())
@@ -1008,6 +1216,7 @@ pub fn analyze_scene(scene: &StageScene, file_name: &str, file_bytes: u64) -> An
         surface_area_m2: (total_area_m2 * 100.0).round() / 100.0,
         footprint_area_m2: (footprint_area_m2 * 100.0).round() / 100.0,
         max_extent_m: (max_extent_m * 1000.0).round() / 1000.0,
+        bulk_max_extent_m: (bulk_max_extent_m * 1000.0).round() / 1000.0,
         tris_per_m2: tris_per_m2.round() as u64,
         meshes_per_m2: (meshes_per_m2 * 100.0).round() / 100.0,
         scale_anomaly,
@@ -1204,6 +1413,7 @@ Connections:  {
                 mesh_index: Some(0),
                 children: vec![],
                 is_animated: false,
+                gpu_instances: vec![],
             }],
             meshes: vec![StageMesh {
                 id: 0,
@@ -1380,6 +1590,7 @@ Connections:  {
                     mesh_index: Some(0),
                     children: vec![],
                     is_animated: false,
+                    gpu_instances: vec![],
                 },
                 StageNode {
                     name: "LED_MAIN_SCREEN".to_string(),
@@ -1387,6 +1598,7 @@ Connections:  {
                     mesh_index: Some(0),
                     children: vec![],
                     is_animated: false,
+                    gpu_instances: vec![],
                 },
                 StageNode {
                     name: "Animated_Parent".to_string(),
@@ -1394,6 +1606,7 @@ Connections:  {
                     mesh_index: None,
                     children: vec![3],
                     is_animated: true,
+                    gpu_instances: vec![],
                 },
                 StageNode {
                     name: "Static_Child".to_string(),
@@ -1401,6 +1614,7 @@ Connections:  {
                     mesh_index: Some(1),
                     children: vec![],
                     is_animated: false,
+                    gpu_instances: vec![],
                 },
             ],
             meshes: vec![quad_mesh, child_mesh],
@@ -1529,6 +1743,7 @@ Connections:  {
                     mesh_index: Some(0),
                     children: vec![],
                     is_animated: false,
+                    gpu_instances: vec![],
                 },
                 StageNode {
                     name: "HiddenZero".to_string(),
@@ -1536,6 +1751,7 @@ Connections:  {
                     mesh_index: Some(0),
                     children: vec![],
                     is_animated: false,
+                    gpu_instances: vec![],
                 },
             ],
             meshes: vec![planar_32(0), planar_32(1)],
@@ -1574,5 +1790,171 @@ Connections:  {
             !auto_nan && reason_nan == "none",
             "NaN UV must not be classified as planar_panel, got ({auto_nan}, {reason_nan})"
         );
+    }
+
+    #[test]
+    fn evaluate_post_weight_instanced_matches_web_scorer() {
+        let base_report = AnalysisReport {
+            file_name: "instanced.glb".to_string(),
+            file_bytes: 10 * 1024 * 1024,
+            total_tris: 2_200_000,
+            unique_tris: 91_429,
+            mesh_count: 6_016,
+            unique_mesh_count: 88,
+            texture_count: 2,
+            max_tex_dim: 2048,
+            est_tex_vram_bytes: 32 * 1024 * 1024,
+            surface_area_m2: 2_000.0,
+            footprint_area_m2: 500.0,
+            max_extent_m: 35.0,
+            tris_per_m2: 1_100,
+            meshes_per_m2: 2.85,
+            scale_anomaly: None,
+            heavy: true,
+            exceeds_web_tri_cap: true,
+            has_animations: false,
+            recommended_ratio_pct: 10,
+            recommended_target_error: 0.05,
+            recommended_merge_static: true,
+            hotspots: vec![],
+            reasons: vec!["legacy".to_string()],
+            warnings: vec![],
+            meshes: vec![],
+            is_ledstudio: false,
+            ledstudio_container: None,
+            embedded_model_name: None,
+            embedded_model_bytes: None,
+            project_screen_count: 0,
+            custom_character_count: 0,
+            custom_character_bytes: 0,
+            video_count: 0,
+            video_bytes: 0,
+            bulk_max_extent_m: 0.0,
+        };
+
+        assert!(evaluate_post_weight_instanced(&base_report, 91_429, 2_199_998, 88, 24).is_empty());
+
+        let over_rendered =
+            evaluate_post_weight_instanced(&base_report, 91_429, 2_600_000, 88, 24);
+        assert_eq!(over_rendered.len(), 1);
+        assert!(over_rendered[0].contains("rendered tris"));
+
+        let over_draws =
+            evaluate_post_weight_instanced(&base_report, 91_429, 2_199_998, 251, 24);
+        assert_eq!(over_draws.len(), 1);
+        assert!(over_draws[0].contains("draw calls"));
+
+        let over_unique =
+            evaluate_post_weight_instanced(&base_report, 260_000, 2_199_998, 88, 24);
+        assert_eq!(over_unique.len(), 1);
+        assert!(over_unique[0].contains("unique triangles"));
+    }
+
+    #[test]
+    fn phase4_bulk_extent_ignores_giant_floor_and_detects_real_cm_mm() {
+        let make_grid_mesh = |id: usize, name: &str, half: f32, subs: usize| -> StageMesh {
+            let mut positions = Vec::new();
+            let mut normals = Vec::new();
+            let mut uvs = Vec::new();
+            let mut indices = Vec::new();
+            for i in 0..=subs {
+                for j in 0..=subs {
+                    let u = i as f32 / subs as f32;
+                    let v = j as f32 / subs as f32;
+                    positions.push([(u * 2.0 - 1.0) * half, v * half, 0.0]);
+                    normals.push([0.0, 0.0, 1.0]);
+                    uvs.push([u, v]);
+                }
+            }
+            let st = (subs + 1) as u32;
+            for i in 0..subs as u32 {
+                for j in 0..subs as u32 {
+                    let a = i * st + j;
+                    indices.extend_from_slice(&[a, a + 1, a + st, a + 1, a + st + 1, a + st]);
+                }
+            }
+            StageMesh {
+                id,
+                name: name.to_string(),
+                positions,
+                normals,
+                uvs,
+                indices,
+                material_index: Some(0),
+                ..Default::default()
+            }
+        };
+
+        // 15 m booth (800 tris) + 2000 m 2-tri floor -> NOT too_large
+        let booth_scene = StageScene {
+            name: "BoothFloor".to_string(),
+            root_nodes: vec![0, 1],
+            nodes: vec![
+                StageNode {
+                    name: "Booth".to_string(),
+                    mesh_index: Some(0),
+                    ..Default::default()
+                },
+                StageNode {
+                    name: "San_Chup_Vo_Han".to_string(),
+                    mesh_index: Some(1),
+                    ..Default::default()
+                },
+            ],
+            meshes: vec![
+                make_grid_mesh(0, "Booth", 7.5, 20),
+                make_grid_mesh(1, "San_Chup_Vo_Han", 1000.0, 1),
+            ],
+            materials: vec![StageMaterial::default()],
+            textures: vec![],
+            has_animations: false,
+            warnings: vec![],
+        };
+        let rep_booth = analyze_scene(&booth_scene, "booth.glb", 1024);
+        assert!(rep_booth.max_extent_m > 1900.0);
+        assert!(
+            rep_booth.bulk_max_extent_m < 20.0,
+            "bulk_max_extent_m={}",
+            rep_booth.bulk_max_extent_m
+        );
+        assert_eq!(rep_booth.scale_anomaly, None);
+
+        // Real cm-scale file (1200 units wide) -> too_large
+        let cm_scene = StageScene {
+            name: "CmStage".to_string(),
+            root_nodes: vec![0],
+            nodes: vec![StageNode {
+                name: "Stage".to_string(),
+                mesh_index: Some(0),
+                ..Default::default()
+            }],
+            meshes: vec![make_grid_mesh(0, "Stage", 600.0, 10)],
+            materials: vec![StageMaterial::default()],
+            textures: vec![],
+            has_animations: false,
+            warnings: vec![],
+        };
+        let rep_cm = analyze_scene(&cm_scene, "cm.glb", 1024);
+        assert_eq!(rep_cm.scale_anomaly.as_deref(), Some("too_large"));
+        assert!(rep_cm.bulk_max_extent_m > 1000.0 && rep_cm.bulk_max_extent_m < 1300.0);
+
+        // Real mm-scale file (12000 units wide) -> too_large, > 5000
+        let mm_scene = StageScene {
+            name: "MmStage".to_string(),
+            root_nodes: vec![0],
+            nodes: vec![StageNode {
+                name: "Stage".to_string(),
+                mesh_index: Some(0),
+                ..Default::default()
+            }],
+            meshes: vec![make_grid_mesh(0, "Stage", 6000.0, 10)],
+            materials: vec![StageMaterial::default()],
+            textures: vec![],
+            has_animations: false,
+            warnings: vec![],
+        };
+        let rep_mm = analyze_scene(&mm_scene, "mm.glb", 1024);
+        assert_eq!(rep_mm.scale_anomaly.as_deref(), Some("too_large"));
+        assert!(rep_mm.bulk_max_extent_m > 10_000.0);
     }
 }

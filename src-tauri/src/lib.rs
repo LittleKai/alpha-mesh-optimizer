@@ -115,33 +115,40 @@ fn default_video_crf() -> u8 {
 fn default_video_audio_kbps() -> u32 {
     128
 }
-fn default_instance_min_count_ipc() -> usize {
-    mesh_opt_core::types::DEFAULT_INSTANCE_MIN_COUNT
-}
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OptimizeRequest {
     pub input_path: String,
     pub output_path: String,
-    pub ratio: f32,
-    pub target_error: f32,
-    pub max_tex_size: u32,
-    pub webp_quality: f32,
-    pub strip_textures: bool,
     #[serde(default)]
-    pub merge_static_by_material: bool,
+    pub ratio: Option<f32>,
     #[serde(default)]
-    pub preserve_instances: bool,
-    #[serde(default = "default_instance_min_count_ipc")]
-    pub instance_min_count: usize,
-    #[serde(default = "default_true_ipc")]
-    pub fit_web_budget: bool,
+    pub target_error: Option<f32>,
     #[serde(default)]
-    pub export_compat: mesh_opt_core::types::ExportCompatMode,
+    pub max_tex_size: Option<u32>,
+    #[serde(default)]
+    pub webp_quality: Option<f32>,
+    #[serde(default)]
+    pub strip_textures: Option<bool>,
+    #[serde(default)]
+    pub merge_static_by_material: Option<bool>,
+    #[serde(default)]
+    pub preserve_instances: Option<bool>,
+    #[serde(default)]
+    pub instance_min_count: Option<usize>,
+    #[serde(default)]
+    pub fit_web_budget: Option<bool>,
+    #[serde(default)]
+    pub export_compat: Option<mesh_opt_core::types::ExportCompatMode>,
+    #[serde(default)]
+    pub shape_first: Option<bool>,
+    #[serde(default)]
+    pub drop_meshes: Vec<usize>,
+    #[serde(default)]
     pub locked_meshes: Vec<usize>,
     #[serde(default)]
-    pub use_auto_locks: bool,
+    pub use_auto_locks: Option<bool>,
     pub memory_limit_mb: Option<usize>,
     #[serde(default)]
     pub password: Option<String>,
@@ -151,6 +158,59 @@ pub struct OptimizeRequest {
     pub optimize_videos: bool,
     #[serde(default)]
     pub video_config: Option<VideoJobConfig>,
+}
+
+impl OptimizeRequest {
+    pub fn into_job_config(self) -> JobConfig {
+        let mut cfg = JobConfig::web_profile();
+        if let Some(v) = self.ratio {
+            cfg.ratio = v;
+        }
+        if let Some(v) = self.target_error {
+            cfg.target_error = v;
+        }
+        if let Some(v) = self.max_tex_size {
+            cfg.max_tex_size = v;
+        }
+        if let Some(v) = self.webp_quality {
+            cfg.webp_quality = v;
+        }
+        if let Some(v) = self.strip_textures {
+            cfg.strip_textures = v;
+        }
+        if let Some(v) = self.use_auto_locks {
+            cfg.use_auto_locks = v;
+        }
+        if let Some(v) = self.merge_static_by_material {
+            cfg.merge_static_by_material = v;
+        }
+        if let Some(v) = self.preserve_instances {
+            cfg.preserve_instances = v;
+        }
+        if let Some(v) = self.instance_min_count {
+            cfg.instance_min_count = v.max(2);
+        }
+        if let Some(v) = self.fit_web_budget {
+            cfg.fit_web_budget = v;
+        }
+        if let Some(v) = self.export_compat {
+            cfg.export_compat = v;
+        }
+        if let Some(v) = self.shape_first {
+            cfg.shape_first = v;
+        }
+        cfg.drop_meshes = self.drop_meshes.into_iter().collect::<HashSet<_>>();
+        cfg.locked_meshes = self.locked_meshes.into_iter().collect::<HashSet<_>>();
+        cfg.memory_limit_bytes = self
+            .memory_limit_mb
+            .unwrap_or(2048)
+            .saturating_mul(1024 * 1024);
+        cfg.password = self.password;
+        cfg.optimize_characters = self.optimize_characters;
+        cfg.optimize_videos = self.optimize_videos;
+        cfg.video_config = self.video_config;
+        cfg
+    }
 }
 
 impl std::fmt::Debug for OptimizeRequest {
@@ -168,7 +228,10 @@ impl std::fmt::Debug for OptimizeRequest {
             .field("instance_min_count", &self.instance_min_count)
             .field("fit_web_budget", &self.fit_web_budget)
             .field("export_compat", &self.export_compat)
+            .field("shape_first", &self.shape_first)
+            .field("drop_meshes", &self.drop_meshes)
             .field("locked_meshes", &self.locked_meshes)
+            .field("use_auto_locks", &self.use_auto_locks)
             .field("memory_limit_mb", &self.memory_limit_mb)
             .field("password", &self.password.as_ref().map(|_| "<redacted>"))
             .field("optimize_characters", &self.optimize_characters)
@@ -256,6 +319,11 @@ async fn start_bridge_internal(
         }
     }
     Ok(status)
+}
+
+#[tauri::command]
+fn get_web_profile() -> mesh_opt_core::types::WebProfileInfo {
+    mesh_opt_core::types::WebProfileInfo::current()
 }
 
 #[tauri::command]
@@ -470,33 +538,9 @@ async fn optimize_stage(
         .unwrap_or("stage")
         .to_string();
     let (cancel, _job_guard) = acquire_gui_slot(&state.job_slot, "mesh", &fname)?;
-    let mem_bytes = req
-        .memory_limit_mb
-        .unwrap_or(2048)
-        .saturating_mul(1024 * 1024);
-
-    let cfg = JobConfig {
-        ratio: req.ratio,
-        target_error: req.target_error,
-        max_tex_size: req.max_tex_size,
-        webp_quality: req.webp_quality,
-        strip_textures: req.strip_textures,
-        use_auto_locks: req.use_auto_locks,
-        merge_static_by_material: req.merge_static_by_material,
-        preserve_instances: req.preserve_instances,
-        instance_min_count: req.instance_min_count.max(2),
-        fit_web_budget: req.fit_web_budget,
-        export_compat: req.export_compat,
-        locked_meshes: req.locked_meshes.into_iter().collect::<HashSet<_>>(),
-        memory_limit_bytes: mem_bytes,
-        password: req.password,
-        optimize_characters: req.optimize_characters,
-        optimize_videos: req.optimize_videos,
-        video_config: req.video_config,
-    };
-
-    let in_path = PathBuf::from(req.input_path);
-    let out_path = PathBuf::from(req.output_path);
+    let in_path = PathBuf::from(&req.input_path);
+    let out_path = PathBuf::from(&req.output_path);
+    let cfg = req.into_job_config();
 
     tauri::async_runtime::spawn_blocking(move || {
         optimize_file(&in_path, &out_path, &cfg, &cancel, |ev| {
@@ -994,6 +1038,7 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             get_capabilities,
+            get_web_profile,
             get_bridge_status,
             start_web_bridge,
             stop_web_bridge,
@@ -1174,6 +1219,222 @@ mod tests {
                 r"\\server\share\out.mp4"
             );
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn get_web_profile_returns_core_profile_and_version() {
+        let info = get_web_profile();
+        assert_eq!(info.version, mesh_opt_core::types::WEB_PROFILE_VERSION);
+        assert_eq!(info.profile, JobConfig::web_profile().to_profile());
+    }
+
+    #[test]
+    fn optimize_request_missing_fields_fall_back_to_web_profile_never_false() {
+        let req: OptimizeRequest =
+            serde_json::from_str(r#"{"inputPath":"in.glb","outputPath":"out.glb"}"#).unwrap();
+        assert_eq!(req.into_job_config(), JobConfig::web_profile());
+    }
+
+    #[test]
+    fn optimize_request_respects_explicit_user_unlock() {
+        let req: OptimizeRequest = serde_json::from_str(
+            r#"{"inputPath":"in.glb","outputPath":"out.glb","useAutoLocks":false,"lockedMeshes":[2]}"#,
+        )
+        .unwrap();
+        let cfg = req.into_job_config();
+        assert!(!cfg.use_auto_locks);
+        assert_eq!(cfg.locked_meshes, [2usize].into_iter().collect());
+    }
+
+    fn build_instanced_stage_glb() -> Vec<u8> {
+        let mut bin = Vec::<u8>::new();
+        let mut bvs = Vec::new();
+        let mut accs = Vec::new();
+        let mut push_raw = |raw: &[u8],
+                            comp: u32,
+                            ty: &str,
+                            count: usize,
+                            min_max: Option<([f32; 3], [f32; 3])>|
+         -> usize {
+            let off = bin.len();
+            bin.extend_from_slice(raw);
+            while !bin.len().is_multiple_of(4) {
+                bin.push(0);
+            }
+            let bv_idx = bvs.len();
+            bvs.push(
+                serde_json::json!({ "buffer": 0, "byteOffset": off, "byteLength": raw.len() }),
+            );
+            let acc_idx = accs.len();
+            let mut acc = serde_json::json!({
+                "bufferView": bv_idx,
+                "componentType": comp,
+                "count": count,
+                "type": ty
+            });
+            if let Some((mn, mx)) = min_max {
+                acc["min"] = serde_json::json!(mn);
+                acc["max"] = serde_json::json!(mx);
+            }
+            accs.push(acc);
+            acc_idx
+        };
+
+        type SphereMesh = (Vec<f32>, Vec<f32>, Vec<u32>, [f32; 3], [f32; 3]);
+        let make_sphere = |lat: usize, lon: usize| -> SphereMesh {
+                let mut pos = Vec::new();
+                let mut nrm = Vec::new();
+                let mut idx = Vec::new();
+                let mut mn = [f32::INFINITY; 3];
+                let mut mx = [f32::NEG_INFINITY; 3];
+                for i in 0..=lat {
+                    for j in 0..=lon {
+                        let th = (i as f32 / lat as f32) * std::f32::consts::PI;
+                        let ph = (j as f32 / lon as f32) * std::f32::consts::TAU;
+                        let x = th.sin() * ph.cos();
+                        let y = th.cos() + 1.0;
+                        let z = th.sin() * ph.sin();
+                        let p = [x, y, z];
+                        for k in 0..3 {
+                            mn[k] = mn[k].min(p[k]);
+                            mx[k] = mx[k].max(p[k]);
+                        }
+                        pos.extend_from_slice(&p);
+                        nrm.extend_from_slice(&[x, th.cos(), z]);
+                    }
+                }
+                let stride = lon + 1;
+                for i in 0..lat {
+                    for j in 0..lon {
+                        let a = (i * stride + j) as u32;
+                        let b = a + 1;
+                        let c = a + stride as u32;
+                        let d = c + 1;
+                        idx.extend_from_slice(&[a, b, d, a, d, c]);
+                    }
+                }
+                (pos, nrm, idx, mn, mx)
+            };
+
+        let (p0, n0, i0, mn0, mx0) = make_sphere(10, 14);
+        let (p1, n1, i1, mn1, mx1) = make_sphere(4, 6);
+        let to_bytes_f32 =
+            |v: &[f32]| -> Vec<u8> { v.iter().flat_map(|f| f.to_le_bytes()).collect() };
+        let to_bytes_u32 =
+            |v: &[u32]| -> Vec<u8> { v.iter().flat_map(|u| u.to_le_bytes()).collect() };
+
+        let chair_pos = push_raw(&to_bytes_f32(&p0), 5126, "VEC3", p0.len() / 3, Some((mn0, mx0)));
+        let chair_nrm = push_raw(&to_bytes_f32(&n0), 5126, "VEC3", n0.len() / 3, None);
+        let chair_idx = push_raw(&to_bytes_u32(&i0), 5125, "SCALAR", i0.len(), None);
+
+        let prop_pos = push_raw(&to_bytes_f32(&p1), 5126, "VEC3", p1.len() / 3, Some((mn1, mx1)));
+        let prop_nrm = push_raw(&to_bytes_f32(&n1), 5126, "VEC3", n1.len() / 3, None);
+        let prop_idx = push_raw(&to_bytes_u32(&i1), 5125, "SCALAR", i1.len(), None);
+
+        let mut nodes = Vec::new();
+        for i in 0..6 {
+            nodes.push(serde_json::json!({
+                "name": format!("Chair_{i}"),
+                "mesh": 0,
+                "translation": [i as f32 * 2.0, 0.0, 0.0]
+            }));
+        }
+        nodes.push(serde_json::json!({ "name": "PropA", "mesh": 1, "translation": [0.0, 0.0, 4.0] }));
+        nodes.push(serde_json::json!({ "name": "PropB", "mesh": 1, "translation": [3.0, 0.0, 4.0] }));
+
+        let doc = serde_json::json!({
+            "asset": { "version": "2.0" },
+            "scene": 0,
+            "scenes": [{ "nodes": (0..nodes.len()).collect::<Vec<_>>() }],
+            "nodes": nodes,
+            "meshes": [
+                {
+                    "name": "ChairProto",
+                    "primitives": [{ "attributes": { "POSITION": chair_pos, "NORMAL": chair_nrm }, "indices": chair_idx, "material": 0 }]
+                },
+                {
+                    "name": "PropProto",
+                    "primitives": [{ "attributes": { "POSITION": prop_pos, "NORMAL": prop_nrm }, "indices": prop_idx, "material": 1 }]
+                }
+            ],
+            "materials": [
+                { "name": "ChairMat", "pbrMetallicRoughness": { "baseColorFactor": [0.8, 0.3, 0.2, 1.0] } },
+                { "name": "PropMat", "pbrMetallicRoughness": { "baseColorFactor": [0.4, 0.6, 0.8, 1.0] } }
+            ],
+            "accessors": accs,
+            "bufferViews": bvs,
+            "buffers": [{ "byteLength": bin.len() }]
+        });
+        let mut json_bytes = serde_json::to_vec(&doc).unwrap();
+        while !json_bytes.len().is_multiple_of(4) {
+            json_bytes.push(b' ');
+        }
+        let total = 12 + 8 + json_bytes.len() + 8 + bin.len();
+        let mut out = Vec::with_capacity(total);
+        out.extend_from_slice(&0x46546C67u32.to_le_bytes());
+        out.extend_from_slice(&2u32.to_le_bytes());
+        out.extend_from_slice(&(total as u32).to_le_bytes());
+        out.extend_from_slice(&(json_bytes.len() as u32).to_le_bytes());
+        out.extend_from_slice(&0x4E4F534Au32.to_le_bytes());
+        out.extend_from_slice(&json_bytes);
+        out.extend_from_slice(&(bin.len() as u32).to_le_bytes());
+        out.extend_from_slice(&0x004E4942u32.to_le_bytes());
+        out.extend_from_slice(&bin);
+        out
+    }
+
+    #[test]
+    fn bug_10_app_dto_and_bridge_produce_identical_config_and_glb() {
+        let dir = std::env::temp_dir().join(format!(
+            "amo-bug10-app-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let in_path = dir.join("stage.glb");
+        let out_app = dir.join("out_app.glb");
+        let out_bridge = dir.join("out_bridge.glb");
+        std::fs::write(&in_path, build_instanced_stage_glb()).unwrap();
+
+        let wp = get_web_profile().profile;
+        let app_json = serde_json::json!({
+            "inputPath": in_path.to_string_lossy(),
+            "outputPath": out_app.to_string_lossy(),
+            "ratio": wp.ratio,
+            "maxTexSize": wp.max_tex_size,
+            "webpQuality": wp.webp_quality,
+            "stripTextures": wp.strip_textures,
+            "mergeStaticByMaterial": wp.merge_static_by_material,
+            "preserveInstances": wp.preserve_instances,
+            "instanceMinCount": wp.instance_min_count,
+            "fitWebBudget": wp.fit_web_budget,
+            "exportCompat": wp.export_compat,
+            "lockedMeshes": [],
+            "useAutoLocks": wp.use_auto_locks,
+            "memoryLimitMb": 2048
+        });
+        let app_req: OptimizeRequest = serde_json::from_value(app_json).unwrap();
+        let cfg_app = app_req.into_job_config();
+
+        let bridge_dto: mesh_opt_core::bridge::BridgeMeshOptions =
+            serde_json::from_str(r#"{"kind":"stage"}"#).unwrap();
+        let cfg_bridge = bridge_dto.into_job_config(2048).unwrap();
+
+        assert_eq!(cfg_app, cfg_bridge);
+        assert_eq!(cfg_app, JobConfig::web_profile());
+
+        let cancel = mesh_opt_core::types::CancelToken::new();
+        let rep_app = optimize_file(&in_path, &out_app, &cfg_app, &cancel, |_| {}).unwrap();
+        let rep_bridge = optimize_file(&in_path, &out_bridge, &cfg_bridge, &cancel, |_| {}).unwrap();
+
+        assert!(rep_app.preserved_instances);
+        assert_eq!(rep_app.profile_version, mesh_opt_core::types::WEB_PROFILE_VERSION);
+        assert_eq!(rep_app.effective_config, rep_bridge.effective_config);
+        assert_eq!(std::fs::read(&out_app).unwrap(), std::fs::read(&out_bridge).unwrap());
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

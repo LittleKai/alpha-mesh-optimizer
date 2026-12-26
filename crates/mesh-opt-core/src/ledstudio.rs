@@ -7,6 +7,7 @@ use crate::texture::process_textures;
 use crate::types::{
     fnv1a_64, AnalysisReport, CancelToken, JobConfig, OptError, OptimizationReport, ProgressEvent,
     StageScene, TexturePayload, MAX_MESHOPT_TOTAL_BYTES, MAX_MESHOPT_VIEW_BYTES,
+    WEB_PROFILE_VERSION,
 };
 use aes_gcm::aead::{rand_core::RngCore, Aead, KeyInit, OsRng, Payload};
 use aes_gcm::Aes256Gcm;
@@ -1657,6 +1658,11 @@ where
 {
     let started = Instant::now();
     cancel.check()?;
+    if !config.drop_meshes.is_empty() {
+        return Err(OptError::LedStudio(
+            "dropMeshes is not supported on .ledstudio projects because mesh indices are referenced by project surfaces/edits.".to_string(),
+        ));
+    }
     ensure_distinct_paths(in_path, out_path)?;
     let disk_input_bytes = fs::metadata(in_path)?.len();
     if disk_input_bytes > MAX_LEDSTUDIO_BYTES as u64 {
@@ -1712,13 +1718,22 @@ where
 
     let mut stage_cfg = config.clone();
     let mut instancing_fallback_warning: Option<String> = None;
+    let mut pre_adjustments: Vec<String> = Vec::new();
     if !export_glb_only {
         // .ledstudio packages are consumed exclusively by LumiStage Web, so keep Meshopt+WebP
-        stage_cfg.export_compat = crate::types::ExportCompatMode::Meshopt;
+        if stage_cfg.export_compat != crate::types::ExportCompatMode::Meshopt {
+            stage_cfg.export_compat = crate::types::ExportCompatMode::Meshopt;
+            pre_adjustments.push(
+                "exportCompat -> meshopt (.ledstudio requires LumiStage Web format)".to_string(),
+            );
+        }
         if stage_cfg.preserve_instances && project_has_dependent_source_keys(&project) {
             stage_cfg.preserve_instances = false;
             instancing_fallback_warning = Some(
                 "Skipped preserveInstances on .ledstudio with dependent sourceKey surfaces/edits to preserve legacy mesh indices.".to_string(),
+            );
+            pre_adjustments.push(
+                "preserveInstances -> false (.ledstudio contains sourceKey references requiring legacy mesh indices)".to_string(),
             );
         }
     }
@@ -1732,6 +1747,10 @@ where
         cancel,
         on_progress,
     )?;
+    if !pre_adjustments.is_empty() {
+        pre_adjustments.extend(out.config_adjustments);
+        out.config_adjustments = pre_adjustments;
+    }
     if let Some(w) = instancing_fallback_warning {
         out.warnings.push(w);
     }
@@ -1796,6 +1815,11 @@ where
             instanced_groups: out.instanced_groups,
             total_instances: out.total_instances,
             instance_vram_bytes: out.instance_vram_bytes,
+            effective_config: out.effective_config,
+            profile_version: WEB_PROFILE_VERSION,
+            config_adjustments: out.config_adjustments,
+            quality: out.quality,
+            simplify_engine: out.simplify_engine,
         });
     }
 
@@ -2172,6 +2196,11 @@ where
         instanced_groups: out.instanced_groups,
         total_instances: out.total_instances,
         instance_vram_bytes: out.instance_vram_bytes,
+        effective_config: out.effective_config,
+        profile_version: WEB_PROFILE_VERSION,
+        config_adjustments: out.config_adjustments,
+        quality: out.quality,
+        simplify_engine: out.simplify_engine,
     })
 }
 
@@ -3085,6 +3114,7 @@ mod tests {
                 mesh_index: Some(0),
                 children: vec![],
                 is_animated: false,
+                gpu_instances: vec![],
             });
         }
         let scene = StageScene {
@@ -3189,5 +3219,103 @@ mod tests {
         let (rep_off, json_off) = run_case("off_stale", make_proj(true, json!([]), json!({})), false);
         assert!(!rep_off.preserved_instances);
         assert!(json_off["model"].get("instancing").is_none(), "stale model.instancing must be removed when preserve_instances=false");
+    }
+
+    #[test]
+    fn phase2_ledstudio_quality_gate_and_rejects_drop_meshes() {
+        let dir = TempDirGuard::new("alpha_mesh_opt_ls_p2").unwrap();
+        let mesh = crate::types::StageMesh {
+            id: 0,
+            name: "StageProp".to_string(),
+            positions: vec![
+                [0.0, 0.0, 0.0],
+                [1.0, 0.0, 0.0],
+                [1.0, 1.0, 0.0],
+                [0.0, 1.0, 0.0],
+                [0.0, 0.0, 1.0],
+                [1.0, 0.0, 1.0],
+                [1.0, 1.0, 1.0],
+                [0.0, 1.0, 1.0],
+            ],
+            normals: vec![[0.0, 0.0, 1.0]; 8],
+            uvs: vec![[0.0, 0.0]; 8],
+            indices: vec![
+                0, 2, 1, 0, 3, 2,
+                4, 5, 6, 4, 6, 7,
+                0, 1, 5, 0, 5, 4,
+                3, 6, 2, 3, 7, 6,
+                0, 4, 7, 0, 7, 3,
+                1, 2, 6, 1, 6, 5,
+            ],
+            material_index: Some(0),
+            has_skin_or_morph: false,
+            ..Default::default()
+        };
+        let scene = StageScene {
+            name: "LsP2".to_string(),
+            root_nodes: vec![0],
+            nodes: vec![crate::types::StageNode {
+                name: "StageProp".to_string(),
+                matrix: [
+                    1.0, 0.0, 0.0, 0.0,
+                    0.0, 1.0, 0.0, 0.0,
+                    0.0, 0.0, 1.0, 0.0,
+                    0.0, 0.0, 0.0, 1.0,
+                ],
+                mesh_index: Some(0),
+                children: vec![],
+                is_animated: false,
+                gpu_instances: vec![],
+            }],
+            meshes: vec![mesh],
+            materials: vec![crate::types::StageMaterial::default()],
+            textures: vec![],
+            has_animations: false,
+            warnings: vec![],
+        };
+        let (glb_bytes, _) =
+            crate::glb_writer::encode_scene_glb_with_options(&scene, &[], None, false).unwrap();
+        let proj = json!({
+            "format": "ALPHA_LED_STUDIO/0.2",
+            "schemaVersion": 2,
+            "model": {
+                "name": "stage.glb",
+                "files": [{
+                    "name": "stage.glb",
+                    "path": "stage.glb",
+                    "data": format!("data:model/gltf-binary;base64,{}", BASE64_STD.encode(&glb_bytes))
+                }]
+            },
+            "media": [],
+            "screens": [],
+            "lights": [],
+            "live": {}
+        });
+        let in_ls = dir.path().join("in.ledstudio");
+        let out_ls = dir.path().join("out.ledstudio");
+        fs::write(&in_ls, serde_json::to_vec(&proj).unwrap()).unwrap();
+
+        // drop_meshes must be rejected on .ledstudio
+        let mut cfg_drop = JobConfig::web_profile();
+        cfg_drop.drop_meshes.insert(0);
+        let err = optimize_file(&in_ls, &out_ls, &cfg_drop, &CancelToken::new(), |_| {})
+            .expect_err("dropMeshes must be rejected for .ledstudio");
+        assert!(matches!(err, OptError::LedStudio(_)), "expected OptError::LedStudio, got {err:?}");
+
+        // Normal .ledstudio optimization runs through quality gate and stamps embedded GLB
+        let cfg_ok = JobConfig::web_profile();
+        let rep = optimize_file(&in_ls, &out_ls, &cfg_ok, &CancelToken::new(), |_| {}).unwrap();
+        assert!(rep.quality.measured_mesh_count >= 1);
+        let out_raw = fs::read(&out_ls).unwrap();
+        let (out_text, _) = decode_container(&out_raw, None).unwrap();
+        let out_json: Value = serde_json::from_str(&out_text).unwrap();
+        let data_url = out_json["model"]["files"][0]["data"].as_str().unwrap();
+        let embedded = decode_data_url_bytes(data_url, "model").unwrap();
+        let jlen = u32::from_le_bytes(embedded[12..16].try_into().unwrap()) as usize;
+        let gltf: Value = serde_json::from_slice(&embedded[20..20 + jlen]).unwrap();
+        assert!(
+            gltf["asset"]["extras"]["alphaMeshOptimizer"].get("qualityStatus").is_some(),
+            "embedded GLB stamp must record qualityStatus"
+        );
     }
 }

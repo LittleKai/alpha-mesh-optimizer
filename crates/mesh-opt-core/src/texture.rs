@@ -88,29 +88,30 @@ where
             .map_err(|e| OptError::TextureSafety(format!("Texture '{}' header error: {e}", tex.name)))?;
         validate_dimensions(orig_w, orig_h)?;
 
+        let needs_resize = max_tex_size > 0 && orig_w.max(orig_h) > max_tex_size;
+        let orig_valid_for_target = detected_fmt.and_then(|fmt| match fmt {
+            ImageFormat::Png => Some(("image/png", false)),
+            ImageFormat::Jpeg => Some(("image/jpeg", false)),
+            ImageFormat::WebP if use_webp => Some(("image/webp", true)),
+            _ => None,
+        });
+
         // Keep original bytes untouched when Keep mode is active and format matches target profile
-        // (for linear data maps like normal/ORM/occlusion, only keep lossless formats PNG/WebP as-is).
+        // (avoiding 6x PNG bloat on already-JPEG linear data maps like ORM while never degrading
+        // lossless data maps to lossy formats).
         if max_tex_size == 0 {
-            if let Some(fmt) = detected_fmt {
-                let (mime, is_webp) = match fmt {
-                    ImageFormat::Png => (Some("image/png"), false),
-                    ImageFormat::Jpeg if !tex.is_linear_data => (Some("image/jpeg"), false),
-                    ImageFormat::WebP if use_webp => (Some("image/webp"), true),
-                    _ => (None, false),
+            if let Some((mime_str, is_webp)) = orig_valid_for_target {
+                let encoded = EncodedTexture {
+                    bytes: tex.raw_bytes.clone(),
+                    mime_type: mime_str.to_string(),
+                    is_webp,
+                    width: orig_w,
+                    height: orig_h,
                 };
-                if let Some(mime_str) = mime {
-                    let encoded = EncodedTexture {
-                        bytes: tex.raw_bytes.clone(),
-                        mime_type: mime_str.to_string(),
-                        is_webp,
-                        width: orig_w,
-                        height: orig_h,
-                    };
-                    cache.insert(cache_key, encoded.clone());
-                    out.push(Some(encoded));
-                    on_progress(idx + 1, total);
-                    continue;
-                }
+                cache.insert(cache_key, encoded.clone());
+                out.push(Some(encoded));
+                on_progress(idx + 1, total);
+                continue;
             }
         }
 
@@ -193,6 +194,18 @@ where
                 }
             }
         };
+        let encoded = match orig_valid_for_target {
+            Some((mime_str, is_webp)) if !needs_resize && encoded.bytes.len() >= tex.raw_bytes.len() => {
+                EncodedTexture {
+                    bytes: tex.raw_bytes.clone(),
+                    mime_type: mime_str.to_string(),
+                    is_webp,
+                    width: orig_w,
+                    height: orig_h,
+                }
+            }
+            _ => encoded,
+        };
         cache.insert(cache_key, encoded.clone());
         out.push(Some(encoded));
         on_progress(idx + 1, total);
@@ -248,5 +261,86 @@ mod tests {
         assert_eq!(&t0.bytes[0..4], b"RIFF");
         assert_eq!(&t0.bytes[8..12], b"WEBP");
         assert_eq!(t0.bytes, encoded[1].as_ref().unwrap().bytes);
+    }
+
+    #[test]
+    fn phase4_preserves_linear_jpeg_and_never_bloats_or_downgrades_png_data() {
+        let mut img = ImageBuffer::<Rgba<u8>, Vec<u8>>::new(64, 64);
+        for (x, y, px) in img.enumerate_pixels_mut() {
+            *px = Rgba([((x * 17) ^ (y * 13)) as u8, (x * 7 + y * 5) as u8, 128, 255]);
+        }
+        let rgb = image::DynamicImage::ImageRgba8(img.clone()).to_rgb8();
+        let mut jpg_bytes = Vec::new();
+        JpegEncoder::new_with_quality(&mut jpg_bytes, 80)
+            .write_image(&rgb, 64, 64, ColorType::Rgb8.into())
+            .unwrap();
+        let mut png_bytes = Vec::new();
+        img.write_to(&mut Cursor::new(&mut png_bytes), ImageFormat::Png)
+            .unwrap();
+
+        let payloads = vec![
+            TexturePayload {
+                name: "ORM_Jpg".to_string(),
+                mime_type: "image/jpeg".to_string(),
+                raw_bytes: jpg_bytes.clone(),
+                width: 64,
+                height: 64,
+                content_hash: fnv1a_64(&jpg_bytes),
+                is_linear_data: true,
+            },
+            TexturePayload {
+                name: "Normal_Png".to_string(),
+                mime_type: "image/png".to_string(),
+                raw_bytes: png_bytes.clone(),
+                width: 64,
+                height: 64,
+                content_hash: fnv1a_64(&png_bytes),
+                is_linear_data: true,
+            },
+        ];
+
+        // Universal mode (use_webp = false): ORM JPEG stays JPEG (no 6x PNG bloat), Normal PNG stays PNG
+        let out_u = process_textures_with_format(
+            &payloads,
+            2048,
+            0.8,
+            false,
+            false,
+            &CancelToken::new(),
+            |_, _| {},
+        )
+        .unwrap();
+        assert_eq!(out_u[0].as_ref().unwrap().mime_type, "image/jpeg");
+        assert_eq!(out_u[0].as_ref().unwrap().bytes, jpg_bytes);
+        assert_eq!(out_u[1].as_ref().unwrap().mime_type, "image/png");
+        assert!(out_u[1].as_ref().unwrap().bytes.len() <= png_bytes.len());
+
+        // Keep mode (max_tex_size = 0): linear JPEG stays exact original bytes
+        let out_k = process_textures_with_format(
+            &payloads,
+            0,
+            0.8,
+            false,
+            false,
+            &CancelToken::new(),
+            |_, _| {},
+        )
+        .unwrap();
+        assert_eq!(out_k[0].as_ref().unwrap().bytes, jpg_bytes);
+        assert_eq!(out_k[1].as_ref().unwrap().bytes, png_bytes);
+
+        // WebP mode (use_webp = true): linear PNG is never converted to lossy WebP; keeps smaller of lossless WebP vs PNG
+        let out_w = process_textures_with_format(
+            &payloads,
+            2048,
+            0.8,
+            false,
+            true,
+            &CancelToken::new(),
+            |_, _| {},
+        )
+        .unwrap();
+        assert!(out_w[0].as_ref().unwrap().bytes.len() <= jpg_bytes.len());
+        assert!(out_w[1].as_ref().unwrap().bytes.len() <= png_bytes.len());
     }
 }

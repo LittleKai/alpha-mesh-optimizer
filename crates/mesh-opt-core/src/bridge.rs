@@ -27,7 +27,7 @@ use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper_util::rt::TokioIo;
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fs;
 use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -115,7 +115,7 @@ pub struct BridgeStatusSnapshot {
     pub ffmpeg_available: bool,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct BridgeMeshOptions {
     pub ratio: Option<f32>,
@@ -129,26 +129,9 @@ pub struct BridgeMeshOptions {
     pub instance_min_count: Option<usize>,
     pub fit_web_budget: Option<bool>,
     pub export_compat: Option<ExportCompatMode>,
+    pub shape_first: Option<bool>,
+    pub drop_meshes: Option<Vec<usize>>,
     pub kind: Option<String>,
-}
-
-impl Default for BridgeMeshOptions {
-    fn default() -> Self {
-        Self {
-            ratio: Some(0.5),
-            target_error: Some(0.02),
-            max_tex_size: Some(2048),
-            webp_quality: Some(0.80),
-            strip_textures: Some(false),
-            use_auto_locks: Some(true),
-            merge_static_by_material: Some(true),
-            preserve_instances: Some(true),
-            instance_min_count: Some(3),
-            fit_web_budget: Some(true),
-            export_compat: Some(ExportCompatMode::Auto),
-            kind: Some("stage".into()),
-        }
-    }
 }
 
 impl BridgeMeshOptions {
@@ -158,30 +141,58 @@ impl BridgeMeshOptions {
                 return Err(format!("Invalid mesh kind '{k}' (expected 'stage' or 'prop')."));
             }
         }
-        let ratio = self.ratio.unwrap_or(0.5).clamp(0.05, 0.95);
-        let target_error = self.target_error.unwrap_or(0.02).clamp(0.001, 0.25);
-        let max_tex_size = self.max_tex_size.unwrap_or(2048).min(4096);
-        let webp_quality = self.webp_quality.unwrap_or(0.80).clamp(0.1, 1.0);
-        let instance_min_count = self.instance_min_count.unwrap_or(3).clamp(2, 100);
-        Ok(JobConfig {
-            ratio,
-            target_error,
-            max_tex_size,
-            webp_quality,
-            strip_textures: self.strip_textures.unwrap_or(false),
-            use_auto_locks: self.use_auto_locks.unwrap_or(true),
-            merge_static_by_material: self.merge_static_by_material.unwrap_or(true),
-            preserve_instances: self.preserve_instances.unwrap_or(true),
-            instance_min_count,
-            fit_web_budget: self.fit_web_budget.unwrap_or(true),
-            export_compat: self.export_compat.unwrap_or(ExportCompatMode::Auto),
-            locked_meshes: HashSet::new(),
-            memory_limit_bytes: mem_limit_mb.max(256).saturating_mul(1024 * 1024),
-            password: None,
-            optimize_characters: false,
-            optimize_videos: false,
-            video_config: None,
-        })
+        let mut cfg = JobConfig::web_profile();
+        if let Some(v) = self.ratio {
+            // Live pre-v3 Web clients send the full legacy defaults including `targetError` and
+            // `ratio: 0.5`. Under v3 `ratio` scales the Web budget, so forwarding `0.5` would halve
+            // their budget. New Web clients send overrides only and never send `targetError`.
+            let is_legacy_default_ratio =
+                self.target_error.is_some() && (v - 0.5).abs() <= 1e-6;
+            cfg.ratio = if is_legacy_default_ratio { 1.0 } else { v };
+        }
+        if let Some(v) = self.target_error {
+            cfg.target_error = v;
+        }
+        if let Some(v) = self.max_tex_size {
+            cfg.max_tex_size = v;
+        }
+        if let Some(v) = self.webp_quality {
+            cfg.webp_quality = v;
+        }
+        if let Some(v) = self.strip_textures {
+            cfg.strip_textures = v;
+        }
+        if let Some(v) = self.use_auto_locks {
+            cfg.use_auto_locks = v;
+        }
+        if let Some(v) = self.merge_static_by_material {
+            cfg.merge_static_by_material = v;
+        }
+        if let Some(v) = self.preserve_instances {
+            cfg.preserve_instances = v;
+        }
+        if let Some(v) = self.instance_min_count {
+            cfg.instance_min_count = v;
+        }
+        if let Some(v) = self.fit_web_budget {
+            cfg.fit_web_budget = v;
+        }
+        if let Some(v) = self.export_compat {
+            cfg.export_compat = v;
+        }
+        if let Some(v) = self.shape_first {
+            cfg.shape_first = v;
+        }
+        if let Some(v) = self.drop_meshes {
+            cfg.drop_meshes = v.into_iter().collect();
+        }
+        cfg.ratio = cfg.ratio.clamp(0.05, 1.0);
+        cfg.target_error = cfg.target_error.clamp(0.001, 0.25);
+        cfg.max_tex_size = cfg.max_tex_size.min(4096);
+        cfg.webp_quality = cfg.webp_quality.clamp(0.1, 1.0);
+        cfg.instance_min_count = cfg.instance_min_count.clamp(2, 100);
+        cfg.memory_limit_bytes = mem_limit_mb.max(256).saturating_mul(1024 * 1024);
+        Ok(cfg)
     }
 }
 
@@ -1022,6 +1033,7 @@ fn handle_health(state: &BridgeState, origin: Option<&str>) -> Response<RespBody
         "protocol": PROTOCOL_SCHEME,
         "capabilities": {
             "mesh": true,
+            "meshProfileVersion": crate::types::WEB_PROFILE_VERSION,
             "meshExtensions": ALLOWED_MESH_EXTS,
             "video": state.ffmpeg_available,
             "videoExtensions": ALLOWED_VIDEO_EXTS,
@@ -1897,6 +1909,7 @@ fn handle_delete_job(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashSet;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpStream;
 
@@ -2306,6 +2319,85 @@ mod tests {
         assert!(!job_dir.exists(), "job temp dir should be deleted on DELETE");
 
         handle.stop();
+        });
+    }
+
+    #[test]
+    fn bug_10_bridge_mesh_options_uses_web_profile_and_health_reports_version() {
+        let from_kind: BridgeMeshOptions = serde_json::from_str(r#"{"kind":"stage"}"#).unwrap();
+        let cfg_from_kind = from_kind.into_job_config(2048).unwrap();
+        let cfg_default = BridgeMeshOptions::default().into_job_config(2048).unwrap();
+        assert_eq!(cfg_from_kind, JobConfig::web_profile());
+        assert_eq!(cfg_default, JobConfig::web_profile());
+
+        let clamped: BridgeMeshOptions = serde_json::from_str(
+            r#"{"kind":"prop","ratio":0.01,"targetError":9.0,"maxTexSize":99999,"webpQuality":0.0,"instanceMinCount":1}"#,
+        )
+        .unwrap();
+        let cfg_clamped = clamped.into_job_config(64).unwrap();
+        assert_eq!(cfg_clamped.ratio, 0.05);
+        assert_eq!(cfg_clamped.target_error, 0.25);
+        assert_eq!(cfg_clamped.max_tex_size, 4096);
+        assert_eq!(cfg_clamped.webp_quality, 0.1);
+        assert_eq!(cfg_clamped.instance_min_count, 2);
+        assert_eq!(cfg_clamped.memory_limit_bytes, 256 * 1024 * 1024);
+
+        let full_ratio: BridgeMeshOptions = serde_json::from_str(r#"{"ratio":1.0}"#).unwrap();
+        assert_eq!(full_ratio.into_job_config(2048).unwrap().ratio, 1.0);
+        assert_eq!(crate::types::WEB_PROFILE_VERSION, 4);
+        assert_eq!(cfg_default.simplify_engine, crate::types::SimplifyEngine::WorldError);
+
+        // Old live Web client sends full legacy payload with ratio=0.5 + targetError=0.02:
+        // treat ratio as legacy default -> 1.0 so geometry config matches new Web requests.
+        let old_web: BridgeMeshOptions = serde_json::from_str(
+            r#"{"kind":"stage","ratio":0.5,"targetError":0.02,"maxTexSize":2048,"webpQuality":0.8,"stripTextures":false,"useAutoLocks":true,"mergeStaticByMaterial":true,"preserveInstances":true,"instanceMinCount":3,"fitWebBudget":true,"exportCompat":"auto"}"#,
+        )
+        .unwrap();
+        let cfg_old_web = old_web.into_job_config(2048).unwrap();
+        assert_eq!(cfg_old_web.ratio, 1.0);
+        assert_eq!(cfg_old_web.simplify_engine, cfg_default.simplify_engine);
+        assert_eq!(cfg_old_web.fit_web_budget, cfg_default.fit_web_budget);
+        assert_eq!(cfg_old_web.preserve_instances, cfg_default.preserve_instances);
+        assert_eq!(cfg_old_web.merge_static_by_material, cfg_default.merge_static_by_material);
+        assert_eq!(cfg_old_web.max_tex_size, cfg_default.max_tex_size);
+        assert_eq!(cfg_old_web.export_compat, cfg_default.export_compat);
+
+        // New Web client omitting targetError keeps explicit ratio=0.5 intact.
+        let new_half: BridgeMeshOptions = serde_json::from_str(r#"{"ratio":0.5}"#).unwrap();
+        assert_eq!(new_half.into_job_config(2048).unwrap().ratio, 0.5);
+
+        // Explicit non-0.5 ratio with targetError is also preserved.
+        let explicit_third: BridgeMeshOptions =
+            serde_json::from_str(r#"{"ratio":0.3,"targetError":0.02}"#).unwrap();
+        assert_eq!(explicit_third.into_job_config(2048).unwrap().ratio, 0.3);
+
+        run_async(async {
+            let handle = spawn_bridge(
+                BridgeConfig {
+                    port: 0,
+                    ..Default::default()
+                },
+                JobSlot::new(),
+            )
+            .await
+            .unwrap();
+            let port = handle.port();
+            let health_resp = raw_http(
+                port,
+                format!(
+                    "GET /api/v1/health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+                )
+                .as_bytes(),
+            )
+            .await;
+            assert!(health_resp.starts_with("HTTP/1.1 200"));
+            let body = health_resp.split("\r\n\r\n").nth(1).unwrap();
+            let json: serde_json::Value = serde_json::from_str(body).unwrap();
+            assert_eq!(
+                json["capabilities"]["meshProfileVersion"].as_u64(),
+                Some(crate::types::WEB_PROFILE_VERSION as u64)
+            );
+            handle.stop();
         });
     }
 }
