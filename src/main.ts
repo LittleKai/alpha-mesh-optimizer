@@ -249,6 +249,15 @@ interface UpdateInfo {
   canSelfUpdate?: boolean;
 }
 
+type UpdateDialogMode = 'confirm' | 'progress' | 'error';
+type UpdatePhase = 'connecting' | 'downloading' | 'verifying' | 'extracting' | 'applying';
+
+interface UpdateProgressEvent {
+  phase: UpdatePhase;
+  downloaded: number;
+  total: number;
+}
+
 const LANG_STORAGE_KEY = 'alpha-mesh-opt:lang';
 const BRIDGE_PREF_STORAGE_KEY = 'alpha-mesh-opt:web-bridge-enabled';
 const RECENT_JOBS_STORAGE_KEY = 'alpha-mesh-opt:recent-jobs-v1';
@@ -475,6 +484,12 @@ const state = {
   updating: false,
   updateDialogOpen: false,
   updateDialogAutoShown: false,
+  updateDialogMode: 'confirm' as UpdateDialogMode,
+  updatePhase: 'connecting' as UpdatePhase,
+  updateDownloaded: 0,
+  updateTotal: 0,
+  updateCancelling: false,
+  updateError: '',
   recentJobs: loadRecentJobs() as RecentJobEntry[],
 };
 
@@ -576,19 +591,84 @@ function setThemePreference(pref: ThemePreference) {
 async function installUpdate() {
   if (state.busy || state.batchRunning || state.updating) return;
   const selfUpdate = state.update?.canSelfUpdate !== false;
-  state.updating = selfUpdate;
+  const dialog = getUpdateDialog();
+  const useModal = supportsNativeDialog(dialog);
   state.errorMsg = '';
+  state.updateError = '';
+  state.updateCancelling = false;
+
+  if (selfUpdate) {
+    state.updating = true;
+    state.updateDialogMode = 'progress';
+    state.updatePhase = 'connecting';
+    state.updateDownloaded = 0;
+    state.updateTotal = 0;
+    if (useModal) {
+      state.updateDialogOpen = true;
+      syncUpdateDialog();
+      if (!dialog.open) {
+        dialog.showModal();
+      }
+    }
+  }
   render();
+
+  const onProgress = new Channel<UpdateProgressEvent>();
+  onProgress.onmessage = (ev) => {
+    if (!state.updating || state.updateDialogMode !== 'progress') return;
+    state.updatePhase = ev.phase;
+    state.updateDownloaded = ev.downloaded;
+    state.updateTotal = ev.total;
+    updateUpdateDialogProgressDomOnly();
+  };
+
   try {
-    await invoke('install_update'); // Windows exits and restarts; macOS opens download page
+    await invoke('install_update', { onProgress }); // Windows exits and restarts; macOS opens download page
     if (!selfUpdate) {
       state.updating = false;
       render();
     }
   } catch (err) {
-    state.errorMsg = String(err);
+    const msg = String(err);
     state.updating = false;
+    state.updateCancelling = false;
+    if (msg.includes('UPDATE_CANCELLED')) {
+      state.updateDialogMode = 'confirm';
+      state.updateError = '';
+      if (useModal) {
+        dialog.setAttribute('closedby', 'any');
+        if (dialog.open) {
+          dialog.close();
+        }
+      }
+      state.updateDialogOpen = false;
+      render();
+      return;
+    }
+    state.updateDialogMode = 'error';
+    state.updateError = msg;
+    if (useModal) {
+      dialog.setAttribute('closedby', 'any');
+      state.updateDialogOpen = true;
+      syncUpdateDialog();
+      if (!dialog.open) {
+        dialog.showModal();
+      }
+    } else {
+      state.errorMsg = msg;
+    }
     render();
+  }
+}
+
+async function cancelUpdateDownload() {
+  if (!state.updating || state.updateCancelling || state.updatePhase === 'applying') return;
+  state.updateCancelling = true;
+  updateUpdateDialogProgressDomOnly();
+  try {
+    await invoke<boolean>('cancel_optimization');
+  } catch (err) {
+    console.warn('cancel_optimization (update) failed:', err);
   }
 }
 
@@ -1458,6 +1538,75 @@ function supportsNativeDialog(dialog: HTMLDialogElement | null): dialog is HTMLD
   );
 }
 
+function isUpdateDialogLocked(): boolean {
+  return state.updating && state.updateDialogMode === 'progress';
+}
+
+function updatePhaseLabel(L: Lang, phase: UpdatePhase): string {
+  switch (phase) {
+    case 'connecting':
+      return t(L, 'Đang kết nối máy chủ cập nhật...', 'Connecting to update server...');
+    case 'downloading':
+      return t(L, 'Đang tải gói cập nhật...', 'Downloading update package...');
+    case 'verifying':
+      return t(L, 'Đang kiểm tra toàn vẹn SHA-256...', 'Verifying SHA-256 integrity...');
+    case 'extracting':
+      return t(L, 'Đang giải nén bản cập nhật...', 'Extracting update package...');
+    case 'applying':
+      return t(L, 'Đang cài đặt và khởi động lại ứng dụng...', 'Installing and restarting app...');
+  }
+}
+
+function updateUpdateDialogProgressDomOnly() {
+  const dialog = getUpdateDialog();
+  if (!dialog || state.updateDialogMode !== 'progress') return;
+  const L = state.lang;
+  const phase = state.updatePhase;
+  const downloaded = state.updateDownloaded;
+  const total = state.updateTotal;
+
+  const phaseEl = document.getElementById('updateProgressPhase');
+  const pctEl = document.getElementById('updateProgressPct');
+  const bar = document.getElementById('updateProgressBar') as HTMLProgressElement | null;
+  const bytesEl = document.getElementById('updateProgressBytes');
+  const cancelBtn = document.getElementById('updateCancelBtn') as HTMLButtonElement | null;
+
+  if (phaseEl) {
+    phaseEl.textContent =
+      state.updateCancelling && phase !== 'applying'
+        ? t(L, 'Đang hủy tải bản cập nhật...', 'Cancelling update download...')
+        : updatePhaseLabel(L, phase);
+  }
+
+  if (phase === 'downloading' && total > 0) {
+    const pct = Math.min(100, Math.round((downloaded / total) * 100));
+    if (bar) bar.value = pct;
+    if (pctEl) pctEl.textContent = `${pct}%`;
+    if (bytesEl) bytesEl.textContent = `${formatBytes(downloaded)} / ${formatBytes(total)}`;
+  } else if (phase === 'applying') {
+    if (bar) bar.value = 100;
+    if (pctEl) pctEl.textContent = '100%';
+    if (bytesEl) bytesEl.textContent = total > 0 ? formatBytes(total) : '';
+  } else {
+    if (bar) bar.removeAttribute('value');
+    if (pctEl) pctEl.textContent = '';
+    if (bytesEl) bytesEl.textContent = total > 0 ? formatBytes(total) : '';
+  }
+
+  if (cancelBtn) {
+    if (phase === 'applying') {
+      cancelBtn.hidden = true;
+      cancelBtn.disabled = true;
+    } else {
+      cancelBtn.hidden = false;
+      cancelBtn.disabled = state.updateCancelling;
+      cancelBtn.textContent = state.updateCancelling
+        ? t(L, 'Đang hủy...', 'Cancelling...')
+        : t(L, 'Hủy tải', 'Cancel');
+    }
+  }
+}
+
 function syncUpdateDialog() {
   const dialog = getUpdateDialog();
   const u = state.update;
@@ -1465,22 +1614,96 @@ function syncUpdateDialog() {
   const L = state.lang;
   const notes = u.notes.trim();
   const selfUpdate = u.canSelfUpdate !== false;
+  const mode = state.updateDialogMode;
 
+  dialog.setAttribute('closedby', isUpdateDialogLocked() ? 'none' : 'any');
   dialog.dataset.renderedLang = L;
   dialog.dataset.renderedVersion = u.latest;
+  dialog.dataset.renderedMode = mode;
+
+  const versionsHtml = `
+    <div class="update-dialog-versions tabular">
+      <span class="version-badge">v${esc(u.current)}</span>
+      <span class="update-dialog-arrow" aria-hidden="true">→</span>
+      <span class="version-badge is-new">v${esc(u.latest)}</span>
+    </div>
+  `;
+
+  if (mode === 'progress') {
+    dialog.innerHTML = `
+      <div class="update-dialog-form">
+        <div class="update-dialog-head">
+          <div class="update-dialog-icon" aria-hidden="true">${ICONS.download}</div>
+          <div class="update-dialog-title-wrap">
+            <h1 id="updateDialogTitle" class="update-dialog-title">${esc(
+              t(L, 'Đang cập nhật phiên bản mới', 'Updating to New Version')
+            )}</h1>
+            ${versionsHtml}
+          </div>
+        </div>
+        <p id="updateDialogDesc" class="update-dialog-desc">${esc(
+          t(
+            L,
+            'Vui lòng không đóng ứng dụng. Sau khi tải và kiểm tra SHA-256 hoàn tất, ứng dụng sẽ tự động cài đặt và khởi động lại.',
+            'Please keep the app open. After downloading and verifying SHA-256 integrity, the app will install and restart automatically.'
+          )
+        )}</p>
+        <div class="update-progress-wrap">
+          <div class="update-progress-head">
+            <label for="updateProgressBar" id="updateProgressPhase" class="update-progress-phase" role="status" aria-live="polite"></label>
+            <span id="updateProgressPct" class="update-progress-pct tabular"></span>
+          </div>
+          <progress id="updateProgressBar" class="update-progress-bar" max="100"></progress>
+          <div id="updateProgressBytes" class="update-progress-bytes tabular"></div>
+        </div>
+        <div class="update-dialog-actions">
+          <button id="updateCancelBtn" type="button" class="btn" data-update-action="cancel">${esc(
+            t(L, 'Hủy tải', 'Cancel')
+          )}</button>
+        </div>
+      </div>
+    `;
+    updateUpdateDialogProgressDomOnly();
+    return;
+  }
+
+  if (mode === 'error') {
+    dialog.innerHTML = `
+      <div class="update-dialog-form">
+        <div class="update-dialog-head">
+          <div class="update-dialog-icon is-error" aria-hidden="true">${ICONS.errCircle}</div>
+          <div class="update-dialog-title-wrap">
+            <h1 id="updateDialogTitle" class="update-dialog-title">${esc(
+              t(L, 'Cập nhật không thành công', 'Update Failed')
+            )}</h1>
+            ${versionsHtml}
+          </div>
+        </div>
+        <div id="updateDialogDesc" class="update-dialog-error" role="alert">${esc(
+          state.updateError
+        )}</div>
+        <div class="update-dialog-actions">
+          <button type="button" class="btn" data-update-action="close" autofocus>${esc(
+            t(L, 'Đóng', 'Close')
+          )}</button>
+          <button type="button" class="btn primary" data-update-action="retry">${ICONS.download}<span>${esc(
+            t(L, 'Thử lại', 'Retry')
+          )}</span></button>
+        </div>
+      </div>
+    `;
+    return;
+  }
+
   dialog.innerHTML = `
-    <form method="dialog" class="update-dialog-form">
+    <div class="update-dialog-form">
       <div class="update-dialog-head">
         <div class="update-dialog-icon" aria-hidden="true">${ICONS.download}</div>
         <div class="update-dialog-title-wrap">
           <h1 id="updateDialogTitle" class="update-dialog-title">${esc(
             t(L, 'Đã có phiên bản mới', 'New Version Available')
           )}</h1>
-          <div class="update-dialog-versions tabular">
-            <span class="version-badge">v${esc(u.current)}</span>
-            <span class="update-dialog-arrow" aria-hidden="true">→</span>
-            <span class="version-badge is-new">v${esc(u.latest)}</span>
-          </div>
+          ${versionsHtml}
         </div>
       </div>
       <p id="updateDialogDesc" class="update-dialog-desc">${esc(
@@ -1504,14 +1727,16 @@ function syncUpdateDialog() {
           : ''
       }
       <div class="update-dialog-actions">
-        <button type="submit" value="later" class="btn" autofocus>${esc(t(L, 'Để sau', 'Later'))}</button>
-        <button type="submit" value="update" class="btn primary">${ICONS.download}<span>${esc(
+        <button type="button" class="btn" data-update-action="later" autofocus>${esc(
+          t(L, 'Để sau', 'Later')
+        )}</button>
+        <button type="button" class="btn primary" data-update-action="start">${ICONS.download}<span>${esc(
           selfUpdate
             ? t(L, 'Cập nhật ngay', 'Update Now')
             : t(L, 'Tải bản mới', 'Download Update')
         )}</span></button>
       </div>
-    </form>
+    </div>
   `;
 }
 
@@ -1523,6 +1748,8 @@ function openUpdateDialog() {
     void installUpdate();
     return;
   }
+  state.updateDialogMode = 'confirm';
+  state.updateError = '';
   state.updateDialogOpen = true;
   syncUpdateDialog();
   if (!dialog.open) {
@@ -1551,12 +1778,42 @@ function wireUpdateDialog() {
   const dialog = getUpdateDialog();
   if (!supportsNativeDialog(dialog)) return;
 
+  dialog.addEventListener('cancel', (ev) => {
+    if (isUpdateDialogLocked()) {
+      ev.preventDefault();
+    }
+  });
+
   dialog.addEventListener('close', () => {
-    const choice = dialog.returnValue;
+    if (isUpdateDialogLocked()) {
+      queueMicrotask(() => {
+        if (isUpdateDialogLocked() && !dialog.open) {
+          dialog.showModal();
+        }
+      });
+      return;
+    }
     dialog.returnValue = '';
     state.updateDialogOpen = false;
-    if (choice === 'update') {
+    state.updateDialogMode = 'confirm';
+    state.updateError = '';
+  });
+
+  dialog.addEventListener('click', (ev) => {
+    const btn = (ev.target as HTMLElement | null)?.closest<HTMLButtonElement>('[data-update-action]');
+    if (!btn) return;
+    const action = btn.dataset.updateAction;
+    if (action === 'later' || action === 'close') {
+      if (!isUpdateDialogLocked()) {
+        dialog.close();
+      }
+    } else if (action === 'start' || action === 'retry') {
+      if (state.update?.canSelfUpdate === false) {
+        dialog.close();
+      }
       void installUpdate();
+    } else if (action === 'cancel') {
+      void cancelUpdateDownload();
     }
   });
 
@@ -1572,10 +1829,17 @@ function wireUpdateDialog() {
     };
     let pressedOutside = false;
     dialog.addEventListener('pointerdown', (ev) => {
-      pressedOutside = ev.isPrimary && ev.button === 0 && isOutside(ev);
+      pressedOutside =
+        !isUpdateDialogLocked() && ev.isPrimary && ev.button === 0 && isOutside(ev);
     });
     dialog.addEventListener('pointerup', (ev) => {
-      if (pressedOutside && ev.isPrimary && ev.button === 0 && isOutside(ev)) {
+      if (
+        !isUpdateDialogLocked() &&
+        pressedOutside &&
+        ev.isPrimary &&
+        ev.button === 0 &&
+        isOutside(ev)
+      ) {
         dialog.close();
       }
       pressedOutside = false;
@@ -3087,7 +3351,8 @@ function render() {
     state.updateDialogOpen &&
     updDlg?.open &&
     (updDlg.dataset.renderedLang !== state.lang ||
-      updDlg.dataset.renderedVersion !== state.update?.latest)
+      updDlg.dataset.renderedVersion !== state.update?.latest ||
+      updDlg.dataset.renderedMode !== state.updateDialogMode)
   ) {
     syncUpdateDialog();
   }

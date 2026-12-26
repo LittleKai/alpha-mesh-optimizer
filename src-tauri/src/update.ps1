@@ -14,15 +14,88 @@ $log = Join-Path $env:AMO_WORK 'update.log'
 function Write-Log($msg) { Add-Content -LiteralPath $log -Value "[$(Get-Date -Format s)] $msg" -Encoding UTF8 }
 
 if ($Phase -eq 'download') {
+    function Write-ProgressEvent([string]$PhaseName, [int64]$Downloaded, [int64]$Total) {
+        [Console]::Out.WriteLine("PROGRESS|$PhaseName|$Downloaded|$Total")
+        [Console]::Out.Flush()
+    }
     try {
         [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+        $expectedSize = [int64]$env:AMO_SIZE
+        if ($expectedSize -le 0) { throw "Invalid expected size: $env:AMO_SIZE." }
         $targetFile = if ($kind -eq 'nsis') { $setupExe } else { $zip }
-        Invoke-WebRequest -UseBasicParsing -TimeoutSec 300 -Uri $env:AMO_URL -OutFile $targetFile
+        Write-ProgressEvent 'connecting' 0 $expectedSize
+
+        $uri = [Uri]$env:AMO_URL
+        if ($uri.Scheme -ne 'https') { throw "Refused non-HTTPS URL: $($uri.Scheme)" }
+        $resp = $null
+        $stream = $null
+        $fs = $null
+        [int64]$downloaded = 0
+        $total = $expectedSize
+        try {
+            $maxRedirects = 5
+            for ($hop = 0; $hop -le $maxRedirects; $hop++) {
+                [System.Net.HttpWebRequest]$req = [System.Net.WebRequest]::Create($uri)
+                $req.Method = 'GET'
+                $req.Timeout = 30000
+                $req.ReadWriteTimeout = 30000
+                $req.AllowAutoRedirect = $false
+                $req.UserAgent = 'ALPHA-Mesh-Optimizer-Updater'
+                $resp = [System.Net.HttpWebResponse]$req.GetResponse()
+                $code = [int]$resp.StatusCode
+                if ($code -in 301, 302, 303, 307, 308) {
+                    $loc = $resp.Headers['Location']
+                    $resp.Dispose()
+                    $resp = $null
+                    if ([string]::IsNullOrWhiteSpace($loc)) {
+                        throw "Redirect ($code) missing Location header."
+                    }
+                    if ($hop -eq $maxRedirects) {
+                        throw "Too many redirects (>$maxRedirects)."
+                    }
+                    $uri = [Uri]::new($uri, $loc)
+                    if ($uri.Scheme -ne 'https') {
+                        throw "Refused non-HTTPS redirect: $($uri.Scheme)"
+                    }
+                    continue
+                }
+                break
+            }
+            if (-not $resp) { throw 'No HTTP response received.' }
+            if ($resp.ResponseUri.Scheme -ne 'https') {
+                throw "Refused non-HTTPS redirect: $($resp.ResponseUri.Scheme)"
+            }
+            if ($resp.ContentLength -gt 0) { $total = [int64]$resp.ContentLength }
+            $stream = $resp.GetResponseStream()
+            $fs = [System.IO.File]::Create($targetFile)
+            $buf = New-Object byte[] 65536
+            $sw = [System.Diagnostics.Stopwatch]::StartNew()
+            Write-ProgressEvent 'downloading' 0 $total
+            while (($read = $stream.Read($buf, 0, $buf.Length)) -gt 0) {
+                $downloaded += $read
+                if ($downloaded -gt $expectedSize) {
+                    throw "Download exceeded expected size: got more than $expectedSize bytes."
+                }
+                $fs.Write($buf, 0, $read)
+                if ($sw.ElapsedMilliseconds -ge 150) {
+                    Write-ProgressEvent 'downloading' $downloaded $total
+                    $sw.Restart()
+                }
+            }
+        } finally {
+            if ($fs) { $fs.Dispose() }
+            if ($stream) { $stream.Dispose() }
+            if ($resp) { $resp.Dispose() }
+        }
+        Write-ProgressEvent 'downloading' $downloaded $total
+
         $len = (Get-Item -LiteralPath $targetFile).Length
-        if ($len -ne [int64]$env:AMO_SIZE) { throw "Size mismatch: got $len bytes, expected $env:AMO_SIZE." }
+        if ($len -ne $expectedSize) { throw "Size mismatch: got $len bytes, expected $expectedSize." }
+        Write-ProgressEvent 'verifying' $len $len
         $hash = (Get-FileHash -LiteralPath $targetFile -Algorithm SHA256).Hash
         if ($hash -ne $env:AMO_SHA256) { throw 'SHA-256 mismatch: downloaded package is corrupted or tampered.' }
         if ($kind -ne 'nsis') {
+            Write-ProgressEvent 'extracting' $len $len
             Expand-Archive -LiteralPath $zip -DestinationPath $stage -Force
             if (-not (Test-Path -LiteralPath (Join-Path $stage $env:AMO_EXE))) { throw "$env:AMO_EXE is missing from the package." }
         }

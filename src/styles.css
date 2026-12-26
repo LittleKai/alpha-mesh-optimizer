@@ -200,6 +200,10 @@ body {
   transition: background-color 150ms ease, color 150ms ease;
 }
 
+[hidden] {
+  display: none !important;
+}
+
 button,
 input,
 select {
@@ -1774,6 +1778,116 @@ dialog.update-dialog::backdrop {
   align-items: center;
   gap: 8px;
   padding-top: 4px;
+}
+
+.update-dialog-icon.is-error {
+  background: var(--err-soft);
+  border-color: var(--err-border);
+  color: var(--err);
+}
+
+.update-dialog-error {
+  max-height: 140px;
+  overflow: auto;
+  padding: 10px 12px;
+  border-radius: var(--radius-md);
+  background: var(--err-soft);
+  border: 1px solid var(--err-border);
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--err-text);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.update-progress-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.update-progress-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 10px;
+}
+
+.update-progress-phase {
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--text-primary);
+  min-width: 0;
+}
+
+.update-progress-pct {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--accent);
+  flex-shrink: 0;
+}
+
+.update-progress-bytes {
+  min-height: 18px;
+  font-size: 12px;
+  color: var(--text-tertiary);
+}
+
+progress.update-progress-bar {
+  appearance: none;
+  border: 0 solid;
+  overflow: clip;
+  container-type: inline-size;
+  width: 100%;
+  height: 8px;
+  --progress-bar-radius: 1e5px;
+  border-radius: var(--progress-bar-radius);
+  background: var(--bg-subtle);
+  --progress-bar-indeterminate-size: 32%;
+  --progress-bar-indeterminate-animation-duration: 1.4s;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  progress.update-progress-bar {
+    --progress-bar-indeterminate-animation-duration: 10s;
+  }
+}
+
+progress.update-progress-bar:indeterminate {
+  --progress-bar-animation: progress-bar-indeterminate
+    var(--progress-bar-indeterminate-animation-duration) infinite linear;
+}
+
+progress.update-progress-bar::-webkit-progress-bar {
+  background: transparent;
+}
+
+progress.update-progress-bar::-webkit-progress-value {
+  background: var(--accent-solid);
+  border-radius: var(--progress-bar-radius);
+  transition: inline-size 0.2s;
+  animation: var(--progress-bar-animation, revert-rule);
+}
+
+progress.update-progress-bar::-moz-progress-bar {
+  background: var(--accent-solid);
+  border-radius: var(--progress-bar-radius);
+  transition: inline-size 0.2s;
+  animation: var(--progress-bar-animation, revert-rule);
+}
+
+@keyframes progress-bar-indeterminate {
+  from,
+  to {
+    inline-size: var(--progress-bar-indeterminate-size);
+    margin-right: auto;
+  }
+  from {
+    translate: -100%;
+  }
+  to {
+    translate: 100cqi;
+  }
 }
 
 .sr-only {

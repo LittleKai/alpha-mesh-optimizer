@@ -695,33 +695,47 @@ async fn check_update() -> Result<updater::UpdateInfo, String> {
         .map_err(|e| format!("Worker task panicked: {e}"))?
 }
 
+fn is_update_job_active(slot: &JobSlot) -> bool {
+    slot.snapshot()
+        .is_some_and(|j| j.owner == JobOwner::Gui && j.kind == "update")
+}
+
 #[tauri::command]
-async fn install_update(app: tauri::AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+async fn install_update(
+    app: tauri::AppHandle,
+    on_progress: Channel<updater::UpdateProgressEvent>,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
     #[cfg(windows)]
     {
-        let (_cancel, _job_guard) = acquire_gui_slot(&state.job_slot, "update", "update")?;
+        let (cancel, _job_guard) = acquire_gui_slot(&state.job_slot, "update", "update")?;
+        tauri::async_runtime::spawn_blocking(move || {
+            updater::download_and_stage(&cancel, move |ev| {
+                let _ = on_progress.send(ev);
+            })
+        })
+        .await
+        .map_err(|e| format!("Worker task panicked: {e}"))??;
+        // Stop Local Bridge only after download/verify/stage succeeds so cancel/error keeps it alive.
         if let Ok(mut guard) = state.bridge_handle.lock() {
             if let Some(handle) = guard.take() {
                 handle.stop();
             }
         }
-        tauri::async_runtime::spawn_blocking(updater::download_and_stage)
-            .await
-            .map_err(|e| format!("Worker task panicked: {e}"))??;
         // Let app.exit(0) -> cleanup_before_exit() drop the single-instance lock on the main thread.
         app.exit(0);
         Ok(())
     }
     #[cfg(target_os = "macos")]
     {
-        let _ = (&app, &state);
+        let _ = (&app, &on_progress, &state);
         tauri::async_runtime::spawn_blocking(updater::open_release_page)
             .await
             .map_err(|e| format!("Worker task panicked: {e}"))?
     }
     #[cfg(not(any(windows, target_os = "macos")))]
     {
-        let _ = (&app, &state);
+        let _ = (&app, &on_progress, &state);
         Err("Update install is only supported on Windows and macOS.".into())
     }
 }
@@ -860,9 +874,12 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .on_window_event(|window, event| {
             if let WindowEvent::CloseRequested { api, .. } = event {
-                let bridge_running = window
-                    .app_handle()
-                    .state::<AppState>()
+                let st = window.app_handle().state::<AppState>();
+                if is_update_job_active(&st.job_slot) {
+                    api.prevent_close();
+                    return;
+                }
+                let bridge_running = st
                     .bridge_handle
                     .lock()
                     .map(|g| g.is_some())
@@ -954,6 +971,10 @@ pub fn run() {
                     }
                     "tray_quit" => {
                         let st = app_handle.state::<AppState>();
+                        if is_update_job_active(&st.job_slot) {
+                            show_main_window(app_handle);
+                            return;
+                        }
                         if let Ok(mut guard) = st.bridge_handle.lock() {
                             if let Some(handle) = guard.take() {
                                 handle.stop();
@@ -1175,5 +1196,31 @@ mod tests {
             );
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn is_update_job_active_matches_only_gui_update_slot() {
+        let slot = JobSlot::default();
+        assert!(!is_update_job_active(&slot));
+
+        {
+            let (_c, _g) = slot
+                .acquire("j1", JobOwner::Gui, "optimize", "a.glb")
+                .unwrap();
+            assert!(!is_update_job_active(&slot));
+        }
+        {
+            let (_c, _g) = slot
+                .acquire("j2", JobOwner::Bridge, "update", "update")
+                .unwrap();
+            assert!(!is_update_job_active(&slot));
+        }
+        {
+            let (_c, _g) = slot
+                .acquire("j3", JobOwner::Gui, "update", "update")
+                .unwrap();
+            assert!(is_update_job_active(&slot));
+        }
+        assert!(!is_update_job_active(&slot));
     }
 }

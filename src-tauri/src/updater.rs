@@ -60,6 +60,42 @@ pub struct UpdateInfo {
     kind: String,
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
+pub const UPDATE_CANCELLED_CODE: &str = "UPDATE_CANCELLED";
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateProgressEvent {
+    pub phase: String,
+    pub downloaded: u64,
+    pub total: u64,
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn parse_progress_line(line: &str) -> Option<UpdateProgressEvent> {
+    let mut parts = line.trim().split('|');
+    if parts.next()? != "PROGRESS" {
+        return None;
+    }
+    let phase = parts.next()?;
+    if !matches!(
+        phase,
+        "connecting" | "downloading" | "verifying" | "extracting" | "applying"
+    ) {
+        return None;
+    }
+    let downloaded = parts.next()?.parse::<u64>().ok()?;
+    let total = parts.next()?.parse::<u64>().ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Some(UpdateProgressEvent {
+        phase: phase.to_string(),
+        downloaded,
+        total,
+    })
+}
+
 /// Validates the manifest against the pinned CDN prefix and compares versions.
 fn pick_update_for(
     manifest_json: &str,
@@ -149,27 +185,111 @@ fn stderr_text(out: &std::process::Output) -> String {
     String::from_utf8_lossy(&out.stderr).trim().to_string()
 }
 
+#[cfg(windows)]
+fn run_child_with_cancel(
+    cmd: &mut Command,
+    cancel: &mesh_opt_core::types::CancelToken,
+    mut on_stdout_line: impl FnMut(&str) + Send + 'static,
+) -> Result<std::process::Output, String> {
+    use std::io::{BufRead, BufReader, Read};
+    use std::process::Stdio;
+    use std::time::Duration;
+
+    if cancel.is_cancelled() {
+        return Err(UPDATE_CANCELLED_CODE.into());
+    }
+    let mut child = cmd
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("Cannot start PowerShell: {e}"))?;
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    let stdout_handle = std::thread::spawn(move || {
+        let mut lines = Vec::new();
+        if let Some(out) = stdout {
+            for line in BufReader::new(out).lines().map_while(Result::ok) {
+                on_stdout_line(&line);
+                lines.push(line);
+            }
+        }
+        lines.join("\n").into_bytes()
+    });
+    let stderr_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut err) = stderr {
+            let _ = err.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let status = loop {
+        if cancel.is_cancelled() {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = stdout_handle.join();
+            let _ = stderr_handle.join();
+            return Err(UPDATE_CANCELLED_CODE.into());
+        }
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) => std::thread::sleep(Duration::from_millis(50)),
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = stdout_handle.join();
+                let _ = stderr_handle.join();
+                return Err(format!("Failed waiting for updater: {e}"));
+            }
+        }
+    };
+    let out_bytes = stdout_handle.join().unwrap_or_default();
+    let err_bytes = stderr_handle.join().unwrap_or_default();
+    if cancel.is_cancelled() {
+        return Err(UPDATE_CANCELLED_CODE.into());
+    }
+    Ok(std::process::Output {
+        status,
+        stdout: out_bytes,
+        stderr: err_bytes,
+    })
+}
+
 pub fn check() -> Result<UpdateInfo, String> {
+    check_with_cancel(None)
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn check_with_cancel(
+    cancel: Option<&mesh_opt_core::types::CancelToken>,
+) -> Result<UpdateInfo, String> {
     #[cfg(windows)]
     {
-        let out = powershell()
-            .args([
-                "-Command",
-                "[Console]::OutputEncoding = New-Object Text.UTF8Encoding $false; \
-                 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; \
-                 $w = New-Object Net.WebClient; $w.Encoding = [Text.Encoding]::UTF8; \
-                 $w.DownloadString($env:AMO_URL)",
-            ])
-            .env("AMO_URL", format!("{MANIFEST_URL}?t={}", unix_millis()))
-            .output()
-            .map_err(|e| format!("Cannot start PowerShell: {e}"))?;
+        let mut cmd = powershell();
+        cmd.args([
+            "-Command",
+            "[Console]::OutputEncoding = New-Object Text.UTF8Encoding $false; \
+             [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; \
+             $w = New-Object Net.WebClient; $w.Encoding = [Text.Encoding]::UTF8; \
+             $w.DownloadString($env:AMO_URL)",
+        ])
+        .env("AMO_URL", format!("{MANIFEST_URL}?t={}", unix_millis()));
+        let out = match cancel {
+            Some(tok) => run_child_with_cancel(&mut cmd, tok, |_| {})?,
+            None => cmd
+                .output()
+                .map_err(|e| format!("Cannot start PowerShell: {e}"))?,
+        };
         if !out.status.success() {
+            if cancel.is_some_and(|tok| tok.is_cancelled()) {
+                return Err(UPDATE_CANCELLED_CODE.into());
+            }
             return Err(format!("Update check failed: {}", stderr_text(&out)));
         }
         pick_update(&String::from_utf8_lossy(&out.stdout), env!("CARGO_PKG_VERSION"))
     }
     #[cfg(target_os = "macos")]
     {
+        let _ = cancel;
         let out = Command::new("/usr/bin/curl")
             .args([
                 "-fsSL",
@@ -191,6 +311,7 @@ pub fn check() -> Result<UpdateInfo, String> {
     }
     #[cfg(not(any(windows, target_os = "macos")))]
     {
+        let _ = cancel;
         Err("Update check is only supported on Windows and macOS.".into())
     }
 }
@@ -211,13 +332,31 @@ pub fn open_release_page() -> Result<(), String> {
 /// app keeps running, then spawns the detached apply step. Caller must exit
 /// the app right after `Ok` so the apply step can overwrite the exe.
 #[cfg(windows)]
-pub fn download_and_stage() -> Result<(), String> {
+pub fn download_and_stage(
+    cancel: &mesh_opt_core::types::CancelToken,
+    on_progress: impl Fn(UpdateProgressEvent) + Send + Sync + 'static,
+) -> Result<(), String> {
+    use std::sync::Arc;
+    use std::time::Duration;
+
     if cfg!(debug_assertions) {
         return Err("Self-update is disabled in dev builds.".into());
     }
-    let info = check()?;
+    if cancel.is_cancelled() {
+        return Err(UPDATE_CANCELLED_CODE.into());
+    }
+    let on_progress = Arc::new(on_progress);
+    on_progress(UpdateProgressEvent {
+        phase: "connecting".into(),
+        downloaded: 0,
+        total: 0,
+    });
+    let info = check_with_cancel(Some(cancel))?;
     if !info.available {
         return Err("Already on the latest version.".into());
+    }
+    if cancel.is_cancelled() {
+        return Err(UPDATE_CANCELLED_CODE.into());
     }
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let app_dir = exe.parent().ok_or("Cannot resolve app folder.")?;
@@ -244,12 +383,42 @@ pub fn download_and_stage() -> Result<(), String> {
         cmd
     };
 
-    let out = run("download").output().map_err(|e| format!("Cannot start PowerShell: {e}"))?;
+    let cb = Arc::clone(&on_progress);
+    let mut dl_cmd = run("download");
+    let out = match run_child_with_cancel(&mut dl_cmd, cancel, move |line| {
+        if let Some(ev) = parse_progress_line(line) {
+            cb(ev);
+        }
+    }) {
+        Ok(o) => o,
+        Err(e) => {
+            let _ = std::fs::remove_dir_all(&work);
+            return Err(e);
+        }
+    };
     if !out.status.success() {
         let _ = std::fs::remove_dir_all(&work);
+        if cancel.is_cancelled() {
+            return Err(UPDATE_CANCELLED_CODE.into());
+        }
         return Err(format!("Update download failed: {}", stderr_text(&out)));
     }
-    run("apply").spawn().map_err(|e| format!("Cannot start updater: {e}"))?;
+    if cancel.is_cancelled() {
+        let _ = std::fs::remove_dir_all(&work);
+        return Err(UPDATE_CANCELLED_CODE.into());
+    }
+
+    on_progress(UpdateProgressEvent {
+        phase: "applying".into(),
+        downloaded: info.size,
+        total: info.size,
+    });
+    run("apply").spawn().map_err(|e| {
+        let _ = std::fs::remove_dir_all(&work);
+        format!("Cannot start updater: {e}")
+    })?;
+    // Give the Tauri IPC Channel a moment to flush and paint the applying phase before app.exit(0).
+    std::thread::sleep(Duration::from_millis(300));
     Ok(())
 }
 
@@ -359,6 +528,64 @@ mod tests {
         assert!(
             !SCRIPT.starts_with('\u{feff}'),
             "src-tauri/src/update.ps1 must be UTF-8 without BOM because download_and_stage prepends one BOM"
+        );
+    }
+
+    #[test]
+    fn parse_progress_line_accepts_valid_events_and_rejects_noise() {
+        for phase in [
+            "connecting",
+            "downloading",
+            "verifying",
+            "extracting",
+            "applying",
+        ] {
+            assert_eq!(
+                parse_progress_line(&format!("  PROGRESS|{phase}|1024|4096\r\n")),
+                Some(UpdateProgressEvent {
+                    phase: phase.to_string(),
+                    downloaded: 1024,
+                    total: 4096,
+                })
+            );
+        }
+        assert_eq!(parse_progress_line(""), None);
+        assert_eq!(parse_progress_line("hello world"), None);
+        assert_eq!(parse_progress_line("PROGRESS|unknown|1|2"), None);
+        assert_eq!(parse_progress_line("PROGRESS|downloading|abc|2"), None);
+        assert_eq!(parse_progress_line("PROGRESS|downloading|1|-2"), None);
+        assert_eq!(parse_progress_line("PROGRESS|downloading|1|2|extra"), None);
+        assert_eq!(parse_progress_line("PROGRESS|downloading|1"), None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn check_with_cancel_returns_cancelled_for_cancelled_token() {
+        let tok = mesh_opt_core::types::CancelToken::new();
+        tok.cancel();
+        let err = check_with_cancel(Some(&tok)).unwrap_err();
+        assert_eq!(err, UPDATE_CANCELLED_CODE);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn run_child_with_cancel_terminates_sleeping_powershell() {
+        let tok = mesh_opt_core::types::CancelToken::new();
+        let tok_bg = tok.clone();
+        let canceller = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(120));
+            tok_bg.cancel();
+        });
+        let mut cmd = powershell();
+        cmd.args(["-Command", "Start-Sleep -Seconds 15"]);
+        let start = std::time::Instant::now();
+        let err = run_child_with_cancel(&mut cmd, &tok, |_| {}).unwrap_err();
+        let elapsed = start.elapsed();
+        let _ = canceller.join();
+        assert_eq!(err, UPDATE_CANCELLED_CODE);
+        assert!(
+            elapsed < std::time::Duration::from_secs(5),
+            "cancel took too long: {elapsed:?}"
         );
     }
 }
