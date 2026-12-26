@@ -12,6 +12,8 @@ pub const SIMPLIFY_ERROR_ABSOLUTE: u32 = 1 << 2;
 pub const SIMPLIFY_PRUNE: u32 = 1 << 3;
 /// Matches `meshopt_SimplifyPermissive` (`1 << 5`): allow collapses across flat-shaded normal seams.
 pub const SIMPLIFY_PERMISSIVE: u32 = 1 << 5;
+/// Matches `meshopt_SimplifyErrorClamped` (`1 << 8`): clamp attribute error to match position error scale.
+pub const SIMPLIFY_ERROR_CLAMPED: u32 = 1 << 8;
 /// Matches `meshopt_SimplifyVertex_Lock` (`1 << 0`): lock vertex against collapse.
 pub const SIMPLIFY_VERTEX_LOCK: u8 = 1 << 0;
 /// Matches `meshopt_SimplifyVertex_Protect` (`1 << 1`): keep UV seam protected under `SIMPLIFY_PERMISSIVE`.
@@ -83,6 +85,7 @@ pub struct CompactOptimizedMesh {
     pub uvs: Vec<[f32; 2]>,
     pub uvs_1: Vec<[f32; 2]>,
     pub tangents: Vec<[f32; 4]>,
+    pub colors: Vec<[f32; 4]>,
     pub indices: Vec<u32>,
     pub actual_error: f32,
 }
@@ -94,17 +97,21 @@ pub type OptimizedMeshExtStreams = (
     Vec<[f32; 2]>,
     Vec<[f32; 2]>,
     Vec<[f32; 4]>,
+    Vec<[f32; 4]>,
     Vec<u32>,
 );
 
 /// Runs `meshopt_optimizeVertexCache` + `meshopt_optimizeVertexFetchRemap` across all streams,
-/// optionally carrying `uvs_1` (`TEXCOORD_1`) and `tangents` (`TANGENT`) when non-empty.
+/// optionally carrying `uvs_1` (`TEXCOORD_1`), `tangents` (`TANGENT`), and `colors` (`COLOR_0`)
+/// when non-empty.
+#[allow(clippy::too_many_arguments)]
 pub fn optimize_cache_and_fetch_ext(
     positions: &[[f32; 3]],
     normals: &[[f32; 3]],
     uvs: &[[f32; 2]],
     uvs_1: &[[f32; 2]],
     tangents: &[[f32; 4]],
+    colors: &[[f32; 4]],
     indices: &[u32],
 ) -> Result<OptimizedMeshExtStreams, OptError> {
     let v_count = positions.len();
@@ -120,7 +127,11 @@ pub fn optimize_cache_and_fetch_ext(
     }
     let has_uv1 = !uvs_1.is_empty();
     let has_tan = !tangents.is_empty();
-    if (has_uv1 && uvs_1.len() != v_count) || (has_tan && tangents.len() != v_count) {
+    let has_col = !colors.is_empty();
+    if (has_uv1 && uvs_1.len() != v_count)
+        || (has_tan && tangents.len() != v_count)
+        || (has_col && colors.len() != v_count)
+    {
         return Err(OptError::InvalidGeometry(
             "Secondary attribute length mismatch during vertex fetch optimization.".to_string(),
         ));
@@ -161,6 +172,7 @@ pub fn optimize_cache_and_fetch_ext(
     let mut out_uv = vec![[0.0f32; 2]; unique];
     let mut out_uv1 = if has_uv1 { vec![[0.0f32; 2]; unique] } else { Vec::new() };
     let mut out_tan = if has_tan { vec![[0.0f32; 4]; unique] } else { Vec::new() };
+    let mut out_col = if has_col { vec![[1.0f32; 4]; unique] } else { Vec::new() };
 
     for (old_v, &dst_raw) in remap.iter().enumerate() {
         let dst = dst_raw as usize;
@@ -176,6 +188,9 @@ pub fn optimize_cache_and_fetch_ext(
         if has_tan {
             out_tan[dst] = tangents[old_v];
         }
+        if has_col {
+            out_col[dst] = colors[old_v];
+        }
     }
 
     for idx in &mut opt_indices {
@@ -188,7 +203,7 @@ pub fn optimize_cache_and_fetch_ext(
         *idx = mapped;
     }
 
-    Ok((out_pos, out_nrm, out_uv, out_uv1, out_tan, opt_indices))
+    Ok((out_pos, out_nrm, out_uv, out_uv1, out_tan, out_col, opt_indices))
 }
 
 /// Runs `meshopt_optimizeVertexCache` + `meshopt_optimizeVertexFetchRemap` across all 3 streams.
@@ -198,8 +213,8 @@ pub fn optimize_cache_and_fetch(
     uvs: &[[f32; 2]],
     indices: &[u32],
 ) -> Result<OptimizedMeshStreams, OptError> {
-    let (pos, nrm, uv, _, _, idx) =
-        optimize_cache_and_fetch_ext(positions, normals, uvs, &[], &[], indices)?;
+    let (pos, nrm, uv, _, _, _, idx) =
+        optimize_cache_and_fetch_ext(positions, normals, uvs, &[], &[], &[], indices)?;
     Ok((pos, nrm, uv, idx))
 }
 
@@ -558,6 +573,7 @@ pub fn simplify_with_options_checked(
         uvs,
         &[],
         &[],
+        &[],
         indices,
         vertex_lock,
         target_index_count,
@@ -575,6 +591,7 @@ pub fn simplify_with_options_ext(
     uvs: &[[f32; 2]],
     uvs_1: &[[f32; 2]],
     tangents: &[[f32; 4]],
+    colors: &[[f32; 4]],
     indices: &[u32],
     vertex_lock: Option<&[u8]>,
     target_index_count: usize,
@@ -596,7 +613,11 @@ pub fn simplify_with_options_ext(
     }
     let has_uv1 = !uvs_1.is_empty();
     let has_tan = !tangents.is_empty();
-    if (has_uv1 && uvs_1.len() != v_count) || (has_tan && tangents.len() != v_count) {
+    let has_col = !colors.is_empty();
+    if (has_uv1 && uvs_1.len() != v_count)
+        || (has_tan && tangents.len() != v_count)
+        || (has_col && colors.len() != v_count)
+    {
         return Err(OptError::InvalidGeometry(
             "Secondary attribute stream lengths must match position count.".to_string(),
         ));
@@ -700,6 +721,7 @@ pub fn simplify_with_options_ext(
     let mut compact_uv = vec![[0.0f32; 2]; unique];
     let mut compact_uv1 = if has_uv1 { vec![[0.0f32; 2]; unique] } else { Vec::new() };
     let mut compact_tan = if has_tan { vec![[0.0f32; 4]; unique] } else { Vec::new() };
+    let mut compact_col = if has_col { vec![[1.0f32; 4]; unique] } else { Vec::new() };
     for (old_v, &dst_raw) in remap.iter().enumerate() {
         if dst_raw == u32::MAX || (dst_raw as usize) >= unique {
             continue;
@@ -714,6 +736,9 @@ pub fn simplify_with_options_ext(
         if has_tan {
             compact_tan[dst] = tangents[old_v];
         }
+        if has_col {
+            compact_col[dst] = colors[old_v];
+        }
     }
     for idx in &mut sim_indices {
         let mapped = remap[*idx as usize];
@@ -725,14 +750,16 @@ pub fn simplify_with_options_ext(
         *idx = mapped;
     }
 
-    let (opt_pos, opt_nrm, opt_uv, opt_uv1, opt_tan, opt_idx) = optimize_cache_and_fetch_ext(
-        &compact_pos,
-        &compact_nrm,
-        &compact_uv,
-        &compact_uv1,
-        &compact_tan,
-        &sim_indices,
-    )?;
+    let (opt_pos, opt_nrm, opt_uv, opt_uv1, opt_tan, opt_col, opt_idx) =
+        optimize_cache_and_fetch_ext(
+            &compact_pos,
+            &compact_nrm,
+            &compact_uv,
+            &compact_uv1,
+            &compact_tan,
+            &compact_col,
+            &sim_indices,
+        )?;
 
     if let Some((min_ext, min_area)) = bounds_guard {
         if !preserves_geometry_bounds_and_area(
@@ -748,9 +775,231 @@ pub fn simplify_with_options_ext(
         uvs: opt_uv,
         uvs_1: opt_uv1,
         tangents: opt_tan,
+        colors: opt_col,
         indices: opt_idx,
         actual_error: if actual_error.is_finite() { actual_error } else { 0.0 },
     }))
+}
+
+/// Compacts referenced vertices from `sim_indices` (guarding `0xFFFFFFFF` sentinels) and runs
+/// vertex-cache/fetch optimization across all attribute streams.
+#[allow(clippy::too_many_arguments)]
+pub fn compact_and_optimize_indices_ext(
+    positions: &[[f32; 3]],
+    normals: &[[f32; 3]],
+    uvs: &[[f32; 2]],
+    uvs_1: &[[f32; 2]],
+    tangents: &[[f32; 4]],
+    colors: &[[f32; 4]],
+    sim_indices: &[u32],
+) -> Result<CompactOptimizedMesh, OptError> {
+    let v_count = positions.len();
+    let has_uv1 = !uvs_1.is_empty();
+    let has_tan = !tangents.is_empty();
+    let has_col = !colors.is_empty();
+    if sim_indices.is_empty() || !sim_indices.len().is_multiple_of(3) {
+        return Err(OptError::InvalidGeometry(
+            "Cannot compact empty or non-triangle index buffer.".to_string(),
+        ));
+    }
+    if (has_uv1 && uvs_1.len() != v_count)
+        || (has_tan && tangents.len() != v_count)
+        || (has_col && colors.len() != v_count)
+    {
+        return Err(OptError::InvalidGeometry(
+            "Secondary attribute stream lengths must match position count.".to_string(),
+        ));
+    }
+
+    let mut remap = vec![u32::MAX; v_count];
+    let mut unique: usize = 0;
+    for &idx in sim_indices {
+        let vi = idx as usize;
+        if vi >= v_count {
+            return Err(OptError::InvalidMeshopt(
+                "Simplifier produced out-of-bounds index.".to_string(),
+            ));
+        }
+        if remap[vi] == u32::MAX {
+            remap[vi] = unique as u32;
+            unique += 1;
+        }
+    }
+
+    let mut compact_pos = vec![[0.0f32; 3]; unique];
+    let mut compact_nrm = vec![[0.0f32; 3]; unique];
+    let mut compact_uv = vec![[0.0f32; 2]; unique];
+    let mut compact_uv1 = if has_uv1 { vec![[0.0f32; 2]; unique] } else { Vec::new() };
+    let mut compact_tan = if has_tan { vec![[0.0f32; 4]; unique] } else { Vec::new() };
+    let mut compact_col = if has_col { vec![[1.0f32; 4]; unique] } else { Vec::new() };
+    for (old_v, &dst_raw) in remap.iter().enumerate() {
+        if dst_raw == u32::MAX || (dst_raw as usize) >= unique {
+            continue;
+        }
+        let dst = dst_raw as usize;
+        compact_pos[dst] = positions[old_v];
+        compact_nrm[dst] = normals[old_v];
+        compact_uv[dst] = uvs[old_v];
+        if has_uv1 {
+            compact_uv1[dst] = uvs_1[old_v];
+        }
+        if has_tan {
+            compact_tan[dst] = tangents[old_v];
+        }
+        if has_col {
+            compact_col[dst] = colors[old_v];
+        }
+    }
+    let mut remapped_idx = Vec::with_capacity(sim_indices.len());
+    for &idx in sim_indices {
+        let mapped = remap[idx as usize];
+        if mapped == u32::MAX || (mapped as usize) >= unique {
+            return Err(OptError::InvalidMeshopt(
+                "Unreferenced sentinel found in compacted index buffer.".to_string(),
+            ));
+        }
+        remapped_idx.push(mapped);
+    }
+
+    let (opt_pos, opt_nrm, opt_uv, opt_uv1, opt_tan, opt_col, opt_idx) =
+        optimize_cache_and_fetch_ext(
+            &compact_pos,
+            &compact_nrm,
+            &compact_uv,
+            &compact_uv1,
+            &compact_tan,
+            &compact_col,
+            &remapped_idx,
+        )?;
+
+    Ok(CompactOptimizedMesh {
+        positions: opt_pos,
+        normals: opt_nrm,
+        uvs: opt_uv,
+        uvs_1: opt_uv1,
+        tangents: opt_tan,
+        colors: opt_col,
+        indices: opt_idx,
+        actual_error: 0.0,
+    })
+}
+
+/// Runs `meshopt_simplifyWithAttributes` in absolute local error mode with clamped attribute
+/// error (`SIMPLIFY_ERROR_ABSOLUTE | SIMPLIFY_ERROR_CLAMPED | SIMPLIFY_PERMISSIVE`, plus optional
+/// `SIMPLIFY_LOCK_BORDER`), returning raw uncompacted indices referencing the input vertex arrays
+/// so callers can inspect/restore detached components before compacting.
+#[allow(clippy::too_many_arguments)]
+pub fn simplify_world_error_raw(
+    positions: &[[f32; 3]],
+    normals: &[[f32; 3]],
+    uvs: &[[f32; 2]],
+    uvs_1: &[[f32; 2]],
+    tangents: &[[f32; 4]],
+    indices: &[u32],
+    vertex_lock: Option<&[u8]>,
+    target_index_count: usize,
+    target_error_local: f32,
+    lock_border: bool,
+    protect_uv_seams: bool,
+) -> Result<Option<(Vec<u32>, f32)>, OptError> {
+    let v_count = positions.len();
+    if v_count == 0 || indices.is_empty() || !indices.len().is_multiple_of(3) {
+        return Err(OptError::InvalidGeometry(
+            "Mesh must have non-empty positions and triangle indices divisible by 3.".to_string(),
+        ));
+    }
+    if normals.len() != v_count || uvs.len() != v_count {
+        return Err(OptError::InvalidGeometry(
+            "Normal and UV stream lengths must match position count.".to_string(),
+        ));
+    }
+    if (!uvs_1.is_empty() && uvs_1.len() != v_count)
+        || (!tangents.is_empty() && tangents.len() != v_count)
+    {
+        return Err(OptError::InvalidGeometry(
+            "Secondary attribute stream lengths must match position count.".to_string(),
+        ));
+    }
+    if indices.iter().any(|&i| (i as usize) >= v_count) {
+        return Err(OptError::InvalidMeshopt(
+            "Input index buffer contains out-of-bounds vertex index.".to_string(),
+        ));
+    }
+
+    let options = SIMPLIFY_ERROR_ABSOLUTE
+        | SIMPLIFY_ERROR_CLAMPED
+        | SIMPLIFY_PERMISSIVE
+        | if lock_border { SIMPLIFY_LOCK_BORDER } else { 0 };
+
+    let ext = compute_indexed_aabb_extents(positions, indices);
+    let vertex_scale = ext[0].max(ext[1]).max(ext[2]).max(1e-6);
+    let rel_err = (target_error_local.max(0.0) / vertex_scale).clamp(1e-5, 1.0);
+
+    const ATTR_FLOATS: usize = 5;
+    let nrm_weight = (rel_err * 0.5).min(0.25);
+    let uv_weight = if protect_uv_seams {
+        (rel_err * 10.0).min(1.0)
+    } else {
+        0.0
+    };
+    let weights: [f32; ATTR_FLOATS] = [nrm_weight, nrm_weight, nrm_weight, uv_weight, uv_weight];
+    let mut attrs = Vec::with_capacity(v_count * ATTR_FLOATS);
+    for i in 0..v_count {
+        attrs.push(normals[i][0]);
+        attrs.push(normals[i][1]);
+        attrs.push(normals[i][2]);
+        attrs.push(uvs[i][0]);
+        attrs.push(uvs[i][1]);
+    }
+
+    let merged_locks: Option<Vec<u8>> = if protect_uv_seams {
+        let mut auto = build_uv_and_tangent_seam_protect_locks(positions, uvs, uvs_1, tangents);
+        if let Some(caller) = vertex_lock {
+            for (a, &c) in auto.iter_mut().zip(caller.iter()) {
+                *a |= c;
+            }
+        }
+        Some(auto)
+    } else {
+        None
+    };
+    let effective_locks: Option<&[u8]> = merged_locks.as_deref().or(vertex_lock);
+
+    let mut sim_indices = vec![0u32; indices.len()];
+    let mut actual_error: f32 = 0.0;
+    let sim_count = unsafe {
+        ffi::meshopt_simplifyWithAttributes(
+            sim_indices.as_mut_ptr(),
+            indices.as_ptr(),
+            indices.len(),
+            positions.as_ptr().cast::<f32>(),
+            v_count,
+            mem::size_of::<[f32; 3]>(),
+            attrs.as_ptr(),
+            ATTR_FLOATS * mem::size_of::<f32>(),
+            weights.as_ptr(),
+            ATTR_FLOATS,
+            effective_locks.map_or(std::ptr::null(), |l| l.as_ptr()),
+            target_index_count.min(indices.len()),
+            target_error_local.max(0.0),
+            options,
+            &mut actual_error,
+        )
+    };
+    sim_indices.truncate(sim_count);
+
+    if sim_indices.len() >= indices.len() || !sim_indices.len().is_multiple_of(3) {
+        return Ok(None);
+    }
+
+    let safe_err = if actual_error.is_finite() {
+        actual_error
+    } else if sim_indices.is_empty() {
+        target_error_local.max(0.0)
+    } else {
+        0.0
+    };
+    Ok(Some((sim_indices, safe_err)))
 }
 
 /// Checked sloppy QEM fallback (`meshopt_simplifySloppy`) used only as a bounded local fallback
@@ -792,6 +1041,7 @@ pub fn simplify_sloppy_with_guard_checked(
         uvs,
         &[],
         &[],
+        &[],
         indices,
         target_index_count,
         target_error,
@@ -806,6 +1056,7 @@ pub fn simplify_sloppy_with_guard_ext(
     uvs: &[[f32; 2]],
     uvs_1: &[[f32; 2]],
     tangents: &[[f32; 4]],
+    colors: &[[f32; 4]],
     indices: &[u32],
     target_index_count: usize,
     target_error: f32,
@@ -824,7 +1075,11 @@ pub fn simplify_sloppy_with_guard_ext(
     }
     let has_uv1 = !uvs_1.is_empty();
     let has_tan = !tangents.is_empty();
-    if (has_uv1 && uvs_1.len() != v_count) || (has_tan && tangents.len() != v_count) {
+    let has_col = !colors.is_empty();
+    if (has_uv1 && uvs_1.len() != v_count)
+        || (has_tan && tangents.len() != v_count)
+        || (has_col && colors.len() != v_count)
+    {
         return Err(OptError::InvalidGeometry(
             "Secondary attribute stream lengths must match position count.".to_string(),
         ));
@@ -885,6 +1140,7 @@ pub fn simplify_sloppy_with_guard_ext(
     let mut compact_uv = vec![[0.0f32; 2]; unique];
     let mut compact_uv1 = if has_uv1 { vec![[0.0f32; 2]; unique] } else { Vec::new() };
     let mut compact_tan = if has_tan { vec![[0.0f32; 4]; unique] } else { Vec::new() };
+    let mut compact_col = if has_col { vec![[1.0f32; 4]; unique] } else { Vec::new() };
     for (old_v, &dst_raw) in remap.iter().enumerate() {
         if dst_raw == u32::MAX || (dst_raw as usize) >= unique {
             continue;
@@ -899,6 +1155,9 @@ pub fn simplify_sloppy_with_guard_ext(
         if has_tan {
             compact_tan[dst] = tangents[old_v];
         }
+        if has_col {
+            compact_col[dst] = colors[old_v];
+        }
     }
     for idx in &mut sim_indices {
         let mapped = remap[*idx as usize];
@@ -910,14 +1169,16 @@ pub fn simplify_sloppy_with_guard_ext(
         *idx = mapped;
     }
 
-    let (opt_pos, opt_nrm, opt_uv, opt_uv1, opt_tan, opt_idx) = optimize_cache_and_fetch_ext(
-        &compact_pos,
-        &compact_nrm,
-        &compact_uv,
-        &compact_uv1,
-        &compact_tan,
-        &sim_indices,
-    )?;
+    let (opt_pos, opt_nrm, opt_uv, opt_uv1, opt_tan, opt_col, opt_idx) =
+        optimize_cache_and_fetch_ext(
+            &compact_pos,
+            &compact_nrm,
+            &compact_uv,
+            &compact_uv1,
+            &compact_tan,
+            &compact_col,
+            &sim_indices,
+        )?;
 
     if !preserves_geometry_bounds_and_area(
         positions,
@@ -936,6 +1197,7 @@ pub fn simplify_sloppy_with_guard_ext(
         uvs: opt_uv,
         uvs_1: opt_uv1,
         tangents: opt_tan,
+        colors: opt_col,
         indices: opt_idx,
         actual_error: if actual_error.is_finite() { actual_error } else { 0.0 },
     }))

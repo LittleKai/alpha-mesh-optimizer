@@ -372,6 +372,7 @@ fn bake_geometry_transform(mesh: &StageMesh, geom: &[f32; 16], new_id: usize) ->
         uvs: mesh.uvs.clone(),
         uvs_1: mesh.uvs_1.clone(),
         tangents,
+        colors: mesh.colors.clone(),
         indices,
         material_index: mesh.material_index,
         has_skin_or_morph: mesh.has_skin_or_morph,
@@ -694,6 +695,7 @@ pub fn load_fbx_or_obj(
                 uvs,
                 uvs_1: Vec::new(),
                 tangents: Vec::new(),
+                colors: Vec::new(),
                 indices,
                 material_index: mat_idx,
                 has_skin_or_morph: has_def,
@@ -725,6 +727,7 @@ pub fn load_fbx_or_obj(
             mesh_index: None,
             children: Vec::new(),
             is_animated: false,
+            gpu_instances: Vec::new(),
         });
         raw_nodes_meta.push((
             ninfo.parent_index,
@@ -785,6 +788,7 @@ pub fn load_fbx_or_obj(
                 mesh_index: Some(extra),
                 children: Vec::new(),
                 is_animated: false,
+                gpu_instances: Vec::new(),
             });
             nodes[ni].children.push(child_idx);
         }

@@ -1,7 +1,8 @@
 use crate::analyze::{classify_mesh_lock_with_context, is_led_display_surface};
 use crate::meshopt_facade::optimize_cache_and_fetch_ext;
 use crate::types::{
-    CancelToken, OptError, StageMaterial, StageMesh, StageNode, StageScene, MAX_MESHOPT_TOTAL_BYTES,
+    trs_to_mat4, CancelToken, OptError, StageMaterial, StageMesh, StageNode, StageScene,
+    MAX_MESHOPT_TOTAL_BYTES,
 };
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -118,11 +119,13 @@ fn estimate_mesh_decoded_bytes(
     indices: usize,
     has_uv1: bool,
     has_tangents: bool,
+    has_colors: bool,
 ) -> usize {
     let idx_stride = if verts > 65_535 { 4 } else { 2 };
     let vert_stride = 32usize
         + if has_uv1 { 8 } else { 0 }
-        + if has_tangents { 16 } else { 0 };
+        + if has_tangents { 16 } else { 0 }
+        + if has_colors { 16 } else { 0 };
     verts
         .saturating_mul(vert_stride)
         .saturating_add(indices.saturating_mul(idx_stride))
@@ -231,6 +234,7 @@ pub(crate) fn compute_instancing_stats(
     let mut individual_draws = 0usize;
     let mut individual_unique_tris = 0usize;
     let mut rendered_tris = 0usize;
+    let mut ext_inst_groups_out = (0usize, 0usize);
 
     if scene.nodes.is_empty() {
         for mesh in &scene.meshes {
@@ -246,6 +250,7 @@ pub(crate) fn compute_instancing_stats(
             individual_draws: &'a mut usize,
             individual_unique_tris: &'a mut usize,
             rendered_tris: &'a mut usize,
+            ext_inst_groups: (usize, usize),
             visited: HashSet<usize>,
         }
         fn walk_stats(
@@ -263,25 +268,58 @@ pub(crate) fn compute_instancing_stats(
             if let Some(mi) = nd.mesh_index {
                 if let Some(mesh) = ctx.scene.meshes.get(mi) {
                     let t = mesh.tri_count();
-                    *ctx.rendered_tris = ctx.rendered_tris.saturating_add(t);
                     let mat = mesh.material_index.and_then(|idx| ctx.scene.materials.get(idx));
                     let excluded = animated
                         || mesh.has_skin_or_morph
                         || is_led_display_surface(mesh, &nd.name, mat)
                         || !is_affine_mat4(&world);
-                    if !excluded {
-                        let mirrored = det3x3_f64(&world) < 0.0;
-                        let entry = ctx.eligible_groups.entry(mi).or_insert((0, false, false));
-                        entry.0 += 1;
-                        if mirrored {
-                            entry.2 = true;
-                        } else {
-                            entry.1 = true;
+                    if !nd.gpu_instances.is_empty() && !excluded {
+                        let ic = nd.gpu_instances.len();
+                        *ctx.rendered_tris = ctx.rendered_tris.saturating_add(t.saturating_mul(ic));
+                        let mut has_pos = false;
+                        let mut has_neg = false;
+                        for inst in &nd.gpu_instances {
+                            let iw = mul_mat4(&world, &trs_to_mat4(inst));
+                            if det3x3_f64(&iw) < 0.0 {
+                                has_neg = true;
+                            } else {
+                                has_pos = true;
+                            }
+                            if has_pos && has_neg {
+                                break;
+                            }
                         }
+                        let batches = usize::from(has_pos) + usize::from(has_neg);
+                        // Record EXT_mesh_gpu_instancing node directly as an instanced group.
+                        *ctx.individual_draws += batches;
+                        *ctx.individual_unique_tris = ctx
+                            .individual_unique_tris
+                            .saturating_add(t.saturating_mul(batches));
+                        ctx.ext_inst_groups.0 += batches;
+                        ctx.ext_inst_groups.1 = ctx.ext_inst_groups.1.saturating_add(ic);
+                    } else if !nd.gpu_instances.is_empty() {
+                        let ic = nd.gpu_instances.len();
+                        *ctx.rendered_tris = ctx.rendered_tris.saturating_add(t.saturating_mul(ic));
+                        *ctx.individual_draws += ic;
+                        *ctx.individual_unique_tris = ctx
+                            .individual_unique_tris
+                            .saturating_add(t.saturating_mul(ic));
                     } else {
-                        *ctx.individual_draws += 1;
-                        *ctx.individual_unique_tris =
-                            ctx.individual_unique_tris.saturating_add(t);
+                        *ctx.rendered_tris = ctx.rendered_tris.saturating_add(t);
+                        if !excluded {
+                            let mirrored = det3x3_f64(&world) < 0.0;
+                            let entry = ctx.eligible_groups.entry(mi).or_insert((0, false, false));
+                            entry.0 += 1;
+                            if mirrored {
+                                entry.2 = true;
+                            } else {
+                                entry.1 = true;
+                            }
+                        } else {
+                            *ctx.individual_draws += 1;
+                            *ctx.individual_unique_tris =
+                                ctx.individual_unique_tris.saturating_add(t);
+                        }
                     }
                 }
             }
@@ -298,17 +336,19 @@ pub(crate) fn compute_instancing_stats(
             individual_draws: &mut individual_draws,
             individual_unique_tris: &mut individual_unique_tris,
             rendered_tris: &mut rendered_tris,
+            ext_inst_groups: (0, 0),
             visited: HashSet::new(),
         };
         for r in roots {
             walk_stats(&mut ctx, r, &IDENTITY_MAT4, false);
         }
+        ext_inst_groups_out = ctx.ext_inst_groups;
     }
 
     let mut draw_calls = individual_draws;
     let mut unique_tris = individual_unique_tris;
-    let mut instanced_groups = 0usize;
-    let mut total_instances = 0usize;
+    let mut instanced_groups = ext_inst_groups_out.0;
+    let mut total_instances = ext_inst_groups_out.1;
     for (mi, (count, has_pos, has_neg)) in eligible_groups {
         let mesh_tris = scene.meshes.get(mi).map_or(0, StageMesh::tri_count);
         if count >= min_inst {
@@ -348,6 +388,7 @@ struct MergeGroupKey {
     material_index: Option<usize>,
     has_uvs_1: bool,
     has_tangents: bool,
+    has_colors: bool,
 }
 
 fn make_merge_group_key(mesh: &StageMesh) -> MergeGroupKey {
@@ -356,6 +397,7 @@ fn make_merge_group_key(mesh: &StageMesh) -> MergeGroupKey {
         material_index: mesh.material_index,
         has_uvs_1: v_len > 0 && mesh.uvs_1.len() == v_len,
         has_tangents: v_len > 0 && mesh.tangents.len() == v_len,
+        has_colors: v_len > 0 && mesh.colors.len() == v_len,
     }
 }
 
@@ -399,6 +441,7 @@ pub(crate) fn merge_static_by_material_selective(
         struct WalkCtx<'a> {
             scene: &'a StageScene,
             locked_set: &'a HashSet<usize>,
+            preserve_ext_inst: bool,
             eligible_instances: &'a mut Vec<MergeInstance>,
             kept_mesh_counts: &'a mut HashMap<usize, usize>,
             visited: HashSet<usize>,
@@ -420,7 +463,21 @@ pub(crate) fn merge_static_by_material_selective(
             if let Some(mi) = nd.mesh_index {
                 if let Some(mesh) = ctx.scene.meshes.get(mi) {
                     let mat = mesh.material_index.and_then(|idx| ctx.scene.materials.get(idx));
-                    if is_protected_instance(mesh, mi, &nd.name, mat, animated, ctx.locked_set) {
+                    if !nd.gpu_instances.is_empty() {
+                        if ctx.preserve_ext_inst
+                            || is_protected_instance(mesh, mi, &nd.name, mat, animated, ctx.locked_set)
+                        {
+                            *ctx.kept_mesh_counts.entry(mi).or_default() += nd.gpu_instances.len();
+                        } else {
+                            for inst in &nd.gpu_instances {
+                                ctx.eligible_instances.push(MergeInstance {
+                                    node_idx: Some(node_idx),
+                                    mesh_idx: mi,
+                                    world: mul_mat4(&world, &trs_to_mat4(inst)),
+                                });
+                            }
+                        }
+                    } else if is_protected_instance(mesh, mi, &nd.name, mat, animated, ctx.locked_set) {
                         *ctx.kept_mesh_counts.entry(mi).or_default() += 1;
                     } else {
                         ctx.eligible_instances.push(MergeInstance {
@@ -443,6 +500,7 @@ pub(crate) fn merge_static_by_material_selective(
         let mut ctx = WalkCtx {
             scene,
             locked_set,
+            preserve_ext_inst: min_inst.is_some(),
             eligible_instances: &mut eligible_instances,
             kept_mesh_counts: &mut kept_mesh_counts,
             visited: HashSet::new(),
@@ -510,6 +568,7 @@ pub(crate) fn merge_static_by_material_selective(
                 m.indices.len(),
                 !m.uvs_1.is_empty(),
                 !m.tangents.is_empty(),
+                !m.colors.is_empty(),
             )
         })
         .sum();
@@ -522,6 +581,7 @@ pub(crate) fn merge_static_by_material_selective(
                 m.indices.len(),
                 !m.uvs_1.is_empty(),
                 !m.tangents.is_empty(),
+                !m.colors.is_empty(),
             )
         })
         .sum();
@@ -538,6 +598,7 @@ pub(crate) fn merge_static_by_material_selective(
                     chunk_i,
                     group_key.has_uvs_1,
                     group_key.has_tangents,
+                    group_key.has_colors,
                 ));
                 chunk_v = 0;
                 chunk_i = 0;
@@ -551,6 +612,7 @@ pub(crate) fn merge_static_by_material_selective(
                 chunk_i,
                 group_key.has_uvs_1,
                 group_key.has_tangents,
+                group_key.has_colors,
             ));
         }
     }
@@ -572,6 +634,7 @@ pub(crate) fn merge_static_by_material_selective(
         let mat_idx = group_key.material_index;
         let group_has_uv1 = group_key.has_uvs_1;
         let group_has_tan = group_key.has_tangents;
+        let group_has_col = group_key.has_colors;
         let base_name = match mat_idx.and_then(|i| scene.materials.get(i)) {
             Some(mat) if !mat.name.trim().is_empty() => format!("Merged_{}", mat.name.trim()),
             Some(mat_idx_val) => {
@@ -587,14 +650,17 @@ pub(crate) fn merge_static_by_material_selective(
         let mut uvs: Vec<[f32; 2]> = Vec::new();
         let mut uvs_1: Vec<[f32; 2]> = Vec::new();
         let mut tangents: Vec<[f32; 4]> = Vec::new();
+        let mut colors: Vec<[f32; 4]> = Vec::new();
         let mut indices: Vec<u32> = Vec::new();
 
+        #[allow(clippy::too_many_arguments)]
         let flush_chunk = |chunk_idx: &mut usize,
                            positions: &mut Vec<[f32; 3]>,
                            normals: &mut Vec<[f32; 3]>,
                            uvs: &mut Vec<[f32; 2]>,
                            uvs_1: &mut Vec<[f32; 2]>,
                            tangents: &mut Vec<[f32; 4]>,
+                           colors: &mut Vec<[f32; 4]>,
                            indices: &mut Vec<u32>,
                            out: &mut Vec<StageMesh>|
          -> Result<(), OptError> {
@@ -604,6 +670,7 @@ pub(crate) fn merge_static_by_material_selective(
                 uvs.clear();
                 uvs_1.clear();
                 tangents.clear();
+                colors.clear();
                 indices.clear();
                 return Ok(());
             }
@@ -613,8 +680,10 @@ pub(crate) fn merge_static_by_material_selective(
             } else {
                 format!("{base_name}_{}", *chunk_idx)
             };
-            let (opt_pos, opt_nrm, opt_uv, opt_uv1, opt_tan, opt_idx) =
-                optimize_cache_and_fetch_ext(positions, normals, uvs, uvs_1, tangents, indices)?;
+            let (opt_pos, opt_nrm, opt_uv, opt_uv1, opt_tan, opt_col, opt_idx) =
+                optimize_cache_and_fetch_ext(
+                    positions, normals, uvs, uvs_1, tangents, colors, indices,
+                )?;
             out.push(StageMesh {
                 id: 0,
                 name,
@@ -623,6 +692,7 @@ pub(crate) fn merge_static_by_material_selective(
                 uvs: opt_uv,
                 uvs_1: opt_uv1,
                 tangents: opt_tan,
+                colors: opt_col,
                 indices: opt_idx,
                 material_index: mat_idx,
                 has_skin_or_morph: false,
@@ -632,6 +702,7 @@ pub(crate) fn merge_static_by_material_selective(
             uvs.clear();
             uvs_1.clear();
             tangents.clear();
+            colors.clear();
             indices.clear();
             Ok(())
         };
@@ -660,6 +731,7 @@ pub(crate) fn merge_static_by_material_selective(
                     &mut uvs,
                     &mut uvs_1,
                     &mut tangents,
+                    &mut colors,
                     &mut indices,
                     &mut merged_meshes,
                 )?;
@@ -682,6 +754,9 @@ pub(crate) fn merge_static_by_material_selective(
                 if group_has_tan {
                     let t = src.tangents.get(i).copied().unwrap_or([1.0, 0.0, 0.0, 1.0]);
                     tangents.push(transform_tangent(&inst.world, t, flip_winding));
+                }
+                if group_has_col {
+                    colors.push(src.colors.get(i).copied().unwrap_or([1.0, 1.0, 1.0, 1.0]));
                 }
             }
 
@@ -707,6 +782,7 @@ pub(crate) fn merge_static_by_material_selective(
             &mut uvs,
             &mut uvs_1,
             &mut tangents,
+            &mut colors,
             &mut indices,
             &mut merged_meshes,
         )?;
@@ -739,6 +815,7 @@ pub(crate) fn merge_static_by_material_selective(
     for &ni in &merged_source_nodes {
         if let Some(nd) = scene.nodes.get_mut(ni) {
             nd.mesh_index = None;
+            nd.gpu_instances.clear();
         }
     }
 
@@ -830,6 +907,7 @@ pub(crate) fn merge_static_by_material_selective(
             mesh_index: Some(new_mi),
             children: Vec::new(),
             is_animated: false,
+            gpu_instances: Vec::new(),
         });
         next_roots.push(new_ni);
     }
@@ -923,6 +1001,7 @@ mod tests {
                     mesh_index: Some(0),
                     children: vec![],
                     is_animated: false,
+                    gpu_instances: vec![],
                 },
                 StageNode {
                     name: "TrussB".to_string(),
@@ -930,6 +1009,7 @@ mod tests {
                     mesh_index: Some(1),
                     children: vec![],
                     is_animated: false,
+                    gpu_instances: vec![],
                 },
                 StageNode {
                     name: "TrussB_Mirror".to_string(),
@@ -937,6 +1017,7 @@ mod tests {
                     mesh_index: Some(1),
                     children: vec![],
                     is_animated: false,
+                    gpu_instances: vec![],
                 },
                 StageNode {
                     name: "Main_LED_Wall".to_string(),
@@ -944,6 +1025,7 @@ mod tests {
                     mesh_index: Some(2),
                     children: vec![],
                     is_animated: false,
+                    gpu_instances: vec![],
                 },
                 StageNode {
                     name: "AnimDoor".to_string(),
@@ -951,6 +1033,7 @@ mod tests {
                     mesh_index: Some(3),
                     children: vec![],
                     is_animated: true,
+                    gpu_instances: vec![],
                 },
                 StageNode {
                     name: "CustomPropNode".to_string(),
@@ -958,6 +1041,7 @@ mod tests {
                     mesh_index: Some(4),
                     children: vec![],
                     is_animated: false,
+                    gpu_instances: vec![],
                 },
             ],
             meshes: vec![
@@ -1029,6 +1113,7 @@ mod tests {
                     mesh_index: Some(0),
                     children: vec![],
                     is_animated: false,
+                    gpu_instances: vec![],
                 },
                 StageNode {
                     name: "InstB".to_string(),
@@ -1036,6 +1121,7 @@ mod tests {
                     mesh_index: Some(0),
                     children: vec![],
                     is_animated: false,
+                    gpu_instances: vec![],
                 },
             ],
             meshes: vec![big],
@@ -1066,6 +1152,7 @@ mod tests {
                     mesh_index: None,
                     children: vec![1, 2],
                     is_animated: false,
+                    gpu_instances: vec![],
                 },
                 StageNode {
                     name: "ChildA".to_string(),
@@ -1073,6 +1160,7 @@ mod tests {
                     mesh_index: Some(0),
                     children: vec![],
                     is_animated: false,
+                    gpu_instances: vec![],
                 },
                 StageNode {
                     name: "ChildB".to_string(),
@@ -1080,6 +1168,7 @@ mod tests {
                     mesh_index: Some(1),
                     children: vec![],
                     is_animated: false,
+                    gpu_instances: vec![],
                 },
             ],
             meshes: vec![make_quad("QuadA", Some(0)), make_quad("QuadB", Some(0))],
@@ -1118,6 +1207,7 @@ mod tests {
                 mesh_index: Some(0),
                 children: vec![],
                 is_animated: false,
+                gpu_instances: vec![],
             });
         }
         roots.push(nodes.len());
@@ -1127,6 +1217,7 @@ mod tests {
             mesh_index: Some(0),
             children: vec![],
             is_animated: false,
+            gpu_instances: vec![],
         });
         roots.push(nodes.len());
         nodes.push(StageNode {
@@ -1135,6 +1226,7 @@ mod tests {
             mesh_index: Some(0),
             children: vec![],
             is_animated: true,
+            gpu_instances: vec![],
         });
         roots.push(nodes.len());
         nodes.push(StageNode {
@@ -1143,6 +1235,7 @@ mod tests {
             mesh_index: Some(0),
             children: vec![],
             is_animated: false,
+            gpu_instances: vec![],
         });
         // Mesh 1 (Bracket, 2 tris): 2 pos + 2 mir (combined 4 >= 3 -> 2 instanced batches)
         for i in 0..2 {
@@ -1153,6 +1246,7 @@ mod tests {
                 mesh_index: Some(1),
                 children: vec![],
                 is_animated: false,
+                gpu_instances: vec![],
             });
             roots.push(nodes.len());
             nodes.push(StageNode {
@@ -1161,6 +1255,7 @@ mod tests {
                 mesh_index: Some(1),
                 children: vec![],
                 is_animated: false,
+                gpu_instances: vec![],
             });
         }
         // Mesh 2 (SmallProp, 2 tris): 2 pos (< 3 -> 2 unbatched draws)
@@ -1172,6 +1267,7 @@ mod tests {
                 mesh_index: Some(2),
                 children: vec![],
                 is_animated: false,
+                gpu_instances: vec![],
             });
         }
         // Mesh 3 (LED_MAIN_SCREEN, 2 tris): 4 pos (excluded as LED -> 4 individual draws)
@@ -1183,6 +1279,7 @@ mod tests {
                 mesh_index: Some(3),
                 children: vec![],
                 is_animated: false,
+                gpu_instances: vec![],
             });
         }
 
@@ -1288,6 +1385,7 @@ mod tests {
                     mesh_index: Some(0),
                     children: vec![],
                     is_animated: false,
+                    gpu_instances: vec![],
                 },
                 StageNode {
                     name: "MirA".to_string(),
@@ -1295,6 +1393,7 @@ mod tests {
                     mesh_index: Some(0),
                     children: vec![],
                     is_animated: false,
+                    gpu_instances: vec![],
                 },
                 StageNode {
                     name: "DistinctNormalMat".to_string(),
@@ -1302,6 +1401,7 @@ mod tests {
                     mesh_index: Some(1),
                     children: vec![],
                     is_animated: false,
+                    gpu_instances: vec![],
                 },
             ],
             meshes: vec![mesh_a, mesh_b],

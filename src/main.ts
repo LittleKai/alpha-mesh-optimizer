@@ -72,6 +72,26 @@ interface Capabilities {
   startedByBridgeUrl?: boolean;
 }
 
+interface MeshProfile {
+  ratio: number;
+  targetError: number;
+  maxTexSize: number;
+  webpQuality: number;
+  stripTextures: boolean;
+  useAutoLocks: boolean;
+  mergeStaticByMaterial: boolean;
+  preserveInstances: boolean;
+  instanceMinCount: number;
+  fitWebBudget: boolean;
+  exportCompat: 'auto' | 'universal' | 'meshopt';
+  shapeFirst?: boolean;
+}
+
+interface WebProfileInfo {
+  version: number;
+  profile: MeshProfile;
+}
+
 interface VideoMediaInfo {
   width: number;
   height: number;
@@ -119,6 +139,11 @@ interface BatchItem {
   outputPath?: string;
   detail?: string;
   error?: string;
+  qualityStatus?: QualityStatus;
+  qualityMaxP95Mm?: number;
+  qualityDegradedCount?: number;
+  qualityMeasuredCount?: number;
+  qualityPostMergeDegradedCount?: number;
 }
 
 interface VideoOptimizationReport {
@@ -202,6 +227,62 @@ interface ProgressEvent {
   message: string;
 }
 
+type QualityStatus = 'ok' | 'degraded';
+const QUALITY_EDGE_P95_FACTOR = 2.0;
+
+interface MeshQualityItem {
+  index: number;
+  name: string;
+  origTris: number;
+  optTris: number;
+  worldExtentM: number;
+  p50Mm: number;
+  p95Mm: number;
+  p99Mm: number;
+  maxMm: number;
+  fwdP95Mm: number;
+  revP95Mm: number;
+  thresholdMm: number;
+  normalP95Deg: number;
+  edgeP95Mm?: number;
+  edgeNormalP95Deg?: number;
+  uvP95?: number;
+  lostComponents: number;
+  lostMinorComponents?: number;
+  priorP95Mm?: number;
+  uncheckedComponents?: number;
+  areaRatio?: number;
+  degraded: boolean;
+  postMerge: boolean;
+  restoredOriginal: boolean;
+}
+
+interface PrunedMeshInfo {
+  index: number;
+  name: string;
+  origTris: number;
+  reason: string;
+  worldExtentM?: number;
+  instanceCount?: number;
+  degraded?: boolean;
+}
+
+interface QualityReport {
+  status: QualityStatus;
+  maxP95Mm: number;
+  maxEdgeP95Mm?: number;
+  maxErrorMm: number;
+  degradedMeshCount: number;
+  measuredMeshCount?: number;
+  postMergeDegradedCount?: number;
+  postMergeMeasuredCount?: number;
+  uncheckedComponents?: number;
+  worstMeshes: MeshQualityItem[];
+  prunedMeshes: PrunedMeshInfo[];
+  reasons: string[];
+  measureMs: number;
+}
+
 interface OptimizationReport {
   inputPath: string;
   outputPath: string;
@@ -239,6 +320,10 @@ interface OptimizationReport {
   instancedGroups?: number;
   totalInstances?: number;
   instanceVramBytes?: number;
+  effectiveConfig?: MeshProfile;
+  profileVersion?: number;
+  configAdjustments?: string[];
+  quality?: QualityReport;
 }
 
 interface UpdateInfo {
@@ -434,6 +519,9 @@ const state = {
   lang: initialLang as Lang,
   theme: initialTheme as ThemePreference,
   caps: null as Capabilities | null,
+  webProfile: null as MeshProfile | null,
+  webProfileVersion: null as number | null,
+  webProfileError: '',
   bridge: null as BridgeStatusSnapshot | null,
   bridgeBusy: false,
   autostart: null as AutostartStatus | null,
@@ -445,13 +533,12 @@ const state = {
   videoAnalysis: null as VideoAnalysisReport | null,
   lockedMeshes: new Set<number>(),
   meshQuery: '',
-  ratioPct: 50,
-  targetError: 0.02,
-  texMode: '2048' as '2048' | '1024' | 'keep' | 'strip',
+  ratioPct: 100,
+  texMode: 'keep' as '2048' | '1024' | 'keep' | 'strip',
   exportCompat: 'auto' as 'auto' | 'universal' | 'meshopt',
   mergeStatic: false,
   preserveInstances: false,
-  fitWebBudget: true,
+  fitWebBudget: false,
   optimizeCharacters: false,
   optimizeVideos: false,
   optimizeVideosUserTouched: false,
@@ -479,6 +566,10 @@ const state = {
   progressMsg: '',
   errorMsg: '',
   result: null as OptimizationReport | null,
+  dropPickerOpen: false,
+  selectedDropMeshes: new Set<number>(),
+  lastOutputPath: null as string | null,
+  lastOutputMode: 'glb' as 'glb' | 'ledstudio',
   videoResult: null as VideoOptimizationReport | null,
   update: null as UpdateInfo | null,
   updating: false,
@@ -775,28 +866,56 @@ function applyVideoPreset(preset: VideoPresetId) {
   }
 }
 
+function texModeFromProfile(p: MeshProfile): '2048' | '1024' | 'keep' | 'strip' {
+  if (p.stripTextures) return 'strip';
+  if (p.maxTexSize === 2048) return '2048';
+  if (p.maxTexSize === 1024) return '1024';
+  return 'keep';
+}
+
+function resolveMaxTexSize(): number {
+  return state.texMode === '2048' ? 2048 : state.texMode === '1024' ? 1024 : 0;
+}
+
+function matchesDefaultAutoLocks(a: AnalysisReport, locked: Set<number>): boolean {
+  let expectedCount = 0;
+  for (const m of a.meshes) {
+    if (m.hardLocked || m.autoLocked) {
+      expectedCount += 1;
+      if (!locked.has(m.index)) return false;
+    }
+  }
+  return locked.size === expectedCount;
+}
+
+function applyWebProfileToState(p: MeshProfile) {
+  state.fitWebBudget = p.fitWebBudget;
+  state.ratioPct = Math.round(p.ratio * 100);
+  state.texMode = texModeFromProfile(p);
+  state.mergeStatic = p.mergeStaticByMaterial;
+  state.preserveInstances = p.preserveInstances;
+  state.exportCompat = p.exportCompat;
+}
+
 function applyStagePreset(preset: StagePresetId) {
   state.stagePreset = preset;
   if (preset === 'web1pass') {
-    state.fitWebBudget = true;
-    state.ratioPct = state.analysis?.recommendedRatioPct ?? 50;
-    state.targetError = state.analysis?.recommendedTargetError ?? 0.02;
-    state.texMode = '2048';
-    state.mergeStatic = Boolean(state.analysis?.recommendedMergeStatic ?? true);
-    state.exportCompat = 'auto';
+    if (state.webProfile) {
+      applyWebProfileToState(state.webProfile);
+    }
   } else if (preset === 'highDetail') {
     state.fitWebBudget = false;
     state.ratioPct = 80;
-    state.targetError = 0.01;
     state.texMode = '2048';
     state.mergeStatic = false;
+    state.preserveInstances = true;
     state.exportCompat = 'universal';
   } else if (preset === 'ultraLight') {
     state.fitWebBudget = true;
-    state.ratioPct = 30;
-    state.targetError = 0.05;
+    state.ratioPct = 75;
     state.texMode = '1024';
     state.mergeStatic = true;
+    state.preserveInstances = true;
     state.exportCompat = 'meshopt';
   }
 }
@@ -992,6 +1111,20 @@ async function runBatchQueue() {
     (it) => it.status === 'queued' || it.status === 'error' || it.status === 'cancelled'
   );
   if (!hasPending) return;
+  const hasPending3d = state.batchQueue.some(
+    (it) =>
+      (it.status === 'queued' || it.status === 'error' || it.status === 'cancelled') &&
+      (it.kind === 'mesh' || it.kind === 'ledstudio')
+  );
+  if (hasPending3d && !state.webProfile) {
+    state.errorMsg = t(
+      state.lang,
+      'Chưa nạp được cấu hình mặc định từ lõi Rust (get_web_profile) — đã tạm khóa xuất 3D để tránh sai lệch tỷ lệ.',
+      'Default Web profile could not be loaded from Rust core (get_web_profile) — 3D export is disabled to avoid corrupting ratios.'
+    );
+    render();
+    return;
+  }
 
   state.batchRunning = true;
   state.batchCancelRequested = false;
@@ -1072,23 +1205,22 @@ async function runBatchQueue() {
         const isLed = item.kind === 'ledstudio';
         const outExt = isLed ? 'ledstudio' : 'glb';
         const outPath = joinOutputPath(item.path, state.batchOutDir, outExt, usedOutPaths);
-        const maxTexSize = state.texMode === '2048' ? 2048 : state.texMode === '1024' ? 1024 : 0;
+        const maxTexSize = resolveMaxTexSize();
         const report = await invoke<OptimizationReport>('optimize_stage', {
           req: {
             inputPath: item.path,
             outputPath: outPath,
             ratio: state.ratioPct / 100,
-            targetError: state.targetError,
             maxTexSize,
-            webpQuality: 0.80,
+            webpQuality: state.webProfile?.webpQuality,
             stripTextures: state.texMode === 'strip',
             mergeStaticByMaterial: state.mergeStatic,
             preserveInstances: state.preserveInstances,
-            instanceMinCount: 3,
+            instanceMinCount: state.webProfile?.instanceMinCount,
             fitWebBudget: state.fitWebBudget,
             exportCompat: state.exportCompat,
             lockedMeshes: [],
-            useAutoLocks: true,
+            useAutoLocks: state.webProfile?.useAutoLocks,
             memoryLimitMb: 2048,
             password: null,
             optimizeCharacters: false,
@@ -1117,6 +1249,11 @@ async function runBatchQueue() {
         item.savingsPct = report.byteSavingsPct;
         item.outputPath = report.outputPath;
         item.detail = `${report.afterTris.toLocaleString()} tris · ${report.meshCount} mesh`;
+        item.qualityStatus = report.quality?.status;
+        item.qualityMaxP95Mm = report.quality?.maxP95Mm;
+        item.qualityDegradedCount = report.quality?.degradedMeshCount;
+        item.qualityMeasuredCount = report.quality?.measuredMeshCount;
+        item.qualityPostMergeDegradedCount = report.quality?.postMergeDegradedCount;
         recordRecentJob({
           fileName: item.fileName,
           kind: isLed ? 'ledstudio' : 'glb',
@@ -1245,16 +1382,12 @@ async function analyzePath(filePath: string, password?: string | null) {
     state.videoCodec = 'h264';
     state.videoStripAudio = false;
     state.videoHwAccel = Boolean(state.ffmpeg?.hwAccel?.available ?? true);
-    state.ratioPct = report.recommendedRatioPct ?? 50;
-    state.targetError = report.recommendedTargetError ?? 0.02;
-    state.mergeStatic = Boolean(report.recommendedMergeStatic);
-    state.fitWebBudget = true;
-    state.stagePreset = 'web1pass';
+    applyStagePreset('web1pass');
     state.batchQueue = [];
-    if (report.maxTexDim >= 4096 && state.texMode === 'keep') {
-      state.texMode = '2048';
-    }
     state.lockedMeshes = new Set<number>();
+    state.dropPickerOpen = false;
+    state.selectedDropMeshes.clear();
+    state.lastOutputPath = null;
     for (const m of report.meshes) {
       if (m.hardLocked || m.autoLocked) {
         state.lockedMeshes.add(m.index);
@@ -1405,19 +1538,33 @@ async function runVideoOptimize() {
   }
 }
 
-async function runOptimize(mode: 'glb' | 'ledstudio' = 'glb') {
+async function runOptimize(
+  mode: 'glb' | 'ledstudio' = 'glb',
+  opts?: { shapeFirst?: boolean; dropMeshes?: number[]; reuseOutputPath?: string }
+) {
   if (!state.analysis || !state.inputPath || state.busy || state.updating) return;
+  if (!state.webProfile) {
+    state.errorMsg = t(
+      state.lang,
+      'Chưa nạp được cấu hình mặc định từ lõi Rust (get_web_profile) — đã tạm khóa xuất 3D để tránh sai lệch tỷ lệ.',
+      'Default Web profile could not be loaded from Rust core (get_web_profile) — 3D export is disabled to avoid corrupting ratios.'
+    );
+    render();
+    return;
+  }
   const isLedOut = mode === 'ledstudio' && state.analysis.isLedstudio;
   const outExt = isLedOut ? 'ledstudio' : 'glb';
-  const outPath = await save({
-    title: isLedOut
-      ? t(state.lang, 'Lưu dự án .ledstudio đã tối ưu', 'Save Optimized .ledstudio Project')
-      : t(state.lang, 'Lưu GLB đã tối ưu', 'Save Optimized GLB'),
-    defaultPath: defaultOutPath(state.inputPath, outExt),
-    filters: isLedOut
-      ? [{ name: 'ALPHA LED Studio (.ledstudio)', extensions: ['ledstudio'] }]
-      : [{ name: 'glTF Binary (.glb)', extensions: ['glb'] }],
-  });
+  const outPath =
+    opts?.reuseOutputPath ??
+    (await save({
+      title: isLedOut
+        ? t(state.lang, 'Lưu dự án .ledstudio đã tối ưu', 'Save Optimized .ledstudio Project')
+        : t(state.lang, 'Lưu GLB đã tối ưu', 'Save Optimized GLB'),
+      defaultPath: defaultOutPath(state.inputPath, outExt),
+      filters: isLedOut
+        ? [{ name: 'ALPHA LED Studio (.ledstudio)', extensions: ['ledstudio'] }]
+        : [{ name: 'glTF Binary (.glb)', extensions: ['glb'] }],
+    }));
   if (!outPath) return;
   if (state.busy || state.updating) return;
   const updDlg = getUpdateDialog();
@@ -1426,6 +1573,10 @@ async function runOptimize(mode: 'glb' | 'ledstudio' = 'glb') {
   state.busy = true;
   state.errorMsg = '';
   state.result = null;
+  state.dropPickerOpen = false;
+  state.selectedDropMeshes.clear();
+  state.lastOutputPath = outPath;
+  state.lastOutputMode = mode;
   state.progressPct = 5;
   state.progressMsg = t(
     state.lang,
@@ -1452,25 +1603,29 @@ async function runOptimize(mode: 'glb' | 'ledstudio' = 'glb') {
   };
 
   try {
-    const maxTexSize =
-      state.texMode === '2048' ? 2048 : state.texMode === '1024' ? 1024 : 0;
+    const maxTexSize = resolveMaxTexSize();
     const stripTextures = state.texMode === 'strip';
+    const defaultLocksIntact = matchesDefaultAutoLocks(state.analysis, state.lockedMeshes);
+    const lockedMeshes = defaultLocksIntact ? [] : Array.from(state.lockedMeshes);
+    const useAutoLocks = defaultLocksIntact ? (state.webProfile?.useAutoLocks ?? true) : false;
 
     const report = await invoke<OptimizationReport>('optimize_stage', {
       req: {
         inputPath: state.inputPath,
         outputPath: outPath,
         ratio: state.ratioPct / 100,
-        targetError: state.targetError,
         maxTexSize,
-        webpQuality: 0.80,
+        webpQuality: state.webProfile?.webpQuality,
         stripTextures,
         mergeStaticByMaterial: state.mergeStatic,
         preserveInstances: state.preserveInstances,
-        instanceMinCount: 3,
+        instanceMinCount: state.webProfile?.instanceMinCount,
         fitWebBudget: state.fitWebBudget,
         exportCompat: state.exportCompat,
-        lockedMeshes: Array.from(state.lockedMeshes),
+        shapeFirst: Boolean(opts?.shapeFirst),
+        dropMeshes: opts?.dropMeshes ?? [],
+        lockedMeshes,
+        useAutoLocks,
         memoryLimitMb: 2048,
         password: state.projectPassword,
         optimizeCharacters: Boolean(isLedOut && state.optimizeCharacters),
@@ -2292,11 +2447,137 @@ function renderEmptyHomeExtrasHtml(L: Lang): string {
 
 type TileTone = 'ok' | 'warn' | 'err' | 'info' | 'indigo' | 'slate';
 
+function isWarningConfigAdjustment(raw: string): boolean {
+  return raw.startsWith('preserveInstances -> false');
+}
+
+function formatConfigAdjustment(L: Lang, raw: string): string {
+  const ratioM = /^ratio ([\d.]+)% -> ([\d.]+)% \((fitWebBudget|clamped)\)$/.exec(raw);
+  if (ratioM) {
+    const why =
+      ratioM[3] === 'fitWebBudget'
+        ? t(L, 'theo ngân sách Web', 'for Web budget')
+        : t(L, 'giới hạn an toàn', 'safety clamp');
+    return t(
+      L,
+      `Tỷ lệ tam giác ${ratioM[1]}% → ${ratioM[2]}% (${why})`,
+      `Triangle ratio ${ratioM[1]}% → ${ratioM[2]}% (${why})`
+    );
+  }
+  const errM = /^targetError ([\d.]+) -> ([\d.]+) \((fitWebBudget|clamped)\)$/.exec(raw);
+  if (errM) {
+    const why =
+      errM[3] === 'fitWebBudget'
+        ? t(L, 'theo ngân sách Web', 'for Web budget')
+        : t(L, 'giới hạn an toàn', 'safety clamp');
+    return t(
+      L,
+      `Sai số QEM ${errM[1]} → ${errM[2]} (${why})`,
+      `QEM error ${errM[1]} → ${errM[2]} (${why})`
+    );
+  }
+  if (raw === 'mergeStaticByMaterial -> true (fitWebBudget)') {
+    return t(
+      L,
+      'Tự bật gộp mesh tĩnh cùng vật liệu (theo ngân sách Web)',
+      'Auto-enabled static mesh merge by material (for Web budget)'
+    );
+  }
+  const texCapM = /^maxTexSize (\d+) -> (\d+)px \(fitWebBudget\)$/.exec(raw);
+  if (texCapM) {
+    return t(
+      L,
+      `Giới hạn texture ${texCapM[1]} → ${texCapM[2]}px (theo ngân sách Web)`,
+      `Texture cap ${texCapM[1]} → ${texCapM[2]}px (for Web budget)`
+    );
+  }
+  const texRetryM = /^textures -> (\d+)px @ ([\d.]+) \(fitWebBudget <= 30 MB \/ 128 MiB VRAM\)$/.exec(raw);
+  if (texRetryM) {
+    return t(
+      L,
+      `Hạ texture về ${texRetryM[1]}px @ ${texRetryM[2]} (giữ <= 30 MB / 128 MiB VRAM)`,
+      `Downscaled textures to ${texRetryM[1]}px @ ${texRetryM[2]} (<= 30 MB / 128 MiB VRAM)`
+    );
+  }
+  if (raw === 'exportCompat auto -> meshopt (> 30 MB Web budget)') {
+    return t(
+      L,
+      'Chuyển định dạng từ tự động sang Meshopt (do vượt ngân sách Web 30 MB)',
+      'Switched export format from Auto to Meshopt (> 30 MB Web budget)'
+    );
+  }
+  if (raw === 'exportCompat -> meshopt (.ledstudio requires LumiStage Web format)') {
+    return t(
+      L,
+      'Dùng định dạng Meshopt (.ledstudio yêu cầu chuẩn LumiStage Web)',
+      'Used Meshopt format (.ledstudio requires LumiStage Web format)'
+    );
+  }
+  if (raw.startsWith('preserveInstances -> false')) {
+    return t(
+      L,
+      'Tắt giữ GPU instances vì tệp .ledstudio có tham chiếu sourceKey cần giữ chỉ số mesh cũ',
+      'Disabled preserveInstances because .ledstudio contains sourceKey references requiring legacy mesh indices'
+    );
+  }
+  const minInstM = /^instanceMinCount (\d+) -> (\d+) \(min 2\)$/.exec(raw);
+  if (minInstM) {
+    return t(
+      L,
+      `Ngưỡng lặp instance ${minInstM[1]} → ${minInstM[2]} (tối thiểu 2)`,
+      `Instance threshold ${minInstM[1]} → ${minInstM[2]} (minimum 2)`
+    );
+  }
+  return raw;
+}
+
+function formatReportWarning(L: Lang, raw: string): string {
+  if (L === 'en') return raw;
+  const floorMatch = /^Reached minimum simplification floor \((\d+) tris > (\d+) smooth target\); geometry may lose detail\.$/.exec(raw);
+  if (floorMatch) {
+    return `Đã giảm tới mức tối thiểu (${Number(floorMatch[1]).toLocaleString()} tam giác > ngưỡng mượt ${Number(floorMatch[2]).toLocaleString()}); hình có thể mất chi tiết.`;
+  }
+  return raw;
+}
+
+function buildPostExportAdvice(L: Lang, res: OptimizationReport, analysis: AnalysisReport | null): string {
+  const eff = res.effectiveConfig;
+  const fitOn = eff ? eff.fitWebBudget : state.fitWebBudget;
+  const mergeOn = eff ? eff.mergeStaticByMaterial : state.mergeStatic;
+  const instOn = eff ? eff.preserveInstances : state.preserveInstances;
+  const hasRepeated = Boolean(
+    analysis && (analysis.totalTris > analysis.uniqueTris || analysis.meshCount > analysis.uniqueMeshCount)
+  );
+  const enableSuggestions: string[] = [];
+  if (!fitOn) {
+    enableSuggestions.push(t(L, '"Đảm bảo chuẩn Web 1 lần"', '"Auto-Fit Web Budget (1-Pass)"'));
+  }
+  if (!mergeOn) {
+    enableSuggestions.push(t(L, '"Gộp mesh tĩnh"', '"Merge static meshes"'));
+  }
+  if (!instOn && hasRepeated) {
+    enableSuggestions.push(t(L, '"Giữ GPU instances"', '"Preserve GPU instances"'));
+  }
+  if (enableSuggestions.length > 0) {
+    return t(
+      L,
+      `File đã được đóng dấu tối ưu để Web ưu tiên nạp trong vùng an toàn. Để mượt hơn, hãy bật ${enableSuggestions.join(' + ')} hoặc mở khóa bớt mesh.`,
+      `File is stamped so Web allows import within safe WebGL2 limits. For better FPS, enable ${enableSuggestions.join(' + ')} or unlock extra meshes.`
+    );
+  }
+  return t(
+    L,
+    'File đã được đóng dấu tối ưu để Web ưu tiên nạp trong vùng an toàn. Các tùy chọn chuẩn Web đã bật đủ — để nhẹ hơn nữa, hãy hạ tỷ lệ tam giác, giảm texture xuống 1024px hoặc mở khóa bớt mesh đang khóa.',
+    'File is stamped so Web allows import within safe WebGL2 limits. Web-fit options are already enabled — to reduce further, lower the triangle ratio, cap textures at 1024px, or unlock locked meshes.'
+  );
+}
+
 function renderStatTileHtml(opts: {
   icon: string;
   tone: TileTone;
   label: string;
   value: string;
+  sub?: string;
   badge?: string;
 }): string {
   return `
@@ -2307,6 +2588,7 @@ function renderStatTileHtml(opts: {
       </div>
       <small>${esc(opts.label)}</small>
       <b>${esc(opts.value)}</b>
+      ${opts.sub ? `<div class="stat-cell-sub">${esc(opts.sub)}</div>` : ''}
     </div>
   `;
 }
@@ -2606,7 +2888,9 @@ function renderVideoWorkspaceHtml(L: Lang, v: VideoAnalysisReport): string {
 function renderBatchQueueHtml(L: Lang): string {
   const items = state.batchQueue;
   const doneItems = items.filter((i) => i.status === 'done');
-  const pendingCount = items.filter((i) => i.status === 'queued' || i.status === 'error' || i.status === 'cancelled').length;
+  const pendingItems = items.filter((i) => i.status === 'queued' || i.status === 'error' || i.status === 'cancelled');
+  const pendingCount = pendingItems.length;
+  const hasPending3d = pendingItems.some((i) => i.kind === 'mesh' || i.kind === 'ledstudio');
   const totalBefore = doneItems.reduce((acc, i) => acc + (i.inputBytes ?? 0), 0);
   const totalAfter = doneItems.reduce((acc, i) => acc + (i.outputBytes ?? 0), 0);
   const totalSavedPct = totalBefore > 0 ? Math.round((1 - totalAfter / totalBefore) * 1000) / 10 : 0;
@@ -2687,15 +2971,33 @@ function renderBatchQueueHtml(L: Lang): string {
             const tone: TileTone = item.kind === 'video' ? 'indigo' : item.kind === 'ledstudio' ? 'warn' : 'info';
             const statusTone: TileTone =
               item.status === 'done'
-                ? 'ok'
+                ? item.qualityStatus === 'degraded'
+                  ? 'err'
+                  : 'ok'
                 : item.status === 'error'
                   ? 'err'
                   : item.status === 'running'
                     ? 'info'
                     : 'slate';
+            const pmDeg = item.qualityPostMergeDegradedCount ?? 0;
+            const pmSuffix = pmDeg > 0 ? t(L, ` + ${pmDeg} gộp`, ` + ${pmDeg} merged`) : '';
+            const qualitySuffix =
+              item.status === 'done' && item.qualityStatus === 'degraded'
+                ? ` · ${t(
+                    L,
+                    `Mất chi tiết (${item.qualityDegradedCount ?? 0}/${item.qualityMeasuredCount ?? item.qualityDegradedCount ?? 0}${pmSuffix})`,
+                    `Degraded (${item.qualityDegradedCount ?? 0}/${item.qualityMeasuredCount ?? item.qualityDegradedCount ?? 0}${pmSuffix})`
+                  )}`
+                : item.status === 'done' && item.qualityStatus === 'ok'
+                  ? ` · ${t(
+                      L,
+                      `Hình đạt (p95 ${(item.qualityMaxP95Mm ?? 0).toFixed(1)} mm)`,
+                      `Shape OK (p95 ${(item.qualityMaxP95Mm ?? 0).toFixed(1)} mm)`
+                    )}`
+                  : '';
             const statusText =
               item.status === 'done'
-                ? `${formatBytes(item.inputBytes ?? 0)} → ${formatBytes(item.outputBytes ?? 0)} (${(item.savingsPct ?? 0) >= 0 ? `-${item.savingsPct}%` : `+${Math.abs(item.savingsPct ?? 0)}%`})`
+                ? `${formatBytes(item.inputBytes ?? 0)} → ${formatBytes(item.outputBytes ?? 0)} (${(item.savingsPct ?? 0) >= 0 ? `-${item.savingsPct}%` : `+${Math.abs(item.savingsPct ?? 0)}%`})${qualitySuffix}`
                 : item.status === 'running'
                   ? `${item.progressPct}% · ${item.progressMsg}`
                   : item.status === 'error'
@@ -2735,7 +3037,7 @@ function renderBatchQueueHtml(L: Lang): string {
         ${
           state.batchRunning
             ? `<button id="stopBatchBtn" type="button" class="btn danger">${esc(t(L, 'Dừng hàng đợi', 'Stop Queue'))}</button>`
-            : `<button id="runBatchBtn" type="button" class="btn primary" ${pendingCount === 0 || state.busy ? 'disabled' : ''}>${ICONS.exportGlb}<span>${esc(t(L, `Bắt đầu nén ${pendingCount} tệp`, `Start Optimizing ${pendingCount} File(s)`))}</span></button>`
+            : `<button id="runBatchBtn" type="button" class="btn primary" ${pendingCount === 0 || state.busy || (!state.webProfile && hasPending3d) ? 'disabled' : ''} ${!state.webProfile && hasPending3d ? `title="${esc(t(L, 'Chưa nạp được cấu hình mặc định từ lõi Rust (get_web_profile)', 'Core Web profile failed to load (get_web_profile)'))}"` : ''}>${ICONS.exportGlb}<span>${esc(t(L, `Bắt đầu nén ${pendingCount} tệp`, `Start Optimizing ${pendingCount} File(s)`))}</span></button>`
         }
       </div>
     </section>
@@ -2944,82 +3246,302 @@ function render() {
 
     ${
       state.result
-        ? `<div class="callout ${!state.result.webReady || state.result.postHeavy ? 'warn' : 'ok'}">
-            ${!state.result.webReady || state.result.postHeavy ? ICONS.warnTriangle : ICONS.checkCircle}
+        ? (() => {
+            const res = state.result;
+            const q = res.quality;
+            const isDegraded = q?.status === 'degraded';
+            const degradedTotal = q ? Math.max(q.measuredMeshCount ?? q.degradedMeshCount, q.degradedMeshCount) : 0;
+            const postMergeDeg = q?.postMergeDegradedCount ?? 0;
+            const uncheckedComps = q?.uncheckedComponents ?? 0;
+            const totalDegCount = q ? q.degradedMeshCount + postMergeDeg : 0;
+            const degradedItems = q ? q.worstMeshes.filter((m) => m.degraded) : [];
+            const degradedPruned = q ? q.prunedMeshes.filter((p) => p.degraded) : [];
+            const hasRepeated = Boolean(
+              a && (a.totalTris > a.uniqueTris || a.meshCount > a.uniqueMeshCount)
+            );
+            const showInstAdvice = isDegraded && !res.preservedInstances && hasRepeated;
+            const droppableMap = new Map<number, { index: number; name: string; label: string; origTris: number }>();
+            for (const m of degradedItems) {
+              if (!m.postMerge && !droppableMap.has(m.index)) {
+                const edgeLimitMm = m.thresholdMm * QUALITY_EDGE_P95_FACTOR;
+                const edgeP95 = m.edgeP95Mm ?? 0;
+                const isEdgeOnly =
+                  Number.isFinite(m.p95Mm) && m.p95Mm <= m.thresholdMm && edgeP95 > edgeLimitMm;
+                const isLostOnly =
+                  m.lostComponents > 0 &&
+                  Number.isFinite(m.p95Mm) &&
+                  m.p95Mm <= m.thresholdMm &&
+                  edgeP95 <= edgeLimitMm;
+                droppableMap.set(m.index, {
+                  index: m.index,
+                  name: m.name,
+                  label: !Number.isFinite(m.p95Mm)
+                    ? t(L, 'bị rỗng', 'empty')
+                    : isEdgeOnly
+                      ? `${t(L, 'viền', 'edge')} p95 ${edgeP95.toFixed(1)} / ${edgeLimitMm.toFixed(1)} mm`
+                      : isLostOnly
+                        ? t(L, `mất ${m.lostComponents} phần rời`, `${m.lostComponents} part(s) lost`)
+                        : `p95 ${m.p95Mm.toFixed(1)} / ${m.thresholdMm.toFixed(1)} mm`,
+                  origTris: m.origTris,
+                });
+              }
+            }
+            for (const p of degradedPruned) {
+              if (!droppableMap.has(p.index)) {
+                droppableMap.set(p.index, {
+                  index: p.index,
+                  name: p.name,
+                  label: t(
+                    L,
+                    `bị loại (${((p.worldExtentM ?? 0) * 1000).toFixed(1)} mm)`,
+                    `pruned (${((p.worldExtentM ?? 0) * 1000).toFixed(1)} mm)`
+                  ),
+                  origTris: p.origTris,
+                });
+              }
+            }
+            const droppableMeshes = Array.from(droppableMap.values());
+            const calloutTone = isDegraded ? 'err' : !res.webReady || res.postHeavy ? 'warn' : 'ok';
+            const calloutIcon = isDegraded ? ICONS.errCircle : !res.webReady || res.postHeavy ? ICONS.warnTriangle : ICONS.checkCircle;
+            const calloutTitle = isDegraded
+              ? q!.degradedMeshCount > 0
+                ? t(
+                    L,
+                    `Đã xuất file nhưng ${q!.degradedMeshCount}/${degradedTotal} vật gốc bị mất chi tiết hình học${postMergeDeg > 0 ? ` (+ ${postMergeDeg} mảng sau gộp)` : ''}`,
+                    `Exported, but ${q!.degradedMeshCount} of ${degradedTotal} original mesh(es) lost geometric detail${postMergeDeg > 0 ? ` (+ ${postMergeDeg} post-merge chunk(s))` : ''}`
+                  )
+                : t(
+                    L,
+                    `Đã xuất file nhưng ${postMergeDeg} mảng sau gộp bị mất chi tiết hình học`,
+                    `Exported, but ${postMergeDeg} post-merge chunk(s) lost geometric detail`
+                  )
+              : res.outputKind === 'ledstudio'
+                ? t(L, 'Xuất .LEDSTUDIO tối ưu thành công!', 'Optimized .LEDSTUDIO exported successfully!')
+                : res.webReady
+                  ? t(L, 'Xuất GLB tối ưu thành công!', 'Optimized GLB exported successfully!')
+                  : t(L, 'Đã xuất GLB nhưng vẫn vượt chuẩn mượt Web', 'GLB exported, but still above smooth Web limits');
+            const summaryLines: string[] = [];
+            for (const m of degradedItems.slice(0, 6)) {
+              const edgeLimitMm = m.thresholdMm * QUALITY_EDGE_P95_FACTOR;
+              const edgeP95 = m.edgeP95Mm ?? 0;
+              const isEdgeOnly =
+                Number.isFinite(m.p95Mm) && m.p95Mm <= m.thresholdMm && edgeP95 > edgeLimitMm;
+              const isLostOnly =
+                m.lostComponents > 0 &&
+                Number.isFinite(m.p95Mm) &&
+                m.p95Mm <= m.thresholdMm &&
+                edgeP95 <= edgeLimitMm;
+              const devText = !Number.isFinite(m.p95Mm)
+                ? t(L, 'mất toàn bộ lưới', 'empty mesh')
+                : isEdgeOnly
+                  ? `${t(L, 'viền', 'edge')} p95 ${edgeP95.toFixed(1)} mm > ${edgeLimitMm.toFixed(1)} mm`
+                  : isLostOnly
+                    ? t(L, `mất ${m.lostComponents} phần rời`, `${m.lostComponents} detached part(s) lost`)
+                    : `p95 ${m.p95Mm.toFixed(1)} mm > ${m.thresholdMm.toFixed(1)} mm`;
+              const lostText =
+                !isLostOnly && m.lostComponents > 0
+                  ? t(L, ` · mất ${m.lostComponents} phần rời`, ` · ${m.lostComponents} detached part(s) lost`)
+                  : '';
+              summaryLines.push(`${m.name} (#${m.index}): ${devText}${lostText}`);
+            }
+            if (summaryLines.length < 6) {
+              for (const p of degradedPruned.slice(0, 6 - summaryLines.length)) {
+                summaryLines.push(
+                  `${p.name} (#${p.index}): ${t(
+                    L,
+                    `bị loại bỏ (${((p.worldExtentM ?? 0) * 1000).toFixed(1)} mm, ${p.instanceCount ?? 0} bản sao)`,
+                    `pruned (${((p.worldExtentM ?? 0) * 1000).toFixed(1)} mm, ${p.instanceCount ?? 0} instances)`
+                  )}`
+                );
+              }
+            }
+            const moreCount = q ? Math.max(0, totalDegCount - summaryLines.length) : 0;
+            return `<div class="callout ${calloutTone}">
+            ${calloutIcon}
             <div class="callout-body">
               <strong>
-                ${esc(
-                  state.result.outputKind === 'ledstudio'
-                    ? t(L, 'Xuất .LEDSTUDIO tối ưu thành công!', 'Optimized .LEDSTUDIO exported successfully!')
-                    : state.result.webReady
-                      ? t(L, 'Xuất GLB tối ưu thành công!', 'Optimized GLB exported successfully!')
-                      : t(L, 'Đã xuất GLB nhưng vẫn vượt chuẩn mượt Web', 'GLB exported, but still above smooth Web limits')
-                )}
+                ${esc(calloutTitle)}
                 ${
-                  state.result.webReady
+                  res.webReady && !isDegraded
                     ? `<span class="web-ready-pill">${esc(t(L, 'Đạt chuẩn Web · Nhập 1 lần thành công', 'Web-ready · 1-pass clean import'))}</span>`
                     : ''
                 }
               </strong>
               <div class="result-metrics tabular">
-                <span>${esc(formatBytes(state.result.inputBytes))} → <b>${esc(formatBytes(state.result.outputBytes))}</b></span>
-                <span class="delta-badge">${state.result.byteSavingsPct >= 0 ? `-${state.result.byteSavingsPct}%` : `+${Math.abs(state.result.byteSavingsPct)}%`}</span>
-                <span>· ${state.result.beforeTris.toLocaleString()} → <b>${state.result.afterTris.toLocaleString()}</b> tris</span>
-                <span class="delta-badge">${state.result.triSavingsPct >= 0 ? `-${state.result.triSavingsPct}%` : `+${Math.abs(state.result.triSavingsPct)}%`}</span>
-                <span>· ${state.result.beforeMeshCount.toLocaleString()} → <b>${state.result.meshCount.toLocaleString()}</b> mesh</span>
+                <span>${esc(formatBytes(res.inputBytes))} → <b>${esc(formatBytes(res.outputBytes))}</b></span>
+                <span class="delta-badge">${res.byteSavingsPct >= 0 ? `-${res.byteSavingsPct}%` : `+${Math.abs(res.byteSavingsPct)}%`}</span>
                 ${
-                  state.result.charactersOptimized > 0
-                    ? `<span>· ${state.result.charactersOptimized} ${esc(t(L, 'nhân vật:', 'character(s):'))} ${esc(formatBytes(state.result.characterBytesBefore))} → <b>${esc(formatBytes(state.result.characterBytesAfter))}</b></span>`
+                  res.preservedInstances
+                    ? `<span>· <b>${(res.uniqueTris ?? res.afterTris).toLocaleString()}</b> ${esc(t(L, 'tam giác riêng biệt', 'unique tris'))} (${res.afterTris.toLocaleString()} ${esc(t(L, 'dựng hình', 'rendered'))})</span>
+                       <span class="delta-badge">${res.triSavingsPct >= 0 ? `-${res.triSavingsPct}%` : `+${Math.abs(res.triSavingsPct)}%`}</span>
+                       <span>· <b>${(res.drawCalls ?? res.meshCount).toLocaleString()}</b> ${esc(t(L, 'draw call', 'draw calls'))}</span>`
+                    : `<span>· ${res.beforeTris.toLocaleString()} → <b>${res.afterTris.toLocaleString()}</b> tris</span>
+                       <span class="delta-badge">${res.triSavingsPct >= 0 ? `-${res.triSavingsPct}%` : `+${Math.abs(res.triSavingsPct)}%`}</span>
+                       <span>· ${res.beforeMeshCount.toLocaleString()} → <b>${res.meshCount.toLocaleString()}</b> mesh</span>`
+                }
+                ${
+                  res.charactersOptimized > 0
+                    ? `<span>· ${res.charactersOptimized} ${esc(t(L, 'nhân vật:', 'character(s):'))} ${esc(formatBytes(res.characterBytesBefore))} → <b>${esc(formatBytes(res.characterBytesAfter))}</b></span>`
                     : ''
                 }
                 ${
-                  state.result.videosOptimized > 0
-                    ? `<span>· ${state.result.videosOptimized} ${esc(t(L, 'video:', 'video(s):'))} ${esc(formatBytes(state.result.videoBytesBefore))} → <b>${esc(formatBytes(state.result.videoBytesAfter))}</b>${state.result.cropsRescaled > 0 ? ` (${state.result.cropsRescaled} crop)` : ''}</span>`
+                  res.videosOptimized > 0
+                    ? `<span>· ${res.videosOptimized} ${esc(t(L, 'video:', 'video(s):'))} ${esc(formatBytes(res.videoBytesBefore))} → <b>${esc(formatBytes(res.videoBytesAfter))}</b>${res.cropsRescaled > 0 ? ` (${res.cropsRescaled} crop)` : ''}</span>`
                     : ''
                 }
                 ${
-                  state.result.passesRun > 1
-                    ? `<span>· ${state.result.passesRun} ${esc(t(L, 'vòng hội tụ', 'fit passes'))}</span>`
+                  res.passesRun > 1
+                    ? `<span>· ${res.passesRun} ${esc(t(L, 'vòng hội tụ', 'fit passes'))}</span>`
                     : ''
                 }
                 ${
-                  state.result.outputKind !== 'ledstudio'
-                    ? `<span>· ${esc(state.result.usedMeshopt ? t(L, 'Meshopt Web', 'Meshopt Web') : t(L, 'glTF 2.0 chuẩn (Blender + Web)', 'Pure glTF 2.0 (Blender + Web)'))}</span>`
+                  res.outputKind !== 'ledstudio'
+                    ? `<span>· ${esc(res.usedMeshopt ? t(L, 'Meshopt Web', 'Meshopt Web') : t(L, 'glTF 2.0 chuẩn (Blender + Web)', 'Pure glTF 2.0 (Blender + Web)'))}</span>`
                     : ''
                 }
                 ${
-                  state.result.preservedInstances && (state.result.instancedGroups ?? 0) > 0
-                    ? `<span>· ${esc(t(L, `GPU Instancing: ${state.result.instancedGroups} nhóm (${(state.result.totalInstances ?? 0).toLocaleString()} bản sao · ${state.result.drawCalls ?? state.result.meshCount} draw calls)`, `GPU Instancing: ${state.result.instancedGroups} groups (${(state.result.totalInstances ?? 0).toLocaleString()} inst · ${state.result.drawCalls ?? state.result.meshCount} draw calls)`))}</span>`
+                  res.preservedInstances && (res.instancedGroups ?? 0) > 0
+                    ? `<span>· ${esc(t(L, `GPU Instancing: ${res.instancedGroups} nhóm (${(res.totalInstances ?? 0).toLocaleString()} bản sao)`, `GPU Instancing: ${res.instancedGroups} groups (${(res.totalInstances ?? 0).toLocaleString()} inst)`))}</span>`
                     : ''
                 }
-                <span>· ${state.result.elapsedMs.toLocaleString()} ms</span>
+                ${
+                  q && q.status === 'ok'
+                    ? `<span>· ${esc(t(L, `Sai lệch lớn nhất: p95 ${q.maxP95Mm.toFixed(1)} mm (tối đa ${q.maxErrorMm.toFixed(1)} mm)`, `Max deviation: p95 ${q.maxP95Mm.toFixed(1)} mm (max ${q.maxErrorMm.toFixed(1)} mm)`))}</span>`
+                    : ''
+                }
+                <span>· ${res.elapsedMs.toLocaleString()} ms</span>
               </div>
-              <div class="result-path">${esc(t(L, 'Đầu ra:', 'Output:'))} <code>${esc(state.result.outputPath)}</code></div>
+              <div class="result-path">${esc(t(L, 'Đầu ra:', 'Output:'))} <code>${esc(res.outputPath)}</code></div>
               <div class="result-actions">
-                <button type="button" class="btn small" data-reveal-path="${esc(state.result.outputPath)}">${ICONS.folderOpen}<span>${esc(t(L, 'Mở thư mục', 'Reveal in Folder'))}</span></button>
-                <button type="button" class="btn small" data-copy-path="${esc(state.result.outputPath)}">${ICONS.copy}<span>${esc(state.copiedPath === state.result.outputPath ? t(L, 'Đã chép!', 'Copied!') : t(L, 'Chép đường dẫn', 'Copy Path'))}</span></button>
+                <button type="button" class="btn small" data-reveal-path="${esc(res.outputPath)}">${ICONS.folderOpen}<span>${esc(t(L, 'Mở thư mục', 'Reveal in Folder'))}</span></button>
+                <button type="button" class="btn small" data-copy-path="${esc(res.outputPath)}">${ICONS.copy}<span>${esc(state.copiedPath === res.outputPath ? t(L, 'Đã chép!', 'Copied!') : t(L, 'Chép đường dẫn', 'Copy Path'))}</span></button>
               </div>
               ${
-                !state.result.webReady && state.result.webBlockingReasons.length
+                isDegraded && q
+                  ? `<div class="post-err-box">
+                      <strong>${esc(
+                        q.degradedMeshCount > 0
+                          ? t(
+                              L,
+                              `Phát hiện mất chi tiết ở ${q.degradedMeshCount}/${degradedTotal} vật gốc${postMergeDeg > 0 ? ` (+ ${postMergeDeg} mảng sau gộp)` : ''} (không gắn nhãn đạt chuẩn Web):`,
+                              `Geometric detail loss detected on ${q.degradedMeshCount} of ${degradedTotal} original mesh(es)${postMergeDeg > 0 ? ` (+ ${postMergeDeg} post-merge chunk(s))` : ''} (not marked Web-ready):`
+                            )
+                          : t(
+                              L,
+                              `Phát hiện mất chi tiết ở ${postMergeDeg} mảng sau gộp (không gắn nhãn đạt chuẩn Web):`,
+                              `Geometric detail loss detected on ${postMergeDeg} post-merge chunk(s) (not marked Web-ready):`
+                            )
+                      )}</strong>
+                      ${
+                        uncheckedComps > 0
+                          ? `<div class="quality-note">${esc(
+                              t(
+                                L,
+                                `Lưu ý: ${uncheckedComps} phần rời vượt trần lấy mẫu nên chưa được kiểm tra chi tiết.`,
+                                `Note: ${uncheckedComps} detached component(s) exceeded the sampling cap and were not checked.`
+                              )
+                            )}</div>`
+                          : ''
+                      }
+                      ${
+                        showInstAdvice
+                          ? `<div class="quality-first-advice">${esc(
+                              t(
+                                L,
+                                'Khuyến nghị ưu tiên: Bật "Giữ GPU instances" để giữ chi tiết vật thể chính mà vẫn đạt ngân sách Web.',
+                                'Top recommendation: Enable "Preserve GPU instances" to keep hero geometry intact within the Web budget.'
+                              )
+                            )}</div>`
+                          : ''
+                      }
+                      <ul class="quality-mesh-list tabular">
+                        ${summaryLines.map((line) => `<li>${esc(line)}</li>`).join('')}
+                        ${
+                          moreCount > 0
+                            ? `<li>${esc(t(L, `…và ${moreCount} vật khác vượt ngưỡng`, `…and ${moreCount} more degraded mesh(es)`))}</li>`
+                            : ''
+                        }
+                      </ul>
+                      <div class="quality-actions">
+                        <button id="keepShapeRetryBtn" type="button" class="btn small primary" ${state.busy ? 'disabled' : ''}>${esc(t(L, 'Giữ hình (file nặng hơn)', 'Keep Shape (Larger File)'))}</button>
+                        <button id="toggleDropPickerBtn" type="button" class="btn small" ${state.busy || res.isLedstudio || droppableMeshes.length === 0 ? 'disabled' : ''}>${esc(t(L, 'Bỏ bớt vật…', 'Drop Meshes…'))}</button>
+                      </div>
+                      ${
+                        res.isLedstudio
+                          ? `<div class="quality-note">${esc(t(L, 'Dự án .ledstudio không hỗ trợ bỏ bớt vật để tránh lệch chỉ số mesh của màn hình LED.', 'Dropping meshes is disabled for .ledstudio projects to preserve LED screen mesh indices.'))}</div>`
+                          : ''
+                      }
+                      ${
+                        state.dropPickerOpen && !res.isLedstudio
+                          ? `<div class="drop-picker-panel">
+                              <div class="drop-picker-head">${esc(t(L, 'Chọn các vật muốn bỏ hẳn rồi chạy lại:', 'Select degraded meshes to drop permanently and re-run:'))}</div>
+                              <div class="drop-picker-list">
+                                ${droppableMeshes
+                                  .map(
+                                    (dm) => `<label class="drop-picker-row">
+                                      <input type="checkbox" data-drop-idx="${dm.index}" ${state.selectedDropMeshes.has(dm.index) ? 'checked' : ''} />
+                                      <span>${esc(dm.name)} <code>#${dm.index}</code></span>
+                                      <span class="drop-picker-meta tabular">${esc(dm.label)} · ${dm.origTris.toLocaleString()} tris</span>
+                                    </label>`
+                                  )
+                                  .join('')}
+                              </div>
+                              <button id="applyDropMeshesBtn" type="button" class="btn small primary" ${state.busy || state.selectedDropMeshes.size === 0 ? 'disabled' : ''}>${esc(
+                                t(
+                                  L,
+                                  `Chạy lại & bỏ ${state.selectedDropMeshes.size} vật đã chọn`,
+                                  `Re-run & Drop ${state.selectedDropMeshes.size} Selected`
+                                )
+                              )}</button>
+                            </div>`
+                          : ''
+                      }
+                    </div>`
+                  : ''
+              }
+              ${
+                res.webBlockingReasons.length
                   ? `<div class="post-warn-box">
                       <strong>${esc(t(L, 'Chưa đạt ngưỡng chuẩn mượt Web (<= 250k tris · <= 250 mesh · <= 30 MB):', 'Above smooth Web target (<= 250k tris · <= 250 meshes · <= 30 MB):'))}</strong>
-                      ${state.result.webBlockingReasons.map(esc).join(' · ')}
-                      <div style="margin-top:3px;">${esc(t(L, 'File đã được đóng dấu tối ưu để Web ưu tiên nạp trong vùng an toàn. Để mượt tối đa, hãy bật "Đảm bảo chuẩn Web 1 lần" + "Gộp mesh tĩnh" hoặc mở khóa bớt mesh.', 'File is stamped so Web allows import within safe WebGL2 limits. For best FPS, enable "Auto-Fit Web Budget (1-Pass)" + "Merge static meshes" or unlock extra meshes.'))}</div>
+                      ${res.webBlockingReasons.map(esc).join(' · ')}
+                      <div style="margin-top:3px;">${esc(buildPostExportAdvice(L, res, a))}</div>
                     </div>`
-                  : state.result.postHeavy && state.result.postReasons.length
+                  : res.postHeavy && res.postReasons.length
                     ? `<div class="post-warn-box">
                         <strong>${esc(t(L, 'Lưu ý mật độ hiển thị trên Web:', 'Web rendering density note:'))}</strong>
-                        ${state.result.postReasons.map(esc).join(' · ')}
+                        ${res.postReasons.map(esc).join(' · ')}
+                        <div style="margin-top:3px;">${esc(buildPostExportAdvice(L, res, a))}</div>
                       </div>`
                     : ''
               }
+              ${(() => {
+                const allAdj = res.configAdjustments ?? [];
+                const warnAdj = allAdj.filter(isWarningConfigAdjustment);
+                const infoAdj = allAdj.filter((item) => !isWarningConfigAdjustment(item));
+                return `${
+                  warnAdj.length > 0
+                    ? `<div class="post-warn-box">
+                        <strong>${esc(t(L, 'Lưu ý tương thích .ledstudio:', '.ledstudio compatibility notice:'))}</strong>
+                        ${warnAdj.map((item) => esc(formatConfigAdjustment(L, item))).join(' · ')}
+                      </div>`
+                    : ''
+                }${
+                  infoAdj.length > 0
+                    ? `<div class="post-info-box">
+                        <strong>${esc(t(L, 'Đã tự điều chỉnh theo ngân sách Web:', 'Auto-tuned for Web budget:'))}</strong>
+                        ${infoAdj.map((item) => esc(formatConfigAdjustment(L, item))).join(' · ')}
+                      </div>`
+                    : ''
+                }`;
+              })()}
               ${
-                state.result.warnings.length
-                  ? `<div style="margin-top:6px;color:var(--warn-text);">${state.result.warnings.map(esc).join('<br>')}</div>`
+                res.warnings.length
+                  ? `<div style="margin-top:6px;color:var(--warn-text);">${res.warnings.map((w) => esc(formatReportWarning(L, w))).join('<br>')}</div>`
                   : ''
               }
             </div>
-          </div>`
+          </div>`;
+          })()
         : ''
     }
 
@@ -3033,13 +3555,22 @@ function render() {
               const densityTone: TileTone = a.meshesPerM2 > 1.5 ? 'warn' : 'info';
               const texTone: TileTone = a.maxTexDim >= 4096 ? 'warn' : a.textureCount > 0 ? 'ok' : 'slate';
               const diagItems: string[] = [];
+              if (a.totalTris > a.uniqueTris) {
+                diagItems.push(
+                  t(
+                    L,
+                    `File gốc có vật thể lặp lại: ${a.uniqueTris.toLocaleString()} tam giác riêng biệt (${a.totalTris.toLocaleString()} tam giác khi tính toàn bộ bản sao).`,
+                    `Source file has repeated instances: ${a.uniqueTris.toLocaleString()} unique triangles (${a.totalTris.toLocaleString()} triangles including all copies).`
+                  )
+                );
+              }
               if (a.heavy && a.reasons.length) diagItems.push(...a.reasons);
               if (a.exceedsWebTriCap) {
                 diagItems.push(
                   t(
                     L,
-                    'Vượt trần 1.500.000 tam giác của Web Importer — nên dùng preset Chuẩn Web 1 lần hoặc giảm xuống 30%–50%.',
-                    'Exceeds 1,500,000-triangle Web Importer cap — use Web 1-Pass preset or 30%–50% ratio.'
+                    'Vượt trần 1.500.000 tam giác của Web Importer — chỉ cần dùng preset Chuẩn Web 1 lần để tự đưa vào ngân sách Web.',
+                    'Exceeds 1,500,000-triangle Web Importer cap — the default Web 1-Pass preset alone fits it within Web budget.'
                   )
                 );
               }
@@ -3064,7 +3595,11 @@ function render() {
                   tone: 'ok',
                   icon: ICONS.sparkles,
                   title: t(L, 'Chuẩn Web 1 lần', 'Web 1-Pass'),
-                  desc: t(L, 'Tự hội tụ <= 250k tris, khóa nguyên mặt LED', 'Auto-fits <= 250k tris, locks LED faces'),
+                  desc: t(
+                    L,
+                    'Dùng 100% ngân sách Web (<= 250k riêng / 2,5M dựng), khóa mặt LED',
+                    'Uses 100% of Web budget (<= 250k unique / 2.5M rendered), locks LED faces'
+                  ),
                   tag: t(L, 'Khuyên dùng', 'Recommended'),
                 },
                 {
@@ -3072,7 +3607,11 @@ function render() {
                   tone: 'info',
                   icon: ICONS.cube,
                   title: t(L, 'Giữ chi tiết cao', 'High Detail'),
-                  desc: t(L, 'Giữ 80% lưới & tương thích Blender + Web', 'Keeps 80% geometry, Blender + Web safe'),
+                  desc: t(
+                    L,
+                    'Giữ 80% tam giác gốc (tắt giới hạn Web), tương thích Blender + Web',
+                    'Keeps 80% of source tris (no Web cap), Blender + Web compatible'
+                  ),
                   tag: '80% · glTF 2.0',
                 },
                 {
@@ -3080,66 +3619,86 @@ function render() {
                   tone: 'warn',
                   icon: ICONS.zap,
                   title: t(L, 'Siêu nhẹ tối đa', 'Ultra Light'),
-                  desc: t(L, 'Giảm mạnh 30% lưới + texture 1024px + Meshopt', '30% tris + 1024px textures + Meshopt'),
-                  tag: '30% · Meshopt',
+                  desc: t(
+                    L,
+                    'Dùng 75% ngân sách Web + texture 1024px + Meshopt (hình có thể thô hơn)',
+                    'Uses 75% of Web budget + 1024px textures + Meshopt (coarser geometry)'
+                  ),
+                  tag: '75% · Meshopt',
                 },
               ];
 
+              const sourceDiagBody =
+                diagItems.length > 0
+                  ? `<section class="diag-card ${a.exceedsWebTriCap ? 'tone-err' : 'tone-warn'}">
+                      <div class="diag-head">
+                        <span class="tile-icon ${a.exceedsWebTriCap ? 'tone-err' : 'tone-warn'}">${a.exceedsWebTriCap ? ICONS.errCircle : ICONS.warnTriangle}</span>
+                        <div>
+                          <strong>${esc(t(L, 'Chẩn đoán file gốc (chuẩn Web ALPHA LED Studio)', 'Source File Diagnosis (ALPHA LED Studio Web Readiness)'))}</strong>
+                          <ul class="diag-list">${diagItems.map((msg) => `<li>${esc(msg)}</li>`).join('')}</ul>
+                        </div>
+                      </div>
+                    </section>`
+                  : `<section class="diag-card tone-ok">
+                      <div class="diag-head">
+                        <span class="tile-icon tone-ok">${ICONS.checkCircle}</span>
+                        <div><strong>${esc(t(L, 'File gốc đạt chuẩn mượt WebGL2 — có thể xuất ngay hoặc nén nhẹ thêm.', 'Source file meets smooth WebGL2 thresholds — export directly or compress further.'))}</strong></div>
+                      </div>
+                    </section>`;
+
               return `
+      <div class="source-section-label">${esc(t(L, 'Thông số file gốc', 'Source File Metrics'))}</div>
       <section class="stats-bar tabular">
         ${renderStatTileHtml({
           icon: ICONS.triangles,
           tone: triTone,
-          label: t(L, 'Tổng tam giác', 'Total Triangles'),
+          label: t(L, 'Tam giác file gốc', 'Source Triangles'),
           value: a.totalTris.toLocaleString(),
+          sub:
+            a.totalTris > a.uniqueTris
+              ? t(L, `${a.uniqueTris.toLocaleString()} riêng biệt`, `${a.uniqueTris.toLocaleString()} unique`)
+              : undefined,
           badge: a.exceedsWebTriCap ? t(L, 'Quá trần', 'Over Cap') : a.totalTris > 250_000 ? t(L, 'Cần giảm', 'Heavy') : t(L, 'Đạt Web', 'Web OK'),
         })}
         ${renderStatTileHtml({
           icon: ICONS.grid,
           tone: meshTone,
-          label: t(L, 'Số mesh / node', 'Meshes / Nodes'),
+          label: t(L, 'Mesh riêng / bản sao', 'Unique / Total Nodes'),
           value: `${a.uniqueMeshCount} / ${a.meshCount}`,
           badge: a.meshCount > 250 ? t(L, 'Nên gộp', 'Merge') : t(L, 'Gọn', 'Compact'),
         })}
         ${renderStatTileHtml({
           icon: ICONS.activity,
           tone: 'info',
-          label: t(L, 'Mật độ bề mặt', 'Surface Density'),
+          label: t(L, 'Mật độ file gốc', 'Source Density'),
           value: a.trisPerM2 > 0 ? `${a.trisPerM2.toLocaleString()}/m²` : '—',
         })}
         ${renderStatTileHtml({
           icon: ICONS.layers,
           tone: densityTone,
-          label: t(L, 'Mesh / m²', 'Meshes / m²'),
+          label: t(L, 'Mesh / m² (gốc)', 'Meshes / m² (source)'),
           value: a.meshesPerM2 > 0 ? a.meshesPerM2.toFixed(2) : '—',
           badge: a.meshesPerM2 > 1.5 ? t(L, 'Dày', 'Dense') : undefined,
         })}
         ${renderStatTileHtml({
           icon: ICONS.image,
           tone: texTone,
-          label: t(L, 'Texture tối đa', 'Max Texture'),
+          label: t(L, 'Texture file gốc', 'Source Textures'),
           value: a.textureCount > 0 ? `${a.textureCount} (${a.maxTexDim}px)` : '0',
           badge: a.maxTexDim >= 4096 ? t(L, '4K Nặng', '4K Heavy') : a.textureCount > 0 ? t(L, 'Ổn', 'OK') : undefined,
         })}
       </section>
 
       ${
-        diagItems.length > 0
-          ? `<section class="diag-card ${a.exceedsWebTriCap ? 'tone-err' : 'tone-warn'}">
-              <div class="diag-head">
-                <span class="tile-icon ${a.exceedsWebTriCap ? 'tone-err' : 'tone-warn'}">${a.exceedsWebTriCap ? ICONS.errCircle : ICONS.warnTriangle}</span>
-                <div>
-                  <strong>${esc(t(L, 'Chẩn đoán chuẩn Web ALPHA LED Studio', 'ALPHA LED Studio Web Readiness Diagnosis'))}</strong>
-                  <ul class="diag-list">${diagItems.map((msg) => `<li>${esc(msg)}</li>`).join('')}</ul>
-                </div>
-              </div>
-            </section>`
-          : `<section class="diag-card tone-ok">
-              <div class="diag-head">
-                <span class="tile-icon tone-ok">${ICONS.checkCircle}</span>
-                <div><strong>${esc(t(L, 'Mô hình đạt chuẩn mượt WebGL2 — có thể xuất ngay hoặc nén nhẹ thêm.', 'Model meets smooth WebGL2 thresholds — export directly or compress further.'))}</strong></div>
-              </div>
-            </section>`
+        state.result
+          ? `<details class="adv-disclosure source-diag-details">
+              <summary class="adv-summary">
+                <span>${esc(t(L, 'Chẩn đoán file gốc (trước khi tối ưu)', 'Source File Diagnosis (before optimization)'))}</span>
+                <span class="adv-pill tabular">${esc(t(L, `${a.uniqueTris.toLocaleString()} riêng biệt · ${a.totalTris.toLocaleString()} tổng`, `${a.uniqueTris.toLocaleString()} unique · ${a.totalTris.toLocaleString()} total`))}</span>
+              </summary>
+              <div class="adv-body">${sourceDiagBody}</div>
+            </details>`
+          : sourceDiagBody
       }
 
       <section class="main-grid">
@@ -3192,12 +3751,27 @@ function render() {
 
           <div class="field-group" style="margin-top:12px;">
             <div class="field-label-row">
-              <label for="ratioSlider">${esc(t(L, 'Tỷ lệ tam giác giữ lại', 'Target triangle ratio'))}</label>
-              <span id="ratioValLbl" class="ratio-readout tabular">${state.ratioPct}%</span>
+              <label for="ratioSlider">${esc(
+                state.fitWebBudget
+                  ? t(L, 'Tỷ lệ ngân sách Web sử dụng', 'Web budget share')
+                  : t(L, 'Tỷ lệ tam giác giữ lại (theo file gốc)', 'Target triangle ratio (of source)')
+              )}</label>
+              <span class="ratio-meta tabular">
+                <span class="rec-badge" title="${esc(
+                  state.fitWebBudget
+                    ? t(L, 'Nhân trực tiếp vào min(ngân sách Web, tam giác gốc) cho cả riêng biệt & dựng hình. Dưới 100% nhẹ hơn nhưng hình có thể thô hơn.', 'Scales min(Web budget, source tris) for both unique & rendered counts. Below 100% is lighter but may look coarser.')
+                    : t(L, 'Khi tắt giới hạn Web, tỷ lệ này tính trực tiếp trên tổng tam giác dựng hình của file gốc.', 'With Web budget off, this scales the source rendered triangle count directly.')
+                )}">${esc(
+                  state.fitWebBudget
+                    ? t(L, '100% = đủ ngân sách Web · thấp hơn = nhẹ hơn, dễ thô hơn', '100% = full Web budget · lower = lighter, coarser')
+                    : t(L, `Tắt giới hạn Web · gợi ý gốc ${a.recommendedRatioPct}%`, `Web cap off · source hint ${a.recommendedRatioPct}%`)
+                )}</span>
+                <span id="ratioValLbl" class="ratio-readout tabular">${state.ratioPct}%</span>
+              </span>
             </div>
-            <input id="ratioSlider" class="range-input" type="range" min="10" max="95" step="5" value="${state.ratioPct}" ${state.busy ? 'disabled' : ''} />
+            <input id="ratioSlider" class="range-input" type="range" min="10" max="100" step="5" value="${state.ratioPct}" ${state.busy ? 'disabled' : ''} />
             <div class="preset-row">
-              ${[30, 50, 70, 85]
+              ${[30, 50, 75, 100]
                 .map(
                   (p) =>
                     `<button type="button" class="btn small tabular ${state.ratioPct === p ? 'active' : ''}" data-ratio-preset="${p}" ${state.busy ? 'disabled' : ''}>${p}%</button>`
@@ -3208,19 +3782,10 @@ function render() {
 
           <details id="stageAdvDetails" class="adv-disclosure" ${state.stageAdvOpen ? 'open' : ''}>
             <summary class="adv-summary">
-              <span>${esc(t(L, 'Tùy chỉnh nâng cao (QEM, Texture, Gộp mesh, Media nhúng)', 'Advanced Settings (QEM, Textures, Merge, Embedded Media)'))}</span>
-              <span class="adv-pill tabular">${esc(`QEM ${state.targetError} · Tex ${state.texMode}`)}</span>
+              <span>${esc(t(L, 'Tùy chỉnh nâng cao (Định dạng GLB, Texture, Gộp mesh, Media nhúng)', 'Advanced Settings (GLB Format, Textures, Merge, Embedded Media)'))}</span>
+              <span class="adv-pill tabular">${esc(`${state.exportCompat.toUpperCase()} · Tex ${state.texMode}`)}</span>
             </summary>
             <div class="adv-body">
-              <div class="field-group">
-                <label for="errSelect">${esc(t(L, 'Ngưỡng sai số hình học (QEM)', 'Geometric error tolerance (QEM)'))}</label>
-                <select id="errSelect" class="field-select" ${state.busy ? 'disabled' : ''}>
-                  <option value="0.01" ${state.targetError === 0.01 ? 'selected' : ''}>${esc(t(L, 'Chặt (0.01) · Giữ chi tiết sắc nét', 'Tight (0.01) · Preserve fine edges'))}</option>
-                  <option value="0.02" ${state.targetError === 0.02 ? 'selected' : ''}>${esc(t(L, 'Cân bằng (0.02) · Khuyến nghị', 'Balanced (0.02) · Recommended'))}</option>
-                  <option value="0.05" ${state.targetError === 0.05 ? 'selected' : ''}>${esc(t(L, 'Mạnh (0.05) · Giảm dung lượng tối đa', 'Aggressive (0.05) · Max reduction'))}</option>
-                </select>
-              </div>
-
               <div class="field-group">
                 <label for="compatSelect">${esc(t(L, 'Tương thích đầu ra GLB', 'GLB Export Compatibility'))}</label>
                 <select id="compatSelect" class="field-select" ${state.busy ? 'disabled' : ''}>
@@ -3329,9 +3894,9 @@ function render() {
           <div class="actions-row">
             ${
               a.isLedstudio
-                ? `<button id="optimizeBtn" type="button" class="btn primary" ${state.busy || state.updating ? 'disabled' : ''}>${ICONS.exportGlb}<span>${esc(t(L, 'Tối ưu & Xuất .LEDSTUDIO...', 'Optimize & Export .LEDSTUDIO...'))}</span></button>
-                   <button id="optimizeGlbBtn" type="button" class="btn" ${state.busy || state.updating ? 'disabled' : ''}>${esc(t(L, 'Chỉ xuất .GLB...', 'Export .GLB Only...'))}</button>`
-                : `<button id="optimizeBtn" type="button" class="btn primary" ${state.busy || state.updating ? 'disabled' : ''}>${ICONS.exportGlb}<span>${esc(t(L, 'Tối ưu & Xuất .GLB...', 'Optimize & Export .GLB...'))}</span></button>`
+                ? `<button id="optimizeBtn" type="button" class="btn primary" ${state.busy || state.updating || !state.webProfile ? 'disabled' : ''} ${!state.webProfile ? `title="${esc(t(L, 'Chưa nạp được cấu hình mặc định từ lõi Rust (get_web_profile)', 'Core Web profile failed to load (get_web_profile)'))}"` : ''}>${ICONS.exportGlb}<span>${esc(t(L, 'Tối ưu & Xuất .LEDSTUDIO...', 'Optimize & Export .LEDSTUDIO...'))}</span></button>
+                   <button id="optimizeGlbBtn" type="button" class="btn" ${state.busy || state.updating || !state.webProfile ? 'disabled' : ''} ${!state.webProfile ? `title="${esc(t(L, 'Chưa nạp được cấu hình mặc định từ lõi Rust (get_web_profile)', 'Core Web profile failed to load (get_web_profile)'))}"` : ''}>${esc(t(L, 'Chỉ xuất .GLB...', 'Export .GLB Only...'))}</button>`
+                : `<button id="optimizeBtn" type="button" class="btn primary" ${state.busy || state.updating || !state.webProfile ? 'disabled' : ''} ${!state.webProfile ? `title="${esc(t(L, 'Chưa nạp được cấu hình mặc định từ lõi Rust (get_web_profile)', 'Core Web profile failed to load (get_web_profile)'))}"` : ''}>${ICONS.exportGlb}<span>${esc(t(L, 'Tối ưu & Xuất .GLB...', 'Optimize & Export .GLB...'))}</span></button>`
             }
           </div>
         </div>
@@ -3498,7 +4063,8 @@ function wireEvents() {
   const slider = document.getElementById('ratioSlider') as HTMLInputElement | null;
   const lbl = document.getElementById('ratioValLbl');
   slider?.addEventListener('input', () => {
-    state.ratioPct = Number(slider.value) || 50;
+    const nextVal = Number(slider.value);
+    if (Number.isFinite(nextVal) && nextVal > 0) state.ratioPct = nextVal;
     state.stagePreset = 'custom';
     if (lbl) lbl.textContent = `${state.ratioPct}%`;
     document.querySelectorAll<HTMLButtonElement>('[data-ratio-preset]').forEach((btn) => {
@@ -3512,29 +4078,29 @@ function wireEvents() {
   });
   document.querySelectorAll<HTMLButtonElement>('[data-ratio-preset]').forEach((btn) => {
     btn.addEventListener('click', () => {
-      state.ratioPct = Number(btn.dataset.ratioPreset) || 50;
+      const nextVal = Number(btn.dataset.ratioPreset);
+      if (Number.isFinite(nextVal) && nextVal > 0) state.ratioPct = nextVal;
       state.stagePreset = 'custom';
       render();
     });
   });
 
-  const errSelect = document.getElementById('errSelect') as HTMLSelectElement | null;
-  errSelect?.addEventListener('change', () => {
-    state.targetError = Number(errSelect.value) || 0.02;
-    state.stagePreset = 'custom';
-    render();
-  });
-
   const compatSelect = document.getElementById('compatSelect') as HTMLSelectElement | null;
   compatSelect?.addEventListener('change', () => {
-    state.exportCompat = (compatSelect.value as typeof state.exportCompat) || 'auto';
+    const nextCompat = compatSelect.value as typeof state.exportCompat;
+    if (nextCompat === 'auto' || nextCompat === 'universal' || nextCompat === 'meshopt') {
+      state.exportCompat = nextCompat;
+    }
     state.stagePreset = 'custom';
     render();
   });
 
   const texSelect = document.getElementById('texSelect') as HTMLSelectElement | null;
   texSelect?.addEventListener('change', () => {
-    state.texMode = (texSelect.value as typeof state.texMode) || '2048';
+    const nextTex = texSelect.value as typeof state.texMode;
+    if (nextTex === '2048' || nextTex === '1024' || nextTex === 'keep' || nextTex === 'strip') {
+      state.texMode = nextTex;
+    }
     state.stagePreset = 'custom';
     render();
   });
@@ -3651,6 +4217,33 @@ function wireEvents() {
   });
   document.getElementById('recompressLighterBtn')?.addEventListener('click', () => {
     stepDownVideoLighter();
+  });
+  document.getElementById('keepShapeRetryBtn')?.addEventListener('click', () => {
+    void runOptimize(state.lastOutputMode, {
+      shapeFirst: true,
+      reuseOutputPath: state.lastOutputPath ?? undefined,
+    });
+  });
+  document.getElementById('toggleDropPickerBtn')?.addEventListener('click', () => {
+    state.dropPickerOpen = !state.dropPickerOpen;
+    render();
+  });
+  document.querySelectorAll<HTMLInputElement>('[data-drop-idx]').forEach((cb) => {
+    cb.addEventListener('change', () => {
+      const idx = Number(cb.dataset.dropIdx);
+      if (!Number.isInteger(idx)) return;
+      if (cb.checked) state.selectedDropMeshes.add(idx);
+      else state.selectedDropMeshes.delete(idx);
+      render();
+    });
+  });
+  document.getElementById('applyDropMeshesBtn')?.addEventListener('click', () => {
+    const selected = Array.from(state.selectedDropMeshes).sort((x, y) => x - y);
+    if (selected.length === 0) return;
+    void runOptimize(state.lastOutputMode, {
+      dropMeshes: selected,
+      reuseOutputPath: state.lastOutputPath ?? undefined,
+    });
   });
   document.getElementById('applyLighterSuggestionBtn')?.addEventListener('click', () => {
     stepDownVideoLighter();
@@ -3895,6 +4488,22 @@ async function boot() {
       cpuThreads: 4,
       initialFile: null,
     };
+  }
+  try {
+    const wp = await invoke<WebProfileInfo>('get_web_profile');
+    state.webProfile = wp.profile;
+    state.webProfileVersion = wp.version;
+    state.webProfileError = '';
+    applyStagePreset('web1pass');
+  } catch (err) {
+    state.webProfile = null;
+    state.webProfileVersion = null;
+    state.webProfileError = String(err);
+    state.errorMsg = t(
+      state.lang,
+      `Không nạp được cấu hình mặc định từ lõi Rust (get_web_profile): ${state.webProfileError}. Đã tạm khóa xuất 3D để tránh sai lệch tỷ lệ.`,
+      `Failed to load default Web profile from Rust core (get_web_profile): ${state.webProfileError}. 3D export is disabled to avoid corrupting ratios.`
+    );
   }
   render();
 

@@ -1,7 +1,7 @@
 use crate::analyze::{
     analyze_scene, classify_mesh_lock_for_nodes, collect_mesh_node_metadata,
     collect_mesh_world_scales, estimate_encoded_texture_vram_bytes, estimate_texture_vram_bytes,
-    evaluate_web_hard_block, evaluate_web_hard_block_instanced,
+    evaluate_post_weight_instanced, evaluate_web_hard_block, evaluate_web_hard_block_instanced,
 };
 use crate::glb_writer::{encode_scene_glb_with_options, write_glb_atomic};
 use crate::ingest::load_stage_scene;
@@ -11,11 +11,14 @@ use crate::meshopt_facade::{
     simplify_sloppy_with_guard_ext, simplify_with_options_ext, CompactOptimizedMesh,
     SIMPLIFY_ERROR_ABSOLUTE, SIMPLIFY_LOCK_BORDER, SIMPLIFY_PERMISSIVE, SIMPLIFY_PRUNE,
 };
+use crate::quality::{build_quality_report, measure_meshes_parallel, MeasureSpec};
 use crate::texture::process_textures_with_format;
 use crate::types::{
     AlphaOptimizerStamp, AnalysisReport, CancelToken, ExportCompatMode, JobConfig,
-    MeshOptResultItem, OptError, OptimizationReport, ProgressEvent, StageMaterial, StageMesh,
-    StageScene, WEB_IMPORT_MAX_TRIS, WEB_STAGE_MAX_BYTES, WEB_STAGE_MAX_MESHES,
+    MeshOptResultItem, MeshProfile, MeshQualityItem, OptError, OptimizationReport, ProgressEvent,
+    PrunedMeshInfo, QualityReport, QualityStatus, SimplifyEngine, StageMaterial, StageMesh,
+    StageScene, QUALITY_PRUNED_LIMIT_MM, WEB_IMPORT_MAX_TRIS, WEB_PROFILE_VERSION,
+    WEB_STAGE_MAX_BYTES, WEB_STAGE_MAX_MESHES,
     WEB_STAGE_MAX_RENDERED_TRIS, WEB_STAGE_MAX_TEX_VRAM_BYTES, WEB_STAGE_MAX_TRIS,
     WEB_STAGE_SMOOTH_RENDERED_TRIS, WEB_STAGE_STAMPED_SAFE_TRIS, WEB_STAGE_STAMPED_TARGET_TRIS,
     WEB_STAGE_TARGET_RENDERED_TRIS, WEB_STAGE_TARGET_TRIS,
@@ -109,8 +112,12 @@ pub(crate) struct OptimizedSceneOutput {
     pub instanced_groups: usize,
     pub total_instances: usize,
     pub instance_vram_bytes: u64,
+    pub effective_config: MeshProfile,
+    pub config_adjustments: Vec<String>,
     pub warnings: Vec<String>,
     pub mesh_results: Vec<MeshOptResultItem>,
+    pub quality: QualityReport,
+    pub simplify_engine: SimplifyEngine,
 }
 
 fn should_adopt_texture_retry(
@@ -129,8 +136,13 @@ fn should_adopt_texture_retry(
 }
 
 fn infer_meters_per_unit(report: &AnalysisReport) -> f32 {
+    let ext = if report.bulk_max_extent_m > 0.0 {
+        report.bulk_max_extent_m
+    } else {
+        report.max_extent_m
+    };
     if report.scale_anomaly.as_deref() == Some("too_large") {
-        if report.max_extent_m > 5_000.0 {
+        if ext > 5_000.0 {
             0.001
         } else {
             0.01
@@ -320,6 +332,7 @@ fn try_simplify_with_half_retry(
         &welded.uvs,
         &welded.uvs_1,
         &welded.tangents,
+        &welded.colors,
         &welded.indices,
         None,
         clamped_target * 3,
@@ -347,6 +360,7 @@ fn try_simplify_with_half_retry(
             &welded.uvs,
             &welded.uvs_1,
             &welded.tangents,
+            &welded.colors,
             &welded.indices,
             None,
             mid_tris * 3,
@@ -482,6 +496,7 @@ fn run_local_qem_convergence_pass(
                             uvs: sim.uvs,
                             uvs_1: sim.uvs_1,
                             tangents: sim.tangents,
+                            colors: sim.colors,
                             indices: sim.indices,
                             material_index: mesh.material_index,
                             has_skin_or_morph: mesh.has_skin_or_morph,
@@ -628,6 +643,7 @@ fn run_local_qem_convergence_pass(
                 uvs: sim.uvs,
                 uvs_1: sim.uvs_1,
                 tangents: sim.tangents,
+                colors: sim.colors,
                 indices: sim.indices,
                 material_index: mesh.material_index,
                 has_skin_or_morph: mesh.has_skin_or_morph,
@@ -764,6 +780,7 @@ fn run_bounded_local_sloppy_pass(
             &welded.uvs,
             &welded.uvs_1,
             &welded.tangents,
+            &welded.colors,
             &welded.indices,
             target_tris * 3,
             safe_err,
@@ -783,6 +800,7 @@ fn run_bounded_local_sloppy_pass(
                     &welded.uvs,
                     &welded.uvs_1,
                     &welded.tangents,
+                    &welded.colors,
                     &welded.indices,
                     mid_tris * 3,
                     safe_err,
@@ -808,6 +826,7 @@ fn run_bounded_local_sloppy_pass(
                 uvs: sim.uvs,
                 uvs_1: sim.uvs_1,
                 tangents: sim.tangents,
+                colors: sim.colors,
                 indices: sim.indices,
                 material_index: mesh.material_index,
                 has_skin_or_morph: mesh.has_skin_or_morph,
@@ -916,6 +935,7 @@ fn run_post_merge_absolute_qem_pass(
                 uvs: sim.uvs,
                 uvs_1: sim.uvs_1,
                 tangents: sim.tangents,
+                colors: sim.colors,
                 indices: sim.indices,
                 material_index: mesh.material_index,
                 has_skin_or_morph: mesh.has_skin_or_morph,
@@ -933,6 +953,32 @@ fn run_post_merge_absolute_qem_pass(
     Ok(changed)
 }
 
+fn compute_pre_merge_max_p95_by_material(
+    meshes: &[StageMesh],
+    orig_index_map: &[usize],
+    measured_pre_merge: &[MeshQualityItem],
+) -> HashMap<Option<usize>, f32> {
+    let by_orig_idx: HashMap<usize, &MeshQualityItem> =
+        measured_pre_merge.iter().map(|it| (it.index, it)).collect();
+    let mut map: HashMap<Option<usize>, f32> = HashMap::new();
+    for (local_idx, m) in meshes.iter().enumerate() {
+        let Some(&orig_idx) = orig_index_map.get(local_idx) else {
+            continue;
+        };
+        let Some(item) = by_orig_idx.get(&orig_idx) else {
+            continue;
+        };
+        let eff_p95 = item
+            .p95_mm
+            .max(item.edge_p95_mm / crate::types::QUALITY_EDGE_P95_FACTOR);
+        if !item.restored_original && eff_p95.is_finite() {
+            let entry = map.entry(m.material_index).or_insert(0.0);
+            *entry = (*entry).max(eff_p95.max(0.0));
+        }
+    }
+    map
+}
+
 pub(crate) fn optimize_loaded_scene<F>(
     mut scene: StageScene,
     display_name: &str,
@@ -948,11 +994,69 @@ where
     init_meshopt_once();
     cancel.check()?;
 
-    let pre_analysis = analyze_scene(&scene, display_name, input_bytes_for_analysis);
-    let meters_per_unit = infer_meters_per_unit(&pre_analysis);
+    let pre_analysis_raw = analyze_scene(&scene, display_name, input_bytes_for_analysis);
+    let orig_before_tris = pre_analysis_raw.total_tris;
+    let orig_before_mesh_count = pre_analysis_raw.mesh_count;
+    let meters_per_unit = infer_meters_per_unit(&pre_analysis_raw);
+
+    let pre_drop_mesh_count = scene.meshes.len();
+    let mut pruned_infos: Vec<PrunedMeshInfo> = Vec::new();
+    let mut orig_index_map: Vec<usize> = (0..scene.meshes.len()).collect();
+    let mut remapped_cfg_locks: HashSet<usize> = config.locked_meshes.clone();
+    let mut remapped_extra_locks: HashSet<usize> = extra_auto_locks.clone();
+    let pre_analysis = if !config.drop_meshes.is_empty() {
+        let drop_flags: Vec<bool> = (0..scene.meshes.len())
+            .map(|i| config.drop_meshes.contains(&i))
+            .collect();
+        let kept_count = drop_flags.iter().filter(|&&d| !d).count();
+        if kept_count == 0 {
+            return Err(OptError::InvalidGeometry(
+                "Cannot drop all meshes from the scene.".to_string(),
+            ));
+        }
+        if drop_flags.iter().any(|&d| d) {
+            let pre_drop_scales = collect_mesh_world_scales(&scene);
+            let (_, _, pre_drop_inst_counts) = collect_mesh_node_metadata(&scene);
+            let mut next_orig_map = Vec::with_capacity(kept_count);
+            let mut next_extra = HashSet::new();
+            for (old_idx, &dropped) in drop_flags.iter().enumerate() {
+                if dropped {
+                    let ext_m = mesh_world_extent_m(
+                        &scene.meshes[old_idx],
+                        pre_drop_scales.get(old_idx).copied().unwrap_or(1.0),
+                        meters_per_unit,
+                    );
+                    pruned_infos.push(PrunedMeshInfo {
+                        index: old_idx,
+                        name: scene.meshes[old_idx].name.clone(),
+                        orig_tris: scene.meshes[old_idx].tri_count(),
+                        reason: "dropped_by_user".to_string(),
+                        world_extent_m: ext_m,
+                        instance_count: pre_drop_inst_counts.get(old_idx).copied().unwrap_or(0),
+                        degraded: false,
+                    });
+                } else {
+                    let new_idx = next_orig_map.len();
+                    next_orig_map.push(old_idx);
+                    if remapped_extra_locks.contains(&old_idx) {
+                        next_extra.insert(new_idx);
+                    }
+                }
+            }
+            compact_pruned_meshes(&mut scene, &mut remapped_cfg_locks, &drop_flags);
+            orig_index_map = next_orig_map;
+            remapped_extra_locks = next_extra;
+            analyze_scene(&scene, display_name, input_bytes_for_analysis)
+        } else {
+            pre_analysis_raw
+        }
+    } else {
+        pre_analysis_raw
+    };
 
     let (animated_mesh_flags, mesh_node_names, mut pre_inst_counts) =
         collect_mesh_node_metadata(&scene);
+    let orig_inst_counts = pre_inst_counts.clone();
     let mesh_world_scales = collect_mesh_world_scales(&scene);
     let pre_world_extents_m: Vec<f32> = scene
         .meshes
@@ -1029,16 +1133,139 @@ where
         })
         .collect();
 
-    let mut locked_set: HashSet<usize> = config.locked_meshes.clone();
+    let mut locked_set: HashSet<usize> = remapped_cfg_locks;
     for (idx, m) in scene.meshes.iter().enumerate() {
         let mat = m.material_index.and_then(|mi| scene.materials.get(mi));
         let (hard, auto, _) =
             classify_mesh_lock_for_nodes(m, &mesh_node_names[idx], mat, animated_mesh_flags[idx]);
-        if hard || (config.use_auto_locks && (auto || extra_auto_locks.contains(&idx))) {
+        if hard || (config.use_auto_locks && (auto || remapped_extra_locks.contains(&idx))) {
             locked_set.insert(idx);
         }
     }
 
+    let mut effective_config = config.to_profile();
+    let mut config_adjustments: Vec<String> = Vec::new();
+    let total_meshes = scene.meshes.len();
+    let mut passes_run: u32 = 1;
+    let mut effective_max_tris = WEB_STAGE_MAX_TRIS;
+    let mut effective_target_tris = WEB_STAGE_TARGET_TRIS;
+    let mut mesh_results: Vec<MeshOptResultItem>;
+    let mut pruned_meshes: Vec<bool>;
+    let mut all_quality_items: Vec<MeshQualityItem> = Vec::with_capacity(scene.meshes.len());
+    let mut measure_ms_total: u64;
+
+    if config.simplify_engine == SimplifyEngine::WorldError {
+        let eff_ratio = if config.ratio.is_finite() {
+            config.ratio.clamp(0.05, 1.0)
+        } else {
+            1.0
+        };
+        if !config.ratio.is_finite() || (eff_ratio - config.ratio).abs() > 1e-4 {
+            effective_config.ratio = eff_ratio;
+            config_adjustments.push(format!(
+                "ratio {:.0}% -> {:.0}% (clamped)",
+                config.ratio.clamp(0.0, 9.99) * 100.0,
+                eff_ratio * 100.0
+            ));
+        }
+        let (mut anim_now, mut inst_counts_now) =
+            (animated_mesh_flags.clone(), orig_inst_counts.clone());
+        let mut world_scales_now = mesh_world_scales.clone();
+        let mut world_extents_now = pre_world_extents_m.clone();
+        let mut dedup_err_map: HashMap<usize, f32> = HashMap::new();
+        if config.preserve_instances {
+            let min_inst = config.instance_min_count.max(3);
+            let dedup = crate::instancing::deduplicate_baked_subparts(
+                &mut scene,
+                &locked_set,
+                &anim_now,
+                meters_per_unit,
+                min_inst,
+                cancel,
+            )?;
+            if dedup.groups_created > 0 {
+                let (a2, node_names_now, ic2) = collect_mesh_node_metadata(&scene);
+                anim_now = a2;
+                inst_counts_now = ic2;
+                world_scales_now = collect_mesh_world_scales(&scene);
+                world_extents_now = scene
+                    .meshes
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, m)| {
+                        mesh_world_extent_m(
+                            m,
+                            world_scales_now.get(idx).copied().unwrap_or(1.0),
+                            meters_per_unit,
+                        )
+                    })
+                    .collect();
+                let mut next_locked = HashSet::new();
+                for (idx, m) in scene.meshes.iter().enumerate() {
+                    if locked_set.contains(&idx) && m.tri_count() > 0 {
+                        next_locked.insert(idx);
+                    }
+                    let mat = m.material_index.and_then(|mi| scene.materials.get(mi));
+                    let (hard, auto, _) =
+                        classify_mesh_lock_for_nodes(m, &node_names_now[idx], mat, anim_now[idx]);
+                    if hard || (config.use_auto_locks && auto) {
+                        next_locked.insert(idx);
+                    }
+                }
+                locked_set = next_locked;
+                dedup_err_map = dedup.prototype_err_mm;
+                scene.warnings.push(format!(
+                    "Deduplicated {} baked sub-part group(s) into {} GPU instances (saved {} unique tris, max vertex error {:.4} mm).",
+                    dedup.groups_created,
+                    dedup.instances_created,
+                    dedup.tris_deduped,
+                    dedup.max_match_err_mm
+                ));
+            }
+        }
+        let we_out = crate::world_error::simplify_scene_world_error(
+            &mut scene,
+            &locked_set,
+            &world_scales_now,
+            meters_per_unit,
+            &world_extents_now,
+            config,
+            cancel,
+            on_progress,
+        )?;
+        passes_run = we_out.passes_run;
+        mesh_results = we_out.mesh_results;
+        pruned_meshes = we_out.pruned_meshes;
+        measure_ms_total = we_out.measure_ms;
+        for (local_idx, mut q) in we_out.quality_items.into_iter().enumerate() {
+            let mapped_idx = orig_index_map.get(local_idx).copied().unwrap_or_else(|| {
+                pre_drop_mesh_count + (local_idx - orig_index_map.len())
+            });
+            q.index = mapped_idx;
+            if let Some(&err_mm) = dedup_err_map.get(&local_idx) {
+                if err_mm > q.prior_p95_mm {
+                    q.prior_p95_mm = err_mm;
+                }
+                if err_mm > q.max_mm {
+                    q.max_mm = err_mm;
+                }
+            }
+            if pruned_meshes[local_idx] {
+                let ext_m = world_extents_now.get(local_idx).copied().unwrap_or(0.0);
+                pruned_infos.push(PrunedMeshInfo {
+                    index: mapped_idx,
+                    name: q.name.clone(),
+                    orig_tris: q.orig_tris,
+                    reason: "pruned_tiny_sub_2cm".to_string(),
+                    world_extent_m: ext_m,
+                    instance_count: inst_counts_now.get(local_idx).copied().unwrap_or(0),
+                    degraded: false,
+                });
+            } else {
+                all_quality_items.push(q);
+            }
+        }
+    } else {
     let mut ratio = config.ratio.clamp(0.05, 0.95);
     let mut target_error = config.target_error.clamp(0.001, 0.25);
     if config.fit_web_budget {
@@ -1070,9 +1297,33 @@ where
             }
         }
     }
-    let total_meshes = scene.meshes.len();
+    if (ratio - config.ratio).abs() > 1e-4 {
+        config_adjustments.push(format!(
+            "ratio {:.0}% -> {:.0}% ({})",
+            config.ratio * 100.0,
+            ratio * 100.0,
+            if config.fit_web_budget {
+                "fitWebBudget"
+            } else {
+                "clamped"
+            }
+        ));
+    }
+    if (target_error - config.target_error).abs() > 1e-5 {
+        config_adjustments.push(format!(
+            "targetError {:.3} -> {:.3} ({})",
+            config.target_error,
+            target_error,
+            if config.fit_web_budget {
+                "fitWebBudget"
+            } else {
+                "clamped"
+            }
+        ));
+    }
+    effective_config.ratio = ratio;
+    effective_config.target_error = target_error;
     let completed = AtomicUsize::new(0);
-    let mut passes_run: u32 = 1;
 
     on_progress(ProgressEvent {
         phase: "simplify".to_string(),
@@ -1080,6 +1331,10 @@ where
         total: total_meshes,
         message: format!("Optimizing {total_meshes} mesh(es)..."),
     });
+
+    // Snapshot original meshes (post-drop, pre-Pass-1) for bidirectional quality measurement
+    // and shapeFirst restoration.
+    let orig_meshes: Vec<StageMesh> = scene.meshes.clone();
 
     let mesh_outcomes: Result<Vec<(StageMesh, MeshOptResultItem)>, OptError> = scene
         .meshes
@@ -1109,7 +1364,7 @@ where
                 "target_not_smaller".to_string()
             };
 
-            let (final_pos, final_nrm, final_uv, final_uv1, final_tan, final_idx) = if !is_locked {
+            let (final_pos, final_nrm, final_uv, final_uv1, final_tan, final_col, final_idx) = if !is_locked {
                 let floor = if config.fit_web_budget {
                     pre_floors[idx]
                 } else {
@@ -1155,6 +1410,7 @@ where
                             &welded.uvs,
                             &welded.uvs_1,
                             &welded.tangents,
+                            &welded.colors,
                             &welded.indices,
                             None,
                             target_idx,
@@ -1176,6 +1432,7 @@ where
                                 sim.uvs,
                                 sim.uvs_1,
                                 sim.tangents,
+                                sim.colors,
                                 sim.indices,
                             )
                         }
@@ -1187,6 +1444,7 @@ where
                                 &welded.uvs,
                                 &welded.uvs_1,
                                 &welded.tangents,
+                                &welded.colors,
                                 &welded.indices,
                             )?
                         }
@@ -1198,6 +1456,7 @@ where
                         &welded.uvs,
                         &welded.uvs_1,
                         &welded.tangents,
+                        &welded.colors,
                         &welded.indices,
                     )?
                 }
@@ -1208,6 +1467,7 @@ where
                     &welded.uvs,
                     &welded.uvs_1,
                     &welded.tangents,
+                    &welded.colors,
                     &welded.indices,
                 )?
             };
@@ -1220,6 +1480,7 @@ where
                 uvs: final_uv,
                 uvs_1: final_uv1,
                 tangents: final_tan,
+                colors: final_col,
                 indices: final_idx,
                 material_index: mesh.material_index,
                 has_skin_or_morph: mesh.has_skin_or_morph,
@@ -1248,7 +1509,7 @@ where
     });
 
     let mut next_meshes = Vec::with_capacity(pairs.len());
-    let mut mesh_results = Vec::with_capacity(pairs.len());
+    mesh_results = Vec::with_capacity(pairs.len());
     for (m, r) in pairs {
         next_meshes.push(m);
         mesh_results.push(r);
@@ -1257,9 +1518,7 @@ where
 
     // Budget-convergent Web auto-fit loop (passes 2..4) runs in LOCAL SPACE BEFORE static merge
     // so instanced prototypes simplify uniformly without giant merged-AABB error blow-up.
-    let mut effective_max_tris = WEB_STAGE_MAX_TRIS;
-    let mut effective_target_tris = WEB_STAGE_TARGET_TRIS;
-    let mut pruned_meshes = vec![false; scene.meshes.len()];
+    pruned_meshes = vec![false; scene.meshes.len()];
     if config.fit_web_budget {
         if config.preserve_instances {
             // Dual GPU-instancing budget (Web Phase 1): keep rendered tris <= 2.5M smooth target
@@ -1354,7 +1613,7 @@ where
         // Before escalating to aggressive Pass 3/4 (and even when cur_headroom == 0 after Pass 1),
         // prune invisible sub-2cm micro-hardware (bolts/foot caps repeated >= 100x with < 0.025 m²
         // surface area) so triangle budget stays with visible hero furniture and architecture.
-        if cur_tris > effective_max_tris {
+        if cur_tris > effective_max_tris && !config.shape_first {
             let mut micro_candidates: Vec<(usize, usize)> = scene
                 .meshes
                 .iter()
@@ -1522,6 +1781,90 @@ where
         }
     }
 
+    let quality_started = Instant::now();
+    let tex_has_flags: Vec<bool> = scene
+        .meshes
+        .iter()
+        .map(|m| material_has_texture(&scene, m.material_index))
+        .collect();
+    let mut measure_specs: Vec<MeasureSpec<'_>> = Vec::with_capacity(scene.meshes.len());
+    for (idx, m) in scene.meshes.iter().enumerate() {
+        if pruned_meshes[idx] {
+            let ext_m = pre_world_extents_m[idx];
+            pruned_infos.push(PrunedMeshInfo {
+                index: orig_index_map[idx],
+                name: orig_meshes[idx].name.clone(),
+                orig_tris: orig_meshes[idx].tri_count(),
+                reason: "pruned_micro_hardware".to_string(),
+                world_extent_m: ext_m,
+                instance_count: orig_inst_counts.get(idx).copied().unwrap_or(0),
+                degraded: ext_m * 1000.0 > QUALITY_PRUNED_LIMIT_MM,
+            });
+            continue;
+        }
+        let res_skipped = mesh_results.get(idx).is_some_and(|r| r.skipped);
+        let same_geom = m.indices.len() == orig_meshes[idx].indices.len()
+            && m.positions.len() == orig_meshes[idx].positions.len()
+            && m.positions == orig_meshes[idx].positions
+            && m.indices == orig_meshes[idx].indices;
+        measure_specs.push(MeasureSpec {
+            index: orig_index_map[idx],
+            orig: &orig_meshes[idx],
+            opt: m,
+            world_scale: mesh_world_scales.get(idx).copied().unwrap_or(1.0),
+            meters_per_unit,
+            world_extent_m: pre_world_extents_m[idx],
+            has_texture: tex_has_flags[idx],
+            unchanged: res_skipped || same_geom,
+            post_merge: false,
+            prior_p95_mm: 0.0,
+        });
+    }
+    let mut measured_pre_merge = measure_meshes_parallel(&measure_specs, cancel)?;
+    if config.shape_first {
+        let orig_to_local: HashMap<usize, usize> = orig_index_map
+            .iter()
+            .enumerate()
+            .map(|(local, &orig)| (orig, local))
+            .collect();
+        for item in &mut measured_pre_merge {
+            if item.degraded {
+                if let Some(&local_idx) = orig_to_local.get(&item.index) {
+                    scene.meshes[local_idx] = orig_meshes[local_idx].clone();
+                    locked_set.insert(local_idx);
+                    if let Some(res) = mesh_results.get_mut(local_idx) {
+                        res.after_tris = orig_meshes[local_idx].tri_count();
+                        res.actual_error = 0.0;
+                        res.skipped = false;
+                        res.reason = "restored_shape_first".to_string();
+                    }
+                    item.opt_tris = item.orig_tris;
+                    item.p50_mm = 0.0;
+                    item.p95_mm = 0.0;
+                    item.p99_mm = 0.0;
+                    item.max_mm = 0.0;
+                    item.fwd_p95_mm = 0.0;
+                    item.rev_p95_mm = 0.0;
+                    item.normal_p95_deg = 0.0;
+                    item.edge_p95_mm = 0.0;
+                    item.edge_normal_p95_deg = 0.0;
+                    item.uv_p95 = None;
+                    item.lost_components = 0;
+                    item.lost_minor_components = 0;
+                    item.degraded = false;
+                    item.restored_original = true;
+                }
+            }
+        }
+    }
+    all_quality_items.extend(measured_pre_merge);
+    measure_ms_total = quality_started.elapsed().as_millis() as u64;
+    drop(orig_meshes);
+    } // end Legacy simplification branch
+
+    let pre_merge_max_p95_by_mat =
+        compute_pre_merge_max_p95_by_material(&scene.meshes, &orig_index_map, &all_quality_items);
+
     let structural_frame_materials: HashSet<Option<usize>> = scene
         .meshes
         .iter()
@@ -1538,9 +1881,20 @@ where
     compact_pruned_meshes(&mut scene, &mut locked_set, &pruned_meshes);
 
     let min_inst = config.instance_min_count.max(2);
+    if min_inst != config.instance_min_count {
+        effective_config.instance_min_count = min_inst;
+        config_adjustments.push(format!(
+            "instanceMinCount {} -> {} (min 2)",
+            config.instance_min_count, min_inst
+        ));
+    }
     let should_merge = config.merge_static_by_material
         || (config.fit_web_budget
             && (pre_analysis.mesh_count > WEB_STAGE_MAX_MESHES || config.preserve_instances));
+    if should_merge != config.merge_static_by_material {
+        effective_config.merge_static_by_material = should_merge;
+        config_adjustments.push("mergeStaticByMaterial -> true (fitWebBudget)".to_string());
+    }
     if config.preserve_instances && !should_merge && !scene.nodes.is_empty() {
         let (_, _, live_inst_counts) = collect_mesh_node_metadata(&scene);
         let orphan_flags: Vec<bool> = live_inst_counts.iter().map(|&c| c == 0).collect();
@@ -1618,7 +1972,8 @@ where
 
     // Safe post-merge absolute-error fallback (never simplifySloppy) only when merged chunks
     // still exceed effective_max_tris (e.g., many <24-tri unique fragments merged together).
-    if config.fit_web_budget && merged_count > 0 {
+    // WorldError skips this pass because it simplifies strictly from original meshes.
+    if config.simplify_engine == SimplifyEngine::Legacy && config.fit_web_budget && merged_count > 0 {
         let (post_anim_flags, _, post_inst_counts) = collect_mesh_node_metadata(&scene);
         let post_tris: usize = scene
             .meshes
@@ -1635,6 +1990,8 @@ where
                     post_locked.insert(idx);
                 }
             }
+            let pre_post_merge_meshes = scene.meshes.clone();
+            let post_world_scales = collect_mesh_world_scales(&scene);
             let changed = run_post_merge_absolute_qem_pass(
                 &mut scene,
                 &mut mesh_results,
@@ -1647,6 +2004,72 @@ where
             )?;
             if changed {
                 passes_run += 1;
+                let pm_started = Instant::now();
+                let pm_specs: Vec<MeasureSpec<'_>> = scene
+                    .meshes
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(idx, m)| {
+                        let before = &pre_post_merge_meshes[idx];
+                        if m.indices.len() == before.indices.len()
+                            && m.positions.len() == before.positions.len()
+                        {
+                            return None;
+                        }
+                        let sc = post_world_scales.get(idx).copied().unwrap_or(1.0);
+                        let ext_m = mesh_world_extent_m(before, sc, meters_per_unit);
+                        Some(MeasureSpec {
+                            index: idx,
+                            orig: before,
+                            opt: m,
+                            world_scale: sc,
+                            meters_per_unit,
+                            world_extent_m: ext_m,
+                            has_texture: material_has_texture(&scene, m.material_index),
+                            unchanged: false,
+                            post_merge: true,
+                            prior_p95_mm: pre_merge_max_p95_by_mat
+                                .get(&m.material_index)
+                                .copied()
+                                .unwrap_or(0.0),
+                        })
+                    })
+                    .collect();
+                if !pm_specs.is_empty() {
+                    let mut pm_items = measure_meshes_parallel(&pm_specs, cancel)?;
+                    if config.shape_first {
+                        for item in &mut pm_items {
+                            if item.degraded {
+                                let idx = item.index;
+                                scene.meshes[idx] = pre_post_merge_meshes[idx].clone();
+                                if let Some(res) = mesh_results.get_mut(idx) {
+                                    res.after_tris = pre_post_merge_meshes[idx].tri_count();
+                                    res.actual_error = 0.0;
+                                    res.skipped = false;
+                                    res.reason = "restored_shape_first".to_string();
+                                }
+                                item.opt_tris = item.orig_tris;
+                                item.p50_mm = 0.0;
+                                item.p95_mm = 0.0;
+                                item.p99_mm = 0.0;
+                                item.max_mm = 0.0;
+                                item.fwd_p95_mm = 0.0;
+                                item.rev_p95_mm = 0.0;
+                                item.normal_p95_deg = 0.0;
+                                item.uv_p95 = None;
+                                item.lost_components = 0;
+                                item.lost_minor_components = 0;
+                                item.prior_p95_mm = 0.0;
+                                item.unchecked_components = 0;
+                                item.degraded = false;
+                                item.restored_original = true;
+                            }
+                        }
+                    }
+                    all_quality_items.extend(pm_items);
+                }
+                measure_ms_total =
+                    measure_ms_total.saturating_add(pm_started.elapsed().as_millis() as u64);
             }
         }
     }
@@ -1667,6 +2090,15 @@ where
     } else {
         config.max_tex_size
     };
+    if !config.strip_textures && effective_max_tex != config.max_tex_size {
+        effective_config.max_tex_size = effective_max_tex;
+        config_adjustments.push(format!(
+            "maxTexSize {} -> {}px (fitWebBudget)",
+            config.max_tex_size, effective_max_tex
+        ));
+    }
+    let mut adopted_tex_cap: u32 = effective_max_tex;
+    let mut adopted_tex_quality: f32 = config.webp_quality;
     let mut use_meshopt = matches!(config.export_compat, ExportCompatMode::Meshopt);
     let mut use_webp = use_meshopt;
     let mut auto_switched_to_meshopt = false;
@@ -1794,6 +2226,8 @@ where
                 decoded_meshopt_bytes = retry_decoded;
                 cur_tex_vram = retry_vram;
                 active_tex_quality = retry_quality;
+                adopted_tex_cap = retry_tex_cap;
+                adopted_tex_quality = retry_quality;
                 if vram_over {
                     vram_forced_cap = Some(retry_tex_cap);
                 }
@@ -1838,8 +2272,14 @@ where
             tex_candidates.push((fallback_cap, active_tex_quality));
         }
 
-        let mut best_meshopt: Option<(Vec<Option<crate::types::EncodedTexture>>, Vec<u8>, usize)> =
-            None;
+        type MeshoptCandidate = (
+            Vec<Option<crate::types::EncodedTexture>>,
+            Vec<u8>,
+            usize,
+            u32,
+            f32,
+        );
+        let mut best_meshopt: Option<MeshoptCandidate> = None;
         for (try_cap, try_quality) in tex_candidates {
             let meshopt_textures = if !config.strip_textures && !scene.textures.is_empty() {
                 process_textures_with_format(
@@ -1860,9 +2300,15 @@ where
                 let fits_web = (mo_bytes.len() as u64) <= WEB_STAGE_MAX_BYTES;
                 if best_meshopt
                     .as_ref()
-                    .is_none_or(|(_, prev, _)| mo_bytes.len() < prev.len())
+                    .is_none_or(|(_, prev, _, _, _)| mo_bytes.len() < prev.len())
                 {
-                    best_meshopt = Some((meshopt_textures, mo_bytes, mo_decoded));
+                    best_meshopt = Some((
+                        meshopt_textures,
+                        mo_bytes,
+                        mo_decoded,
+                        try_cap,
+                        try_quality,
+                    ));
                 }
                 if fits_web {
                     break;
@@ -1872,7 +2318,7 @@ where
                 break;
             }
         }
-        if let Some((mo_textures, mo_bytes, mo_decoded)) = best_meshopt {
+        if let Some((mo_textures, mo_bytes, mo_decoded, mo_cap, mo_quality)) = best_meshopt {
             if mo_bytes.len() < glb_bytes.len() {
                 encoded_textures = mo_textures;
                 if !config.strip_textures {
@@ -1885,6 +2331,8 @@ where
                             tex.height = 0;
                         }
                     }
+                    adopted_tex_cap = mo_cap;
+                    adopted_tex_quality = mo_quality;
                 }
                 glb_bytes = mo_bytes;
                 decoded_meshopt_bytes = mo_decoded;
@@ -1893,6 +2341,21 @@ where
                 auto_switched_to_meshopt = true;
             }
         }
+    }
+    if !config.strip_textures
+        && (adopted_tex_cap != effective_config.max_tex_size
+            || (adopted_tex_quality - effective_config.webp_quality).abs() > 1e-4)
+    {
+        effective_config.max_tex_size = adopted_tex_cap;
+        effective_config.webp_quality = adopted_tex_quality;
+        config_adjustments.push(format!(
+            "textures -> {}px @ {:.2} (fitWebBudget <= 30 MB / 128 MiB VRAM)",
+            adopted_tex_cap, adopted_tex_quality
+        ));
+    }
+    if auto_switched_to_meshopt {
+        effective_config.export_compat = ExportCompatMode::Meshopt;
+        config_adjustments.push("exportCompat auto -> meshopt (> 30 MB Web budget)".to_string());
     }
     let _ = use_webp;
 
@@ -1911,7 +2374,9 @@ where
     } else {
         evaluate_web_hard_block(&post_analysis, decoded_meshopt_bytes)
     };
-    let web_ready = web_blocking_reasons.is_empty();
+    let quality = build_quality_report(all_quality_items, pruned_infos, measure_ms_total);
+    let quality_ok = quality.status == QualityStatus::Ok;
+    let web_ready = web_blocking_reasons.is_empty() && quality_ok;
 
     let mut stamp = if config.preserve_instances {
         AlphaOptimizerStamp {
@@ -1929,6 +2394,7 @@ where
             instanced_groups: Some(inst_stats.instanced_groups),
             total_instances: Some(inst_stats.total_instances),
             instance_vram_bytes: Some(inst_stats.instance_vram_bytes),
+            quality_status: Some(quality.status),
         }
     } else {
         AlphaOptimizerStamp {
@@ -1946,6 +2412,7 @@ where
             instanced_groups: None,
             total_instances: None,
             instance_vram_bytes: None,
+            quality_status: Some(quality.status),
         }
     };
     let (mut stamped_bytes, mut stamped_decoded) =
@@ -1964,7 +2431,7 @@ where
     } else {
         evaluate_web_hard_block(&final_analysis, stamped_decoded)
     };
-    let mut final_web_ready = final_blocking_reasons.is_empty();
+    let mut final_web_ready = final_blocking_reasons.is_empty() && quality_ok;
     if final_web_ready != stamp.web_ready {
         stamp.web_ready = final_web_ready;
         let (re_bytes, re_decoded) =
@@ -1985,11 +2452,11 @@ where
         } else {
             evaluate_web_hard_block(&final_analysis, stamped_decoded)
         };
-        final_web_ready = final_blocking_reasons.is_empty();
+        final_web_ready = final_blocking_reasons.is_empty() && quality_ok;
     }
     glb_bytes = stamped_bytes;
     decoded_meshopt_bytes = stamped_decoded;
-    let before_tris = pre_analysis.total_tris;
+    let before_tris = orig_before_tris;
     let after_tris = final_analysis.total_tris;
 
     let mut warnings = scene.warnings;
@@ -2004,7 +2471,7 @@ where
     } else {
         if config.fit_web_budget && after_tris > WEB_STAGE_MAX_TRIS {
             warnings.push(format!(
-                "Simplification paused at the geometry preservation floor ({after_tris} tris > {WEB_STAGE_MAX_TRIS} smooth target) to avoid deleting instanced objects or distorting architecture."
+                "Reached minimum simplification floor ({after_tris} tris > {WEB_STAGE_MAX_TRIS} smooth target); geometry may lose detail."
             ));
         }
         after_tris > WEB_IMPORT_MAX_TRIS
@@ -2022,16 +2489,29 @@ where
         }
     }
 
+    let post_reasons = if config.preserve_instances {
+        evaluate_post_weight_instanced(
+            &final_analysis,
+            inst_stats.unique_tris,
+            inst_stats.rendered_tris,
+            inst_stats.draw_calls,
+            inst_stats.instanced_groups,
+        )
+    } else {
+        final_analysis.reasons
+    };
+    let post_heavy = !post_reasons.is_empty();
+
     Ok(OptimizedSceneOutput {
         glb_bytes,
         before_tris,
         after_tris,
-        before_mesh_count: pre_analysis.mesh_count,
+        before_mesh_count: orig_before_mesh_count,
         mesh_count: final_analysis.mesh_count,
         texture_count: encoded_textures.iter().filter(|t| t.is_some()).count(),
         exceeds_web_tri_cap,
-        post_heavy: final_analysis.heavy,
-        post_reasons: final_analysis.reasons,
+        post_heavy,
+        post_reasons,
         web_ready: final_web_ready,
         web_blocking_reasons: final_blocking_reasons,
         decoded_meshopt_bytes,
@@ -2063,8 +2543,12 @@ where
         } else {
             0
         },
+        effective_config,
+        config_adjustments,
         warnings,
         mesh_results,
+        quality,
+        simplify_engine: config.simplify_engine,
     })
 }
 
@@ -2176,6 +2660,11 @@ where
         instanced_groups: out.instanced_groups,
         total_instances: out.total_instances,
         instance_vram_bytes: out.instance_vram_bytes,
+        effective_config: out.effective_config,
+        profile_version: WEB_PROFILE_VERSION,
+        config_adjustments: out.config_adjustments,
+        quality: out.quality,
+        simplify_engine: out.simplify_engine,
     })
 }
 
@@ -2216,6 +2705,7 @@ mod tests {
                 mesh_index: Some(0),
                 children: vec![],
                 is_animated: false,
+                gpu_instances: vec![],
             }],
             meshes: vec![StageMesh {
                 id: 0,
@@ -2228,6 +2718,7 @@ mod tests {
                 indices: vec![0, 1, 2],
                 material_index: Some(0),
                 has_skin_or_morph: false,
+                colors: vec![],
             }],
             materials: vec![],
             textures: vec![],
@@ -2391,6 +2882,7 @@ f 9 11 12
                 mesh_index: Some(0),
                 children: vec![],
                 is_animated: false,
+                gpu_instances: vec![],
             }],
             meshes: vec![make_grid_mesh(0, "StageFloor", 2, 10.0)],
             materials,
@@ -2525,6 +3017,7 @@ f 9 11 12
                 mesh_index: Some(0),
                 children: vec![],
                 is_animated: false,
+                gpu_instances: vec![],
             });
         }
         for i in 0..60 {
@@ -2538,6 +3031,7 @@ f 9 11 12
                 mesh_index: Some(1),
                 children: vec![],
                 is_animated: false,
+                gpu_instances: vec![],
             });
         }
         for i in 0..40 {
@@ -2550,6 +3044,7 @@ f 9 11 12
                 mesh_index: Some(2),
                 children: vec![],
                 is_animated: false,
+                gpu_instances: vec![],
             });
         }
         root_nodes.push(nodes.len());
@@ -2559,6 +3054,7 @@ f 9 11 12
             mesh_index: Some(3),
             children: vec![],
             is_animated: false,
+            gpu_instances: vec![],
         });
 
         let scene = StageScene {
@@ -2604,7 +3100,15 @@ f 9 11 12
             "Expected convergence <= {WEB_STAGE_MAX_TRIS}, got {}",
             out.after_tris
         );
-        assert!(out.web_ready, "Expected web_ready, blocking: {:?}", out.web_blocking_reasons);
+        // f5_and_f6 tests budget convergence; Border_Part (#0, 4.78 m, 2000->1581 tris) genuinely
+        // exceeds the strict 30 mm per-mesh gate (measured p95 = 510.2 mm, max = 720.0 mm).
+        assert!(
+            out.web_blocking_reasons.is_empty(),
+            "Expected empty web_blocking_reasons, got {:?}",
+            out.web_blocking_reasons
+        );
+        assert_eq!(out.quality.status, QualityStatus::Degraded);
+        assert!(!out.web_ready, "Degraded quality must force web_ready=false");
         // LED_BACK_SCREEN (mesh 3) must retain all 32 triangles
         let led_res = out.mesh_results.iter().find(|r| r.name == "LED_BACK_SCREEN").unwrap();
         assert_eq!(led_res.after_tris, 32);
@@ -2749,6 +3253,7 @@ f 9 11 12
             mesh_index: Some(0),
             children: vec![],
             is_animated: false,
+            gpu_instances: vec![],
         });
         root_nodes.push(nodes.len());
         nodes.push(StageNode {
@@ -2757,6 +3262,7 @@ f 9 11 12
             mesh_index: Some(3),
             children: vec![],
             is_animated: false,
+            gpu_instances: vec![],
         });
 
         // 1,200 instanced chairs + 1,200 instanced hardware clusters distributed across all 4 quadrants [-24..24, -18..18]
@@ -2774,6 +3280,7 @@ f 9 11 12
                 mesh_index: Some(1),
                 children: vec![],
                 is_animated: false,
+                gpu_instances: vec![],
             });
             root_nodes.push(nodes.len());
             nodes.push(StageNode {
@@ -2782,6 +3289,7 @@ f 9 11 12
                 mesh_index: Some(2),
                 children: vec![],
                 is_animated: false,
+                gpu_instances: vec![],
             });
         }
 
@@ -2804,6 +3312,7 @@ f 9 11 12
 
         let cfg = JobConfig {
             fit_web_budget: true,
+            simplify_engine: SimplifyEngine::Legacy,
             ..Default::default()
         };
         let out = optimize_loaded_scene(
@@ -2827,7 +3336,15 @@ f 9 11 12
             "Expected draw calls <= {WEB_STAGE_MAX_MESHES}, got {}",
             out.mesh_count
         );
-        assert!(out.web_ready, "Expected web_ready, blocking: {:?}", out.web_blocking_reasons);
+        // bug_7 tests budget & object preservation; Chair_White (#1, 0.60 m, 512->70 tris) genuinely
+        // exceeds the strict 2% (12.0 mm) per-mesh gate (measured p95 = 18.6 mm, max = 26.9 mm).
+        assert!(
+            out.web_blocking_reasons.is_empty(),
+            "Expected empty web_blocking_reasons, got {:?}",
+            out.web_blocking_reasons
+        );
+        assert_eq!(out.quality.status, QualityStatus::Degraded);
+        assert!(!out.web_ready, "Degraded quality must force web_ready=false");
 
         // Re-ingest output GLB and verify actual decoded geometry per material (not mesh_results names)
         let dir = std::env::temp_dir().join(format!(
@@ -2973,6 +3490,7 @@ f 9 11 12
                 mesh_index: Some(0),
                 children: vec![],
                 is_animated: false,
+                gpu_instances: vec![],
             });
         }
 
@@ -3080,6 +3598,7 @@ f 9 11 12
                 mesh_index: Some(0),
                 children: vec![],
                 is_animated: false,
+                gpu_instances: vec![],
             }],
             meshes: vec![mm_mesh],
             materials: vec![],
@@ -3126,6 +3645,7 @@ f 9 11 12
                 mesh_index: Some(0),
                 children: vec![],
                 is_animated: false,
+                gpu_instances: vec![],
             }],
             meshes: vec![big_mesh],
             materials: vec![],
@@ -3280,6 +3800,7 @@ f 9 11 12
                 mesh_index: Some(0),
                 children: vec![],
                 is_animated: false,
+                gpu_instances: vec![],
             });
             root_nodes.push(nodes.len());
             nodes.push(StageNode {
@@ -3288,6 +3809,7 @@ f 9 11 12
                 mesh_index: Some(1),
                 children: vec![],
                 is_animated: false,
+                gpu_instances: vec![],
             });
         }
 
@@ -3307,6 +3829,7 @@ f 9 11 12
 
         let cfg = JobConfig {
             fit_web_budget: true,
+            simplify_engine: SimplifyEngine::Legacy,
             ..Default::default()
         };
         let out = optimize_loaded_scene(
@@ -3395,6 +3918,7 @@ f 9 11 12
                 mesh_index: Some(0),
                 children: vec![],
                 is_animated: false,
+                gpu_instances: vec![],
             }],
             meshes: vec![mesh],
             materials: vec![],
@@ -3508,6 +4032,7 @@ f 9 11 12
                 mesh_index: Some(0),
                 children: vec![],
                 is_animated: false,
+                gpu_instances: vec![],
             });
         }
         for i in 0..n_hero {
@@ -3518,6 +4043,7 @@ f 9 11 12
                 mesh_index: Some(1),
                 children: vec![],
                 is_animated: false,
+                gpu_instances: vec![],
             });
         }
 
@@ -3537,6 +4063,7 @@ f 9 11 12
             ratio: 0.25,
             target_error: 0.05,
             fit_web_budget: true,
+            simplify_engine: SimplifyEngine::Legacy,
             locked_meshes: locked,
             ..Default::default()
         };
@@ -3584,6 +4111,7 @@ f 9 11 12
                 mesh_index: Some(0),
                 children: vec![],
                 is_animated: false,
+                gpu_instances: vec![],
             }],
             meshes: vec![frame],
             materials: vec![],
@@ -3674,6 +4202,7 @@ f 9 11 12
                 mesh_index: Some(0),
                 children: vec![],
                 is_animated: false,
+                gpu_instances: vec![],
             }],
             meshes: vec![big],
             materials: vec![StageMaterial {
@@ -3809,6 +4338,7 @@ f 9 11 12
                 mesh_index: Some(0),
                 children: vec![],
                 is_animated: false,
+                gpu_instances: vec![],
             });
         }
         for i in 0..4 {
@@ -3822,6 +4352,7 @@ f 9 11 12
                 mesh_index: Some(0),
                 children: vec![],
                 is_animated: false,
+                gpu_instances: vec![],
             });
         }
         root_nodes.push(nodes.len());
@@ -3831,6 +4362,7 @@ f 9 11 12
             mesh_index: Some(0),
             children: vec![],
             is_animated: true,
+            gpu_instances: vec![],
         });
         root_nodes.push(nodes.len());
         nodes.push(StageNode {
@@ -3839,6 +4371,7 @@ f 9 11 12
             mesh_index: Some(0),
             children: vec![],
             is_animated: false,
+            gpu_instances: vec![],
         });
         root_nodes.push(nodes.len());
         nodes.push(StageNode {
@@ -3847,6 +4380,7 @@ f 9 11 12
             mesh_index: Some(1),
             children: vec![],
             is_animated: false,
+            gpu_instances: vec![],
         });
         let mut wall_b_mat = identity;
         wall_b_mat[12] = 6.0;
@@ -3857,6 +4391,7 @@ f 9 11 12
             mesh_index: Some(2),
             children: vec![],
             is_animated: false,
+            gpu_instances: vec![],
         });
         root_nodes.push(nodes.len());
         nodes.push(StageNode {
@@ -3865,6 +4400,7 @@ f 9 11 12
             mesh_index: Some(3),
             children: vec![],
             is_animated: false,
+            gpu_instances: vec![],
         });
 
         let scene = StageScene {
@@ -3973,6 +4509,7 @@ f 9 11 12
                 mesh_index: Some(0),
                 children: vec![],
                 is_animated: false,
+                gpu_instances: vec![],
             });
         }
         let scene_a = StageScene {
@@ -4018,6 +4555,7 @@ f 9 11 12
                 mesh_index: Some(0),
                 children: vec![],
                 is_animated: false,
+                gpu_instances: vec![],
             });
         }
         roots_b.push(nodes_b.len());
@@ -4027,6 +4565,7 @@ f 9 11 12
             mesh_index: Some(1),
             children: vec![],
             is_animated: false,
+            gpu_instances: vec![],
         });
         let mut wb = identity;
         wb[12] = 5.0;
@@ -4037,6 +4576,7 @@ f 9 11 12
             mesh_index: Some(2),
             children: vec![],
             is_animated: false,
+            gpu_instances: vec![],
         });
         let scene_b = StageScene {
             name: "StandalonePreserve".to_string(),
@@ -4437,5 +4977,587 @@ f 9 11 12
         assert_eq!(uni_json["images"][u_mr_img]["mimeType"], json!("image/png"));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn post_heavy_uses_instanced_metrics_when_preserving_instances() {
+        // 400 instances of a 720-tri sphere => 288,000 expanded tris (> 250k) & 400 nodes (> 250)
+        // Spread over a 40m x 40m stage so draw-call fragmentation is well below 1.5/m².
+        let (mut pos, mut nrm, mut uvs, mut idx) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        let (lat, lon) = (15usize, 24usize);
+        for i in 0..=lat {
+            for j in 0..=lon {
+                let th = (i as f32 / lat as f32) * std::f32::consts::PI;
+                let ph = (j as f32 / lon as f32) * std::f32::consts::TAU;
+                let (x, y, z) = (th.sin() * ph.cos() * 0.4, th.cos() * 0.4 + 0.4, th.sin() * ph.sin() * 0.4);
+                pos.push([x, y, z]);
+                nrm.push([th.sin() * ph.cos(), th.cos(), th.sin() * ph.sin()]);
+                uvs.push([j as f32 / lon as f32, i as f32 / lat as f32]);
+            }
+        }
+        let stride = lon + 1;
+        for i in 0..lat {
+            for j in 0..lon {
+                let a = (i * stride + j) as u32;
+                let b = a + 1;
+                let c = a + stride as u32;
+                let d = c + 1;
+                idx.extend_from_slice(&[a, b, d, a, d, c]);
+            }
+        }
+        let mut nodes = Vec::with_capacity(400);
+        for r in 0..20 {
+            for c in 0..20 {
+                let mut m = [
+                    1.0, 0.0, 0.0, 0.0,
+                    0.0, 1.0, 0.0, 0.0,
+                    0.0, 0.0, 1.0, 0.0,
+                    c as f32 * 2.0, 0.0, r as f32 * 2.0, 1.0,
+                ];
+                m[12] = c as f32 * 2.0;
+                nodes.push(StageNode {
+                    name: format!("Chair_{r}_{c}"),
+                    matrix: m,
+                    mesh_index: Some(0),
+                    children: vec![],
+                    is_animated: false,
+                    gpu_instances: vec![],
+                });
+            }
+        }
+        let scene = StageScene {
+            name: "InstancedHall".to_string(),
+            root_nodes: (0..nodes.len()).collect(),
+            nodes,
+            meshes: vec![StageMesh {
+                id: 0,
+                name: "ChairProto".to_string(),
+                positions: pos,
+                normals: nrm,
+                uvs,
+                uvs_1: vec![],
+                tangents: vec![],
+                indices: idx,
+                material_index: Some(0),
+                has_skin_or_morph: false,
+                colors: vec![],
+            }],
+            materials: vec![StageMaterial::default()],
+            textures: vec![],
+            has_animations: false,
+            warnings: vec![],
+        };
+
+        let mut cfg_inst = JobConfig::web_profile();
+        cfg_inst.ratio = 0.9;
+        let out_inst = optimize_loaded_scene(
+            scene.clone(),
+            "hall.glb",
+            1024 * 1024,
+            &HashSet::new(),
+            &cfg_inst,
+            &CancelToken::new(),
+            &mut |_| {},
+        )
+        .unwrap();
+        assert!(out_inst.web_ready, "instanced hall should be web_ready: {:?}", out_inst.web_blocking_reasons);
+        assert!(!out_inst.post_heavy, "instanced hall should not be post_heavy: {:?}", out_inst.post_reasons);
+        assert!(out_inst.post_reasons.is_empty());
+
+        // Legacy flattened mode (--no-preserve-instances) with 400 non-merged copies?
+        // Actually merge reduces draw calls to 1, while expanded tris are still > 250k or near floor.
+        let mut cfg_flat = JobConfig::web_profile();
+        cfg_flat.preserve_instances = false;
+        cfg_flat.merge_static_by_material = false;
+        cfg_flat.fit_web_budget = false;
+        cfg_flat.ratio = 0.95;
+        let out_flat = optimize_loaded_scene(
+            scene,
+            "hall.glb",
+            1024 * 1024,
+            &HashSet::new(),
+            &cfg_flat,
+            &CancelToken::new(),
+            &mut |_| {},
+        )
+        .unwrap();
+        assert!(out_flat.post_heavy, "unmerged flattened hall must warn as post_heavy");
+        assert!(!out_flat.post_reasons.is_empty());
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn make_rippled_sphere(
+        id: usize,
+        name: &str,
+        lat_bands: usize,
+        lon_bands: usize,
+        radius: f32,
+        ripple_amp: f32,
+        ripple_freq: f32,
+        mat_idx: usize,
+    ) -> StageMesh {
+        let mut positions = Vec::with_capacity((lat_bands + 1) * (lon_bands + 1));
+        let mut normals = Vec::with_capacity((lat_bands + 1) * (lon_bands + 1));
+        let mut uvs = Vec::with_capacity((lat_bands + 1) * (lon_bands + 1));
+        let mut indices = Vec::with_capacity(lat_bands * lon_bands * 6);
+        for i in 0..=lat_bands {
+            for j in 0..=lon_bands {
+                let u = j as f32 / lon_bands as f32;
+                let v = i as f32 / lat_bands as f32;
+                let theta = v * std::f32::consts::PI;
+                let phi = u * std::f32::consts::TAU;
+                let ripple = 1.0 + ripple_amp * (theta * ripple_freq).sin() * (phi * ripple_freq).cos();
+                let nx = theta.sin() * phi.cos();
+                let ny = theta.cos();
+                let nz = theta.sin() * phi.sin();
+                let r = radius * ripple;
+                positions.push([nx * r, ny * r + radius, nz * r]);
+                normals.push([nx, ny, nz]);
+                uvs.push([u, v]);
+            }
+        }
+        let stride = (lon_bands + 1) as u32;
+        for i in 0..lat_bands as u32 {
+            for j in 0..lon_bands as u32 {
+                let a = i * stride + j;
+                let b = a + 1;
+                let c = a + stride;
+                let d = c + 1;
+                indices.extend_from_slice(&[a, b, d, a, d, c]);
+            }
+        }
+        StageMesh {
+            id,
+            name: name.to_string(),
+            positions,
+            normals,
+            uvs,
+            uvs_1: Vec::new(),
+            tangents: Vec::new(),
+            indices,
+            material_index: Some(mat_idx),
+            has_skin_or_morph: false,
+            colors: vec![],
+        }
+    }
+
+    fn read_glb_stamp(glb_bytes: &[u8]) -> serde_json::Value {
+        let jlen = u32::from_le_bytes(glb_bytes[12..16].try_into().unwrap()) as usize;
+        let json: serde_json::Value = serde_json::from_slice(&glb_bytes[20..20 + jlen]).unwrap();
+        json["asset"]["extras"]["alphaMeshOptimizer"].clone()
+    }
+
+    fn make_multi_box_chair(id: usize, name: &str, boxes: usize, mat_idx: usize) -> StageMesh {
+        // Detached 12-tri closed cubes mimic bolted chair sub-parts that resist Pass 1 QEM,
+        // keeping expanded tris > 250k in legacy flattened mode so Passes 2..4 fire on the hero.
+        let mut positions = Vec::with_capacity(boxes * 8);
+        let mut normals = Vec::with_capacity(boxes * 8);
+        let mut uvs = Vec::with_capacity(boxes * 8);
+        let mut indices = Vec::with_capacity(boxes * 36);
+        for b in 0..boxes {
+            let ox = (b % 4) as f32 * 0.14;
+            let oy = (b / 4) as f32 * 0.14;
+            let oz = 0.0f32;
+            let s = 0.08f32;
+            let base = positions.len() as u32;
+            let verts = [
+                [ox, oy, oz],
+                [ox + s, oy, oz],
+                [ox + s, oy + s, oz],
+                [ox, oy + s, oz],
+                [ox, oy, oz + s],
+                [ox + s, oy, oz + s],
+                [ox + s, oy + s, oz + s],
+                [ox, oy + s, oz + s],
+            ];
+            for v in verts {
+                positions.push(v);
+                normals.push([0.0, 1.0, 0.0]);
+                uvs.push([v[0], v[1]]);
+            }
+            for &i in &[
+                0u32, 2, 1, 0, 3, 2,
+                4, 5, 6, 4, 6, 7,
+                0, 1, 5, 0, 5, 4,
+                3, 6, 2, 3, 7, 6,
+                0, 4, 7, 0, 7, 3,
+                1, 2, 6, 1, 6, 5,
+            ] {
+                indices.push(base + i);
+            }
+        }
+        StageMesh {
+            id,
+            name: name.to_string(),
+            positions,
+            normals,
+            uvs,
+            uvs_1: Vec::new(),
+            tangents: Vec::new(),
+            indices,
+            material_index: Some(mat_idx),
+            has_skin_or_morph: false,
+            colors: vec![],
+        }
+    }
+
+    #[test]
+    fn phase2_hero_with_repeated_instances_quality_gate_and_shape_first() {
+        // Hero statue (~4.6m tall, 16,000 tris, deep sculpted ripples) used once
+        // alongside 1,500 repeated multi-part chairs (16 detached boxes = 192 tris each -> 288k expanded tris).
+        // Mirrors LongPhung_R05.glb: default instanced budget (<= 2.5M rendered, <= 250k unique)
+        // keeps ratio at 50% so the hero stays crisp, whereas --no-preserve-instances stays > 250k
+        // after Pass 1 so Passes 2..4 crush the hero past 30 mm.
+        let hero = make_rippled_sphere(0, "HeroStatue", 80, 100, 2.0, 0.42, 10.0, 0);
+        let orig_hero_tris = hero.tri_count();
+        let prop = make_multi_box_chair(1, "BallroomChair", 24, 1);
+
+        let mut nodes = Vec::with_capacity(4001);
+        let mut root_nodes = Vec::with_capacity(4001);
+        root_nodes.push(0);
+        nodes.push(StageNode {
+            name: "HeroStatue".to_string(),
+            matrix: [
+                1.0, 0.0, 0.0, 0.0,
+                0.0, 1.0, 0.0, 0.0,
+                0.0, 0.0, 1.0, 0.0,
+                0.0, 0.0, 0.0, 1.0,
+            ],
+            mesh_index: Some(0),
+            children: vec![],
+            is_animated: false,
+            gpu_instances: vec![],
+        });
+        for i in 0..4000usize {
+            let col = (i % 80) as f32;
+            let row = (i / 80) as f32;
+            root_nodes.push(nodes.len());
+            nodes.push(StageNode {
+                name: format!("Chair_{i}"),
+                matrix: [
+                    1.0, 0.0, 0.0, 0.0,
+                    0.0, 1.0, 0.0, 0.0,
+                    0.0, 0.0, 1.0, 0.0,
+                    col * 1.2 - 30.0, 0.0, row * 1.2 + 6.0, 1.0,
+                ],
+                mesh_index: Some(1),
+                children: vec![],
+                is_animated: false,
+                gpu_instances: vec![],
+            });
+        }
+        let scene = StageScene {
+            name: "HeroAndInstances".to_string(),
+            root_nodes,
+            nodes,
+            meshes: vec![hero, prop],
+            materials: vec![
+                StageMaterial { name: "HeroMat".to_string(), ..Default::default() },
+                StageMaterial { name: "ChairMat".to_string(), ..Default::default() },
+            ],
+            textures: vec![],
+            has_animations: false,
+            warnings: vec![],
+        };
+
+        // 1. Default web_profile() (preserve_instances=true): must PASS cleanly
+        let cfg_default = JobConfig::web_profile();
+        let out_default = optimize_loaded_scene(
+            scene.clone(),
+            "hero_inst.glb",
+            4 * 1024 * 1024,
+            &HashSet::new(),
+            &cfg_default,
+            &CancelToken::new(),
+            &mut |_| {},
+        )
+        .unwrap();
+        assert_eq!(
+            out_default.quality.status,
+            QualityStatus::Ok,
+            "default instanced run should pass quality gate: {:?}",
+            out_default.quality
+        );
+        assert!(out_default.web_ready, "default run should be web_ready");
+        let stamp_default = read_glb_stamp(&out_default.glb_bytes);
+        assert_eq!(stamp_default["qualityStatus"], "ok");
+        assert_eq!(stamp_default["webReady"], true);
+
+        // 2. Legacy (--no-preserve-instances): hero gets crushed and MUST be blocked
+        let mut cfg_legacy = JobConfig::web_profile();
+        cfg_legacy.simplify_engine = SimplifyEngine::Legacy;
+        cfg_legacy.ratio = 0.5;
+        cfg_legacy.preserve_instances = false;
+        let out_legacy = optimize_loaded_scene(
+            scene.clone(),
+            "hero_inst.glb",
+            4 * 1024 * 1024,
+            &HashSet::new(),
+            &cfg_legacy,
+            &CancelToken::new(),
+            &mut |_| {},
+        )
+        .unwrap();
+        assert_eq!(
+            out_legacy.quality.status,
+            QualityStatus::Degraded,
+            "legacy flattened run should be degraded: {:?}",
+            out_legacy.quality
+        );
+        assert!(!out_legacy.web_ready, "degraded run must not be web_ready");
+        let hero_q = out_legacy
+            .quality
+            .worst_meshes
+            .iter()
+            .find(|m| m.name == "HeroStatue")
+            .expect("HeroStatue must appear in worst_meshes");
+        assert!(hero_q.degraded, "HeroStatue must be marked degraded (passes={}, after_tris={}), got {hero_q:?}", out_legacy.passes_run, out_legacy.after_tris);
+        let stamp_legacy = read_glb_stamp(&out_legacy.glb_bytes);
+        assert_eq!(stamp_legacy["qualityStatus"], "degraded");
+        assert_eq!(stamp_legacy["webReady"], false);
+
+        // 3. shape_first=true with preserve_instances=false: hero restored to exact original tris
+        let mut cfg_sf = cfg_legacy.clone();
+        cfg_sf.shape_first = true;
+        let out_sf = optimize_loaded_scene(
+            scene.clone(),
+            "hero_inst.glb",
+            4 * 1024 * 1024,
+            &HashSet::new(),
+            &cfg_sf,
+            &CancelToken::new(),
+            &mut |_| {},
+        )
+        .unwrap();
+        assert_eq!(
+            out_sf.quality.status,
+            QualityStatus::Ok,
+            "shape_first run should pass quality gate: {:?}",
+            out_sf.quality
+        );
+        let stamp_sf = read_glb_stamp(&out_sf.glb_bytes);
+        assert_eq!(stamp_sf["qualityStatus"], "ok");
+        // Verify restored hero triangle count directly from decoded output GLB
+        let tmp_path = std::env::temp_dir().join(format!(
+            "mesh_opt_sf_hero_{}.glb",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::write(&tmp_path, &out_sf.glb_bytes).unwrap();
+        let decoded_sf = load_stage_scene(&tmp_path, 256 * 1024 * 1024, &CancelToken::new()).unwrap();
+        let _ = fs::remove_file(&tmp_path);
+        let decoded_hero_tris: usize = decoded_sf
+            .meshes
+            .iter()
+            .filter(|m| m.material_index == Some(0))
+            .map(StageMesh::tri_count)
+            .sum();
+        assert_eq!(
+            decoded_hero_tris, orig_hero_tris,
+            "shape_first must restore HeroStatue to exact original triangle count"
+        );
+
+        // 4. drop_meshes removes selected mesh cleanly as informational (not degraded)
+        let mut cfg_drop = JobConfig::web_profile();
+        cfg_drop.drop_meshes.insert(1);
+        let out_drop = optimize_loaded_scene(
+            scene,
+            "hero_inst.glb",
+            4 * 1024 * 1024,
+            &HashSet::new(),
+            &cfg_drop,
+            &CancelToken::new(),
+            &mut |_| {},
+        )
+        .unwrap();
+        assert_eq!(out_drop.quality.status, QualityStatus::Ok);
+        assert_eq!(out_drop.quality.pruned_meshes.len(), 1);
+        assert_eq!(out_drop.quality.pruned_meshes[0].reason, "dropped_by_user");
+        assert!(!out_drop.quality.pruned_meshes[0].degraded);
+    }
+
+    #[test]
+    fn phase2_pre_merge_max_p95_by_material_excludes_restored_and_separates_counts() {
+        let dummy = StageMesh {
+            id: 0,
+            name: "M0".to_string(),
+            material_index: Some(0),
+            ..Default::default()
+        };
+        let mut m1 = dummy.clone();
+        m1.id = 1;
+        m1.name = "M1".to_string();
+        let mut m2 = dummy.clone();
+        m2.id = 2;
+        m2.name = "M2".to_string();
+        m2.material_index = Some(1);
+
+        let make_item = |index: usize, p95_mm: f32, post_merge: bool, restored: bool, degraded: bool| {
+            MeshQualityItem {
+                index,
+                name: format!("Mesh_{index}"),
+                orig_tris: 100,
+                opt_tris: 50,
+                world_extent_m: 1.0,
+                p50_mm: p95_mm * 0.5,
+                p95_mm,
+                p99_mm: p95_mm,
+                max_mm: p95_mm,
+                fwd_p95_mm: p95_mm,
+                rev_p95_mm: p95_mm,
+                threshold_mm: 20.0,
+                normal_p95_deg: 0.0,
+                edge_p95_mm: 0.0,
+                edge_normal_p95_deg: 0.0,
+                uv_p95: None,
+                lost_components: 0,
+                lost_minor_components: 0,
+                prior_p95_mm: 0.0,
+                unchecked_components: usize::from(index == 10),
+                area_ratio: 1.0,
+                degraded,
+                post_merge,
+                restored_original: restored,
+            }
+        };
+
+        let pre_items = vec![
+            make_item(10, 12.5, false, false, false),
+            make_item(11, 25.0, false, true, false), // restored_original -> must be excluded
+            make_item(12, 8.0, false, false, false),
+        ];
+        let by_mat = compute_pre_merge_max_p95_by_material(&[dummy, m1, m2], &[10, 11, 12], &pre_items);
+        assert_eq!(by_mat.get(&Some(0)).copied(), Some(12.5));
+        assert_eq!(by_mat.get(&Some(1)).copied(), Some(8.0));
+
+        let mut all = pre_items;
+        all.push(make_item(0, 31.0, true, false, true)); // post-merge degraded chunk
+        let report = build_quality_report(all, Vec::new(), 5);
+        assert_eq!(report.status, QualityStatus::Degraded);
+        assert_eq!(report.measured_mesh_count, 3, "N/M denominator must count original meshes only");
+        assert_eq!(report.degraded_mesh_count, 0, "post-merge chunks must not inflate original degraded count");
+        assert_eq!(report.post_merge_measured_count, 1);
+        assert_eq!(report.post_merge_degraded_count, 1);
+        assert_eq!(report.unchecked_components, 1);
+    }
+
+    #[test]
+    fn drop_meshes_with_world_error_dedup_produces_unique_quality_indices() {
+        let make_prism = |offset: [f32; 3]| -> StageMesh {
+            let base: [[f32; 3]; 6] = [
+                [0.0, 0.0, 0.0],
+                [0.30, 0.0, 0.0],
+                [0.05, 0.0, 0.18],
+                [0.02, 0.45, 0.01],
+                [0.22, 0.35, 0.03],
+                [0.04, 0.28, 0.14],
+            ];
+            let tris: [u32; 24] = [
+                0, 2, 1, 3, 4, 5, 0, 1, 4, 0, 4, 3, 1, 2, 5, 1, 5, 4, 2, 0, 3, 2, 3, 5,
+            ];
+            let positions: Vec<[f32; 3]> = base
+                .iter()
+                .map(|p| [p[0] + offset[0], p[1] + offset[1], p[2] + offset[2]])
+                .collect();
+            let normals = vec![[0.0, 1.0, 0.0]; 6];
+            let uvs = (0..6).map(|i| [i as f32 * 0.1, (i % 2) as f32 * 0.5]).collect();
+            StageMesh {
+                id: 0,
+                name: "Prism".to_string(),
+                positions,
+                normals,
+                uvs,
+                indices: tris.to_vec(),
+                material_index: Some(0),
+                ..Default::default()
+            }
+        };
+        let mut combined_pos = Vec::new();
+        let mut combined_nrm = Vec::new();
+        let mut combined_uv = Vec::new();
+        let mut combined_idx = Vec::new();
+        for k in 0..4 {
+            let p = make_prism([k as f32 * 1.5, 0.0, 0.0]);
+            let b = combined_pos.len() as u32;
+            combined_pos.extend(p.positions);
+            combined_nrm.extend(p.normals);
+            combined_uv.extend(p.uvs);
+            combined_idx.extend(p.indices.into_iter().map(|i| i + b));
+        }
+        let drop_me = StageMesh {
+            id: 0,
+            name: "DropMe".to_string(),
+            positions: vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+            normals: vec![[0.0, 0.0, 1.0]; 3],
+            uvs: vec![[0.0, 0.0]; 3],
+            indices: vec![0, 1, 2],
+            material_index: Some(0),
+            ..Default::default()
+        };
+        let dedup_mesh = StageMesh {
+            id: 1,
+            name: "DedupPrisms".to_string(),
+            positions: combined_pos,
+            normals: combined_nrm,
+            uvs: combined_uv,
+            indices: combined_idx,
+            material_index: Some(0),
+            ..Default::default()
+        };
+        let scene = StageScene {
+            name: "DropDedup".to_string(),
+            root_nodes: vec![0, 1],
+            nodes: vec![
+                StageNode {
+                    name: "DropNode".to_string(),
+                    mesh_index: Some(0),
+                    ..Default::default()
+                },
+                StageNode {
+                    name: "DedupNode".to_string(),
+                    mesh_index: Some(1),
+                    ..Default::default()
+                },
+            ],
+            meshes: vec![drop_me, dedup_mesh],
+            materials: vec![StageMaterial::default()],
+            textures: vec![],
+            has_animations: false,
+            warnings: vec![],
+        };
+        let mut cfg = JobConfig::web_profile();
+        cfg.drop_meshes = HashSet::from([0]);
+        cfg.instance_min_count = 3;
+        cfg.merge_static_by_material = false;
+        let out = optimize_loaded_scene(
+            scene,
+            "drop_dedup.glb",
+            1024,
+            &HashSet::new(),
+            &cfg,
+            &CancelToken::new(),
+            &mut |_| {},
+        )
+        .unwrap();
+        let mut seen = HashSet::new();
+        for item in &out.quality.worst_meshes {
+            assert!(
+                seen.insert(item.index),
+                "duplicate quality index {} found in worst_meshes: {:?}",
+                item.index,
+                out.quality.worst_meshes
+            );
+        }
+        let mut pruned_seen = HashSet::new();
+        for p in &out.quality.pruned_meshes {
+            assert!(
+                pruned_seen.insert(p.index),
+                "duplicate pruned index {}",
+                p.index
+            );
+        }
+        assert!(out.warnings.iter().any(|w| w.contains("Deduplicated")));
     }
 }

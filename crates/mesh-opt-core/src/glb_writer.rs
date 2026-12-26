@@ -460,6 +460,7 @@ pub fn encode_glb_with_options(
         }
         let has_uv1 = !mesh.uvs_1.is_empty();
         let has_tan = !mesh.tangents.is_empty();
+        let has_col = !mesh.colors.is_empty() && mesh.colors.len() == v_count;
 
         let (pos_bv, nrm_bv, uv_bv, uv1_bv_opt, tan_bv_opt, idx_bv, idx_component_type) =
             if use_meshopt {
@@ -678,6 +679,27 @@ pub fn encode_glb_with_options(
             acc
         });
 
+        let col_acc_opt = if has_col {
+            let mut col_raw = Vec::with_capacity(v_count * 16);
+            for c in &mesh.colors {
+                col_raw.extend_from_slice(&c[0].to_le_bytes());
+                col_raw.extend_from_slice(&c[1].to_le_bytes());
+                col_raw.extend_from_slice(&c[2].to_le_bytes());
+                col_raw.extend_from_slice(&c[3].to_le_bytes());
+            }
+            let col_bv = add_raw_view(&mut bin, &mut buffer_views, col_raw, 34962);
+            let acc = accessors.len();
+            accessors.push(json!({
+                "bufferView": col_bv,
+                "componentType": 5126,
+                "count": v_count,
+                "type": "VEC4"
+            }));
+            Some(acc)
+        } else {
+            None
+        };
+
         let idx_acc = accessors.len();
         accessors.push(json!({
             "bufferView": idx_bv,
@@ -701,6 +723,9 @@ pub fn encode_glb_with_options(
         if let Some(tan_acc) = tan_acc_opt {
             attrs_obj.insert("TANGENT".to_string(), json!(tan_acc));
         }
+        if let Some(col_acc) = col_acc_opt {
+            attrs_obj.insert("COLOR_0".to_string(), json!(col_acc));
+        }
 
         gltf_meshes.push(json!({
             "name": mesh.name,
@@ -714,6 +739,7 @@ pub fn encode_glb_with_options(
     }
 
     // 4. Preserve scene hierarchy & instancing when nodes exist, else emit flat nodes
+    let mut has_gpu_instancing = false;
     let mut gltf_nodes: Vec<Value> = Vec::new();
     let roots: Vec<usize> = if scene.nodes.is_empty() {
         for (mi, m) in scene.meshes.iter().enumerate() {
@@ -733,6 +759,60 @@ pub fn encode_glb_with_options(
             if let Some(mi) = nd.mesh_index {
                 if mi < gltf_meshes.len() {
                     obj.insert("mesh".to_string(), json!(mi));
+                    if !nd.gpu_instances.is_empty() {
+                        let ic = nd.gpu_instances.len();
+                        let mut t_raw = Vec::with_capacity(ic * 12);
+                        let mut r_raw = Vec::with_capacity(ic * 16);
+                        let mut s_raw = Vec::with_capacity(ic * 12);
+                        for inst in &nd.gpu_instances {
+                            for v in inst.translation {
+                                t_raw.extend_from_slice(&v.to_le_bytes());
+                            }
+                            for v in inst.rotation {
+                                r_raw.extend_from_slice(&v.to_le_bytes());
+                            }
+                            for v in inst.scale {
+                                s_raw.extend_from_slice(&v.to_le_bytes());
+                            }
+                        }
+                        let t_bv = add_raw_view(&mut bin, &mut buffer_views, t_raw, 34962);
+                        let r_bv = add_raw_view(&mut bin, &mut buffer_views, r_raw, 34962);
+                        let s_bv = add_raw_view(&mut bin, &mut buffer_views, s_raw, 34962);
+                        let t_acc = accessors.len();
+                        accessors.push(json!({
+                            "bufferView": t_bv,
+                            "componentType": 5126,
+                            "count": ic,
+                            "type": "VEC3"
+                        }));
+                        let r_acc = accessors.len();
+                        accessors.push(json!({
+                            "bufferView": r_bv,
+                            "componentType": 5126,
+                            "count": ic,
+                            "type": "VEC4"
+                        }));
+                        let s_acc = accessors.len();
+                        accessors.push(json!({
+                            "bufferView": s_bv,
+                            "componentType": 5126,
+                            "count": ic,
+                            "type": "VEC3"
+                        }));
+                        obj.insert(
+                            "extensions".to_string(),
+                            json!({
+                                "EXT_mesh_gpu_instancing": {
+                                    "attributes": {
+                                        "TRANSLATION": t_acc,
+                                        "ROTATION": r_acc,
+                                        "SCALE": s_acc
+                                    }
+                                }
+                            }),
+                        );
+                        has_gpu_instancing = true;
+                    }
                 }
             }
             if !nd.children.is_empty() {
@@ -748,8 +828,14 @@ pub fn encode_glb_with_options(
     };
 
     let mut ext_used: Vec<&str> = Vec::new();
+    let mut ext_req: Vec<&str> = Vec::new();
     if use_meshopt {
         ext_used.push("EXT_meshopt_compression");
+        ext_req.push("EXT_meshopt_compression");
+    }
+    if has_gpu_instancing {
+        ext_used.push("EXT_mesh_gpu_instancing");
+        ext_req.push("EXT_mesh_gpu_instancing");
     }
     if tex_registry.has_webp {
         ext_used.push("EXT_texture_webp");
@@ -804,11 +890,11 @@ pub fn encode_glb_with_options(
             .unwrap()
             .insert("extensionsUsed".to_string(), json!(ext_used));
     }
-    if use_meshopt {
-        gltf_root.as_object_mut().unwrap().insert(
-            "extensionsRequired".to_string(),
-            json!(["EXT_meshopt_compression"]),
-        );
+    if !ext_req.is_empty() {
+        gltf_root
+            .as_object_mut()
+            .unwrap()
+            .insert("extensionsRequired".to_string(), json!(ext_req));
     }
     if !tex_registry.samplers.is_empty() {
         gltf_root
@@ -987,6 +1073,7 @@ mod tests {
                 mesh_index: Some(0),
                 children: vec![],
                 is_animated: false,
+                gpu_instances: vec![],
             }],
             meshes: vec![StageMesh {
                 id: 0,
@@ -996,6 +1083,7 @@ mod tests {
                 uvs,
                 uvs_1: vec![],
                 tangents: vec![],
+                colors: vec![],
                 indices,
                 material_index: Some(0),
                 has_skin_or_morph: false,

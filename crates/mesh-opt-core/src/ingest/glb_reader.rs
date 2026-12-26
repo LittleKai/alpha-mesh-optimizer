@@ -1,8 +1,8 @@
 use crate::ingest::resolve_safe_relative_path;
 use crate::meshopt_facade::decode_gltf_buffer;
 use crate::types::{
-    fnv1a_64, AlphaMode, CancelToken, OptError, StageMaterial, StageMesh, StageNode,
-    StageSampler, StageScene, TexturePayload, TextureSlotInfo, TextureTransformInfo,
+    fnv1a_64, AlphaMode, CancelToken, GpuInstanceTrs, OptError, StageMaterial, StageMesh,
+    StageNode, StageSampler, StageScene, TexturePayload, TextureSlotInfo, TextureTransformInfo,
     MAX_MESHOPT_TOTAL_BYTES, MAX_MESHOPT_VIEW_BYTES, MAX_TEXTURE_DIMENSION,
     MAX_TEXTURE_RGBA_BYTES,
 };
@@ -341,6 +341,25 @@ fn compute_area_weighted_normals(positions: &[[f32; 3]], indices: &[u32]) -> Vec
     nrms
 }
 
+fn is_supported_required_extension(ext: &str) -> bool {
+    matches!(
+        ext,
+        "EXT_meshopt_compression"
+            | "EXT_texture_webp"
+            | "KHR_texture_transform"
+            | "EXT_mesh_gpu_instancing"
+            | "KHR_mesh_quantization"
+            | "KHR_lights_punctual"
+            | "KHR_xmp_json_ld"
+            | "KHR_xmp"
+    ) || ext.starts_with("KHR_materials_")
+}
+
+fn is_stripped_on_export_extension(ext: &str) -> bool {
+    ext.starts_with("KHR_materials_")
+        || matches!(ext, "KHR_lights_punctual" | "KHR_xmp_json_ld" | "KHR_xmp")
+}
+
 pub fn load_gltf_or_glb(path: &Path, cancel: &CancelToken) -> Result<StageScene, OptError> {
     cancel.check()?;
     let file_bytes = fs::read(path)?;
@@ -362,6 +381,23 @@ pub fn load_gltf_or_glb(path: &Path, cancel: &CancelToken) -> Result<StageScene,
     {
         if ext == "KHR_draco_mesh_compression" || ext == "KHR_texture_basisu" {
             return Err(OptError::ForbiddenGltfExtension(ext.to_string()));
+        }
+    }
+
+    let mut stripped_exts: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    for ext in gltf.document.extensions_required() {
+        if !is_supported_required_extension(ext) {
+            return Err(OptError::Ingest(format!(
+                "Unsupported required glTF extension '{ext}': re-export without '{ext}' to prevent silent geometry loss."
+            )));
+        }
+        if is_stripped_on_export_extension(ext) {
+            stripped_exts.insert(ext.to_string());
+        }
+    }
+    for ext in gltf.document.extensions_used() {
+        if is_stripped_on_export_extension(ext) {
+            stripped_exts.insert(ext.to_string());
         }
     }
 
@@ -751,9 +787,19 @@ pub fn load_gltf_or_glb(path: &Path, cancel: &CancelToken) -> Result<StageScene,
 
             let normals = if let Some(nrm_acc) = prim.get(&gltf::Semantic::Normals) {
                 let n_flat = read_accessor_floats(&nrm_acc, &buffers, &decoded_views)?;
+                let is_quantized = nrm_acc.data_type() != gltf::accessor::DataType::F32;
                 let mut n = Vec::with_capacity(v_count);
                 for &[nx, ny, nz] in n_flat.as_chunks::<3>().0 {
-                    n.push([nx, ny, nz]);
+                    if is_quantized {
+                        let len = (nx * nx + ny * ny + nz * nz).sqrt();
+                        if len.is_finite() && len > 1e-6 {
+                            n.push([nx / len, ny / len, nz / len]);
+                        } else {
+                            n.push([0.0, 1.0, 0.0]);
+                        }
+                    } else {
+                        n.push([nx, ny, nz]);
+                    }
                 }
                 n
             } else {
@@ -808,6 +854,31 @@ pub fn load_gltf_or_glb(path: &Path, cancel: &CancelToken) -> Result<StageScene,
                 Vec::new()
             };
 
+            let colors = if let Some(col_acc) = prim.get(&gltf::Semantic::Colors(0)) {
+                if col_acc.count() == v_count {
+                    match col_acc.dimensions() {
+                        gltf::accessor::Dimensions::Vec4 => {
+                            let c_flat = read_accessor_floats(&col_acc, &buffers, &decoded_views)?;
+                            c_flat.as_chunks::<4>().0.to_vec()
+                        }
+                        gltf::accessor::Dimensions::Vec3 => {
+                            let c_flat = read_accessor_floats(&col_acc, &buffers, &decoded_views)?;
+                            c_flat
+                                .as_chunks::<3>()
+                                .0
+                                .iter()
+                                .map(|&[r, g, b]| [r, g, b, 1.0])
+                                .collect()
+                        }
+                        _ => Vec::new(),
+                    }
+                } else {
+                    Vec::new()
+                }
+            } else {
+                Vec::new()
+            };
+
             let has_skin_or_morph = prim.morph_targets().len() > 0
                 || prim.get(&gltf::Semantic::Joints(0)).is_some();
             if has_skin_or_morph {
@@ -828,6 +899,7 @@ pub fn load_gltf_or_glb(path: &Path, cancel: &CancelToken) -> Result<StageScene,
                 uvs,
                 uvs_1,
                 tangents,
+                colors,
                 indices: tri_indices,
                 material_index: prim.material().index().or(Some(0)),
                 has_skin_or_morph,
@@ -837,7 +909,9 @@ pub fn load_gltf_or_glb(path: &Path, cancel: &CancelToken) -> Result<StageScene,
         mesh_prim_map.insert(g_mesh.index(), prim_indices);
     }
 
-    // Build StageNode hierarchy preserving transforms & mesh instancing
+    // Build StageNode hierarchy preserving transforms & mesh instancing (including EXT_mesh_gpu_instancing)
+    let accessors_vec: Vec<gltf::Accessor<'_>> = gltf.accessors().collect();
+    const MAX_GPU_INSTANCES_PER_NODE: usize = 500_000;
     let mut nodes: Vec<StageNode> = Vec::with_capacity(gltf.nodes().len());
     for nd in gltf.nodes() {
         let m4 = nd.transform().matrix();
@@ -851,6 +925,121 @@ pub fn load_gltf_or_glb(path: &Path, cancel: &CancelToken) -> Result<StageScene,
         if nd.skin().is_some() {
             has_morph_or_skin = true;
         }
+        let mut gpu_instances = Vec::new();
+        if let Some(ext_inst) = nd.extensions().and_then(|e| e.get("EXT_mesh_gpu_instancing")) {
+            let attrs = ext_inst
+                .get("attributes")
+                .and_then(|v| v.as_object())
+                .ok_or_else(|| {
+                    OptError::Ingest(format!(
+                        "EXT_mesh_gpu_instancing on node {} missing 'attributes' object.",
+                        nd.index()
+                    ))
+                })?;
+            let get_acc = |key: &str, expected: gltf::accessor::Dimensions| -> Result<Option<(usize, Vec<f32>)>, OptError> {
+                let Some(val) = attrs.get(key) else {
+                    return Ok(None);
+                };
+                let acc_idx = val.as_u64().ok_or_else(|| {
+                    OptError::Ingest(format!(
+                        "EXT_mesh_gpu_instancing '{key}' on node {} is not an accessor index.",
+                        nd.index()
+                    ))
+                })? as usize;
+                let acc = accessors_vec.get(acc_idx).ok_or_else(|| {
+                    OptError::Ingest(format!(
+                        "EXT_mesh_gpu_instancing '{key}' accessor {acc_idx} out of bounds."
+                    ))
+                })?;
+                if acc.dimensions() != expected {
+                    return Err(OptError::Ingest(format!(
+                        "EXT_mesh_gpu_instancing '{key}' on node {} has invalid dimension {:?} (expected {expected:?}).",
+                        nd.index(),
+                        acc.dimensions()
+                    )));
+                }
+                let cnt = acc.count();
+                if cnt == 0 || cnt > MAX_GPU_INSTANCES_PER_NODE {
+                    return Err(OptError::Ingest(format!(
+                        "EXT_mesh_gpu_instancing '{key}' on node {} has invalid instance count {cnt}.",
+                        nd.index()
+                    )));
+                }
+                let floats = read_accessor_floats(acc, &buffers, &decoded_views)?;
+                Ok(Some((cnt, floats)))
+            };
+            let t_opt = get_acc("TRANSLATION", gltf::accessor::Dimensions::Vec3)?;
+            let r_opt = get_acc("ROTATION", gltf::accessor::Dimensions::Vec4)?;
+            let s_opt = get_acc("SCALE", gltf::accessor::Dimensions::Vec3)?;
+            let counts: Vec<usize> = [
+                t_opt.as_ref().map(|x| x.0),
+                r_opt.as_ref().map(|x| x.0),
+                s_opt.as_ref().map(|x| x.0),
+            ]
+            .into_iter()
+            .flatten()
+            .collect();
+            let Some(&inst_count) = counts.first() else {
+                return Err(OptError::Ingest(format!(
+                    "EXT_mesh_gpu_instancing on node {} has no TRANSLATION/ROTATION/SCALE attributes.",
+                    nd.index()
+                )));
+            };
+            if counts.iter().any(|&c| c != inst_count) {
+                return Err(OptError::Ingest(format!(
+                    "EXT_mesh_gpu_instancing on node {} has mismatched attribute accessor counts.",
+                    nd.index()
+                )));
+            }
+            gpu_instances.reserve(inst_count);
+            for k in 0..inst_count {
+                let translation = match &t_opt {
+                    Some((_, d)) => {
+                        let [x, y, z] = [d[k * 3], d[k * 3 + 1], d[k * 3 + 2]];
+                        if x.is_finite() && y.is_finite() && z.is_finite() {
+                            [x, y, z]
+                        } else {
+                            return Err(OptError::Ingest(format!(
+                                "EXT_mesh_gpu_instancing TRANSLATION contains non-finite value on node {}.",
+                                nd.index()
+                            )));
+                        }
+                    }
+                    None => [0.0, 0.0, 0.0],
+                };
+                let rotation = match &r_opt {
+                    Some((_, d)) => {
+                        let [qx, qy, qz, qw] = [d[k * 4], d[k * 4 + 1], d[k * 4 + 2], d[k * 4 + 3]];
+                        let qlen = (qx * qx + qy * qy + qz * qz + qw * qw).sqrt();
+                        if qlen.is_finite() && qlen > 1e-8 {
+                            [qx / qlen, qy / qlen, qz / qlen, qw / qlen]
+                        } else {
+                            [0.0, 0.0, 0.0, 1.0]
+                        }
+                    }
+                    None => [0.0, 0.0, 0.0, 1.0],
+                };
+                let scale = match &s_opt {
+                    Some((_, d)) => {
+                        let [sx, sy, sz] = [d[k * 3], d[k * 3 + 1], d[k * 3 + 2]];
+                        if sx.is_finite() && sy.is_finite() && sz.is_finite() {
+                            [sx, sy, sz]
+                        } else {
+                            return Err(OptError::Ingest(format!(
+                                "EXT_mesh_gpu_instancing SCALE contains non-finite value on node {}.",
+                                nd.index()
+                            )));
+                        }
+                    }
+                    None => [1.0, 1.0, 1.0],
+                };
+                gpu_instances.push(GpuInstanceTrs {
+                    translation,
+                    rotation,
+                    scale,
+                });
+            }
+        }
         let children: Vec<usize> = nd.children().map(|c| c.index()).collect();
         nodes.push(StageNode {
             name: nd
@@ -861,6 +1050,7 @@ pub fn load_gltf_or_glb(path: &Path, cancel: &CancelToken) -> Result<StageScene,
             mesh_index: None,
             children,
             is_animated: is_anim,
+            gpu_instances,
         });
     }
 
@@ -880,6 +1070,11 @@ pub fn load_gltf_or_glb(path: &Path, cancel: &CancelToken) -> Result<StageScene,
             continue;
         }
         let is_anim = nodes[nd.index()].is_animated;
+        let inst_clone = if prims.len() > 1 {
+            nodes[nd.index()].gpu_instances.clone()
+        } else {
+            Vec::new()
+        };
         if is_anim {
             for &mi in prims {
                 meshes[mi].has_skin_or_morph = true;
@@ -894,6 +1089,7 @@ pub fn load_gltf_or_glb(path: &Path, cancel: &CancelToken) -> Result<StageScene,
                 mesh_index: Some(extra_mi),
                 children: Vec::new(),
                 is_animated: is_anim,
+                gpu_instances: inst_clone.clone(),
             });
             nodes[nd.index()].children.push(child_idx);
         }
@@ -907,6 +1103,13 @@ pub fn load_gltf_or_glb(path: &Path, cancel: &CancelToken) -> Result<StageScene,
 
     let has_animations = gltf.animations().len() > 0 || has_morph_or_skin;
     let mut warnings = Vec::new();
+    if !stripped_exts.is_empty() {
+        let joined: Vec<&str> = stripped_exts.iter().map(String::as_str).collect();
+        warnings.push(format!(
+            "Input uses glTF extension(s) not preserved on export ({}): geometry is preserved, but those material/lighting extension properties are stripped in the output GLB.",
+            joined.join(", ")
+        ));
+    }
     if has_animations {
         warnings.push(
             "Input contains skins/animations/morph targets: T1 v1.0 targets static architectural stages and hard-locks animated meshes without preserving skeletal animation tracks."
@@ -962,6 +1165,7 @@ mod tests {
                 mesh_index: Some(0),
                 children: vec![],
                 is_animated: false,
+                gpu_instances: vec![],
             }],
             meshes: vec![StageMesh {
                 id: 0,
@@ -971,6 +1175,7 @@ mod tests {
                 uvs: vec![[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]],
                 uvs_1: vec![],
                 tangents: vec![],
+                colors: vec![],
                 indices: vec![0, 1, 2],
                 material_index: Some(0),
                 has_skin_or_morph: false,
@@ -1098,6 +1303,238 @@ mod tests {
         assert!(tr.offset.iter().all(|v| v.is_finite()) && tr.rotation.is_finite() && tr.scale.iter().all(|v| v.is_finite()));
         assert_eq!(tr.offset, [0.0, 0.25]);
         assert_eq!(tr.scale, [1.0, 2.0]);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn phase4_ext_mesh_gpu_instancing_roundtrip_and_unknown_required_ext_rejected() {
+        let dir = std::env::temp_dir().join("alpha_mesh_opt_phase4_inst_rt");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        // 1. Unknown extensionsRequired MUST fail clearly instead of silently dropping geometry
+        let bad_ext_path = dir.join("unknown_req.gltf");
+        fs::write(
+            &bad_ext_path,
+            r#"{
+                "asset": {"version": "2.0"},
+                "extensionsUsed": ["EXT_made_up_geometry"],
+                "extensionsRequired": ["EXT_made_up_geometry"],
+                "buffers": [],
+                "meshes": []
+            }"#,
+        )
+        .unwrap();
+        let err = load_gltf_or_glb(&bad_ext_path, &CancelToken::new()).unwrap_err();
+        assert!(
+            matches!(&err, OptError::Ingest(msg) if msg.contains("EXT_made_up_geometry")),
+            "Expected Ingest error naming EXT_made_up_geometry, got: {err:?}"
+        );
+
+        // 2. EXT_mesh_gpu_instancing with normalized I16 ROTATION roundtrips through reader + writer
+        let pos: [f32; 9] = [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0];
+        let idx: [u16; 3] = [0, 1, 2];
+        let tr: [f32; 9] = [0.0, 0.0, 0.0, 2.0, 0.0, 0.0, 4.0, 1.0, 0.0];
+        // Normalized I16 quaternions: identity, 90deg Y, identity
+        let s2 = (std::f32::consts::FRAC_1_SQRT_2 * 32767.0).round() as i16;
+        let rot_i16: [i16; 12] = [0, 0, 0, 32767, 0, s2, 0, s2, 0, 0, 0, 32767];
+        let sc: [f32; 9] = [1.0, 1.0, 1.0, 2.0, 2.0, 2.0, -1.0, 1.0, 1.0];
+
+        let mut bin = Vec::new();
+        let push_aligned = |bin: &mut Vec<u8>, bytes: &[u8]| -> (usize, usize) {
+            while !bin.len().is_multiple_of(4) {
+                bin.push(0);
+            }
+            let off = bin.len();
+            bin.extend_from_slice(bytes);
+            (off, bytes.len())
+        };
+        let to_bytes_f32 = |s: &[f32]| -> Vec<u8> { s.iter().flat_map(|f| f.to_le_bytes()).collect() };
+        let to_bytes_u16 = |s: &[u16]| -> Vec<u8> { s.iter().flat_map(|v| v.to_le_bytes()).collect() };
+        let to_bytes_i16 = |s: &[i16]| -> Vec<u8> { s.iter().flat_map(|v| v.to_le_bytes()).collect() };
+
+        let (p_o, p_l) = push_aligned(&mut bin, &to_bytes_f32(&pos));
+        let (i_o, i_l) = push_aligned(&mut bin, &to_bytes_u16(&idx));
+        let (t_o, t_l) = push_aligned(&mut bin, &to_bytes_f32(&tr));
+        let (r_o, r_l) = push_aligned(&mut bin, &to_bytes_i16(&rot_i16));
+        let (s_o, s_l) = push_aligned(&mut bin, &to_bytes_f32(&sc));
+        use base64::Engine;
+        let b64 = base64::engine::general_purpose::STANDARD.encode(&bin);
+
+        let inst_path = dir.join("inst_i16.gltf");
+        let gltf_json = format!(
+            r#"{{
+                "asset": {{"version": "2.0"}},
+                "extensionsUsed": ["EXT_mesh_gpu_instancing"],
+                "extensionsRequired": ["EXT_mesh_gpu_instancing"],
+                "buffers": [{{"uri": "data:application/octet-stream;base64,{b64}", "byteLength": {}}}],
+                "bufferViews": [
+                    {{"buffer": 0, "byteOffset": {p_o}, "byteLength": {p_l}}},
+                    {{"buffer": 0, "byteOffset": {i_o}, "byteLength": {i_l}}},
+                    {{"buffer": 0, "byteOffset": {t_o}, "byteLength": {t_l}}},
+                    {{"buffer": 0, "byteOffset": {r_o}, "byteLength": {r_l}}},
+                    {{"buffer": 0, "byteOffset": {s_o}, "byteLength": {s_l}}}
+                ],
+                "accessors": [
+                    {{"bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3"}},
+                    {{"bufferView": 1, "componentType": 5123, "count": 3, "type": "SCALAR"}},
+                    {{"bufferView": 2, "componentType": 5126, "count": 3, "type": "VEC3"}},
+                    {{"bufferView": 3, "componentType": 5122, "normalized": true, "count": 3, "type": "VEC4"}},
+                    {{"bufferView": 4, "componentType": 5126, "count": 3, "type": "VEC3"}}
+                ],
+                "meshes": [{{"name": "Tri", "primitives": [{{"attributes": {{"POSITION": 0}}, "indices": 1}}]}}],
+                "nodes": [{{
+                    "name": "InstTri",
+                    "mesh": 0,
+                    "extensions": {{
+                        "EXT_mesh_gpu_instancing": {{
+                            "attributes": {{"TRANSLATION": 2, "ROTATION": 3, "SCALE": 4}}
+                        }}
+                    }}
+                }}],
+                "scenes": [{{"nodes": [0]}}],
+                "scene": 0
+            }}"#,
+            bin.len()
+        );
+        fs::write(&inst_path, gltf_json).unwrap();
+
+        let scene = load_gltf_or_glb(&inst_path, &CancelToken::new()).unwrap();
+        assert_eq!(scene.nodes[0].gpu_instances.len(), 3);
+        assert_eq!(scene.nodes[0].gpu_instances[1].translation, [2.0, 0.0, 0.0]);
+        assert!((scene.nodes[0].gpu_instances[1].rotation[1] - std::f32::consts::FRAC_1_SQRT_2).abs() < 1e-3);
+        assert_eq!(scene.nodes[0].gpu_instances[2].scale, [-1.0, 1.0, 1.0]);
+
+        // Re-export with Meshopt + EXT_mesh_gpu_instancing and re-read
+        let out_bytes = encode_scene_glb(&scene, &[]).unwrap();
+        let out_path = dir.join("roundtrip.glb");
+        fs::write(&out_path, &out_bytes).unwrap();
+        let reloaded = load_gltf_or_glb(&out_path, &CancelToken::new()).unwrap();
+        assert_eq!(reloaded.nodes[0].gpu_instances.len(), 3);
+        assert_eq!(reloaded.nodes[0].gpu_instances[2].scale, [-1.0, 1.0, 1.0]);
+        assert!((reloaded.nodes[0].gpu_instances[1].rotation[3] - std::f32::consts::FRAC_1_SQRT_2).abs() < 1e-3);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn phase4b_accepts_quantization_normalized_and_unnormalized_plus_material_light_exts() {
+        use base64::Engine;
+        let dir = std::env::temp_dir().join("alpha_mesh_opt_phase4b_exts");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let push_aligned = |bin: &mut Vec<u8>, bytes: &[u8]| -> (usize, usize) {
+            while !bin.len().is_multiple_of(4) {
+                bin.push(0);
+            }
+            let off = bin.len();
+            bin.extend_from_slice(bytes);
+            (off, bytes.len())
+        };
+
+        // 1. KHR_mesh_quantization with:
+        //    - Mesh 0: normalized I16 POSITION (stride 8) + normalized I8 NORMAL (stride 4) + normalized U16 TEXCOORD_0
+        //    - Mesh 1: unnormalized I16 POSITION (normalized: false, stride 8) + unnormalized U16 TEXCOORD_0
+        //    - Mesh 2: unnormalized U8 POSITION (normalized: false, stride 4)
+        //    - Mesh 3: unnormalized I8 POSITION (normalized: false, stride 4)
+        let mut bin = Vec::new();
+        let pos_i16_norm: [i16; 12] = [0, 0, 0, 0, 32767, 0, 0, 0, 0, 32767, 0, 0];
+        let nrm_i8_norm: [i8; 12] = [0, 0, 127, 0, 0, 0, 127, 0, 0, 0, 127, 0];
+        let uv_u16_norm: [u16; 6] = [0, 0, 65535, 0, 0, 65535];
+        let pos_i16_raw: [i16; 12] = [-100, 0, 0, 0, 300, 0, 0, 0, 0, 200, 50, 0];
+        let uv_u16_raw: [u16; 6] = [0, 0, 2, 0, 0, 3];
+        let pos_u8_raw: [u8; 12] = [0, 0, 0, 0, 10, 0, 0, 0, 0, 20, 0, 0];
+        let pos_i8_raw: [i8; 12] = [-5, 0, 0, 0, 15, 0, 0, 0, 0, 25, 0, 0];
+        let idx: [u16; 3] = [0, 1, 2];
+
+        let (p0_o, p0_l) = push_aligned(&mut bin, &pos_i16_norm.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>());
+        let (n0_o, n0_l) = push_aligned(&mut bin, &nrm_i8_norm.iter().map(|&v| v as u8).collect::<Vec<_>>());
+        let (u0_o, u0_l) = push_aligned(&mut bin, &uv_u16_norm.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>());
+        let (p1_o, p1_l) = push_aligned(&mut bin, &pos_i16_raw.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>());
+        let (u1_o, u1_l) = push_aligned(&mut bin, &uv_u16_raw.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>());
+        let (p2_o, p2_l) = push_aligned(&mut bin, &pos_u8_raw);
+        let (p3_o, p3_l) = push_aligned(&mut bin, &pos_i8_raw.iter().map(|&v| v as u8).collect::<Vec<_>>());
+        let (ix_o, ix_l) = push_aligned(&mut bin, &idx.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>());
+
+        let b64 = base64::engine::general_purpose::STANDARD.encode(&bin);
+        let q_path = dir.join("quant_all.gltf");
+        fs::write(
+            &q_path,
+            format!(
+                r#"{{
+                    "asset": {{"version": "2.0"}},
+                    "extensionsUsed": ["KHR_mesh_quantization", "KHR_materials_unlit", "KHR_materials_ior", "KHR_lights_punctual"],
+                    "extensionsRequired": ["KHR_mesh_quantization", "KHR_materials_unlit", "KHR_materials_ior", "KHR_lights_punctual"],
+                    "buffers": [{{"uri": "data:application/octet-stream;base64,{b64}", "byteLength": {}}}],
+                    "bufferViews": [
+                        {{"buffer": 0, "byteOffset": {p0_o}, "byteLength": {p0_l}, "byteStride": 8}},
+                        {{"buffer": 0, "byteOffset": {n0_o}, "byteLength": {n0_l}, "byteStride": 4}},
+                        {{"buffer": 0, "byteOffset": {u0_o}, "byteLength": {u0_l}}},
+                        {{"buffer": 0, "byteOffset": {p1_o}, "byteLength": {p1_l}, "byteStride": 8}},
+                        {{"buffer": 0, "byteOffset": {u1_o}, "byteLength": {u1_l}}},
+                        {{"buffer": 0, "byteOffset": {p2_o}, "byteLength": {p2_l}, "byteStride": 4}},
+                        {{"buffer": 0, "byteOffset": {p3_o}, "byteLength": {p3_l}, "byteStride": 4}},
+                        {{"buffer": 0, "byteOffset": {ix_o}, "byteLength": {ix_l}}}
+                    ],
+                    "accessors": [
+                        {{"bufferView": 0, "componentType": 5122, "normalized": true, "count": 3, "type": "VEC3"}},
+                        {{"bufferView": 1, "componentType": 5120, "normalized": true, "count": 3, "type": "VEC3"}},
+                        {{"bufferView": 2, "componentType": 5123, "normalized": true, "count": 3, "type": "VEC2"}},
+                        {{"bufferView": 3, "componentType": 5122, "normalized": false, "count": 3, "type": "VEC3"}},
+                        {{"bufferView": 4, "componentType": 5123, "normalized": false, "count": 3, "type": "VEC2"}},
+                        {{"bufferView": 5, "componentType": 5121, "normalized": false, "count": 3, "type": "VEC3"}},
+                        {{"bufferView": 6, "componentType": 5120, "normalized": false, "count": 3, "type": "VEC3"}},
+                        {{"bufferView": 7, "componentType": 5123, "count": 3, "type": "SCALAR"}}
+                    ],
+                    "materials": [{{
+                        "pbrMetallicRoughness": {{"baseColorFactor": [1, 1, 1, 1]}},
+                        "extensions": {{"KHR_materials_unlit": {{}}, "KHR_materials_ior": {{"ior": 1.45}}}}
+                    }}],
+                    "meshes": [
+                        {{"name": "NormI16", "primitives": [{{"attributes": {{"POSITION": 0, "NORMAL": 1, "TEXCOORD_0": 2}}, "indices": 7, "material": 0}}]}},
+                        {{"name": "RawI16", "primitives": [{{"attributes": {{"POSITION": 3, "TEXCOORD_0": 4}}, "indices": 7, "material": 0}}]}},
+                        {{"name": "RawU8", "primitives": [{{"attributes": {{"POSITION": 5}}, "indices": 7, "material": 0}}]}},
+                        {{"name": "RawI8", "primitives": [{{"attributes": {{"POSITION": 6}}, "indices": 7, "material": 0}}]}}
+                    ],
+                    "nodes": [
+                        {{"name": "N0", "mesh": 0, "scale": [4, 4, 4]}},
+                        {{"name": "N1", "mesh": 1, "scale": [0.01, 0.01, 0.01]}},
+                        {{"name": "N2", "mesh": 2}},
+                        {{"name": "N3", "mesh": 3}}
+                    ],
+                    "scenes": [{{"nodes": [0, 1, 2, 3]}}],
+                    "scene": 0
+                }}"#,
+                bin.len()
+            ),
+        )
+        .unwrap();
+
+        let scene = load_gltf_or_glb(&q_path, &CancelToken::new()).unwrap();
+        assert_eq!(scene.meshes.len(), 4);
+        assert_eq!(scene.meshes[0].positions[1], [1.0, 0.0, 0.0]);
+        assert_eq!(scene.meshes[0].positions[2], [0.0, 1.0, 0.0]);
+        assert!((scene.meshes[0].normals[0][2] - 1.0).abs() < 1e-5);
+        assert_eq!(scene.meshes[0].uvs[1], [1.0, 0.0]);
+        assert_eq!(scene.meshes[1].positions[0], [-100.0, 0.0, 0.0]);
+        assert_eq!(scene.meshes[1].positions[1], [300.0, 0.0, 0.0]);
+        assert_eq!(scene.meshes[1].positions[2], [0.0, 200.0, 50.0]);
+        assert_eq!(scene.meshes[1].uvs[2], [0.0, 3.0]);
+        assert_eq!(scene.meshes[2].positions[1], [10.0, 0.0, 0.0]);
+        assert_eq!(scene.meshes[2].positions[2], [0.0, 20.0, 0.0]);
+        assert_eq!(scene.meshes[3].positions[0], [-5.0, 0.0, 0.0]);
+        assert_eq!(scene.meshes[3].positions[2], [0.0, 25.0, 0.0]);
+        assert!(
+            scene.warnings.iter().any(|w| {
+                w.contains("KHR_materials_unlit")
+                    && w.contains("KHR_materials_ior")
+                    && w.contains("KHR_lights_punctual")
+            }),
+            "expected warning listing stripped extensions, got: {:?}",
+            scene.warnings
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }
