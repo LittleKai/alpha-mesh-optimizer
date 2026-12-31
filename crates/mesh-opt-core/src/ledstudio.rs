@@ -3,11 +3,11 @@ use crate::glb_writer::write_bytes_atomic;
 use crate::ingest::load_stage_scene;
 use crate::meshopt_facade::{encode_index_bytes_v1, encode_vertex_bytes_v0};
 use crate::pipeline::{ensure_distinct_paths, optimize_loaded_scene};
-use crate::texture::process_textures;
+use crate::texture::process_textures_with_format;
 use crate::types::{
-    fnv1a_64, AnalysisReport, CancelToken, JobConfig, OptError, OptimizationReport, ProgressEvent,
-    StageScene, TexturePayload, MAX_MESHOPT_TOTAL_BYTES, MAX_MESHOPT_VIEW_BYTES,
-    WEB_PROFILE_VERSION,
+    fnv1a_64, AlphaOptimizerStamp, AnalysisReport, CancelToken, JobConfig, OptError,
+    OptimizationReport, ProgressEvent, StageScene, TexturePayload, MAX_MESHOPT_TOTAL_BYTES,
+    MAX_MESHOPT_VIEW_BYTES, WEB_PROFILE_VERSION,
 };
 use aes_gcm::aead::{rand_core::RngCore, Aead, KeyInit, OsRng, Payload};
 use aes_gcm::Aes256Gcm;
@@ -963,20 +963,17 @@ fn align4(n: usize) -> usize {
     (n + 3) & !3
 }
 
-/// Surgically optimizes an embedded rigged character GLB by converting textures to WebP
-/// (`EXT_texture_webp`) and compressing eligible standalone bufferViews (`EXT_meshopt_compression`)
-/// while preserving `scenes`, `nodes`, `meshes`, `skins`, `animations`, `JOINTS_0`, and `WEIGHTS_0` intact.
-/// Returns `Ok(Some(new_glb))` only if the output is strictly smaller than `glb_bytes` and <= 16 MiB.
-pub fn optimize_rigged_character_glb(
-    glb_bytes: &[u8],
-    max_tex_size: u32,
-    webp_quality: f32,
-    cancel: &CancelToken,
-) -> Result<Option<Vec<u8>>, OptError> {
-    cancel.check()?;
+pub(crate) struct PreservedGlbResult {
+    pub bytes: Vec<u8>,
+    pub used_meshopt: bool,
+    pub decoded_meshopt_bytes: usize,
+    pub image_dims: Vec<(usize, u32, u32)>,
+}
+
+fn parse_glb_chunks_ref(glb_bytes: &[u8]) -> Result<(&[u8], Option<&[u8]>), OptError> {
     if glb_bytes.len() < 20 {
         return Err(OptError::InvalidGeometry(
-            "Character GLB is too short.".to_string(),
+            "GLB is too short.".to_string(),
         ));
     }
     let magic = u32::from_le_bytes(glb_bytes[0..4].try_into().unwrap());
@@ -984,7 +981,7 @@ pub fn optimize_rigged_character_glb(
     let total_len = u32::from_le_bytes(glb_bytes[8..12].try_into().unwrap()) as usize;
     if magic != GLB_MAGIC || version != 2 || total_len > glb_bytes.len() {
         return Err(OptError::InvalidGeometry(
-            "Character file is not a valid glTF 2.0 binary GLB.".to_string(),
+            "File is not a valid glTF 2.0 binary GLB.".to_string(),
         ));
     }
 
@@ -996,10 +993,10 @@ pub fn optimize_rigged_character_glb(
         let ty = u32::from_le_bytes(glb_bytes[off + 4..off + 8].try_into().unwrap());
         let data_start = off + 8;
         let Some(data_end) = data_start.checked_add(len) else {
-            return Err(OptError::InvalidGeometry("Character GLB chunk overflow.".to_string()));
+            return Err(OptError::InvalidGeometry("GLB chunk overflow.".to_string()));
         };
         if data_end > total_len {
-            return Err(OptError::InvalidGeometry("Character GLB chunk is truncated.".to_string()));
+            return Err(OptError::InvalidGeometry("GLB chunk is truncated.".to_string()));
         }
         if ty == CHUNK_JSON && json_bytes.is_none() {
             json_bytes = Some(&glb_bytes[data_start..data_end]);
@@ -1010,9 +1007,116 @@ pub fn optimize_rigged_character_glb(
     }
 
     let Some(raw_json) = json_bytes else {
-        return Err(OptError::InvalidGeometry("Character GLB missing JSON chunk.".to_string()));
+        return Err(OptError::InvalidGeometry("GLB missing JSON chunk.".to_string()));
     };
-    let Some(bin_chunk) = bin_bytes else {
+    Ok((raw_json, bin_bytes))
+}
+
+fn assemble_glb(raw_json: &[u8], bin_bytes: &[u8]) -> Result<Vec<u8>, OptError> {
+    let json_chunk_len = align4(raw_json.len());
+    let bin_chunk_len = align4(bin_bytes.len());
+    let out_total = 12 + 8 + json_chunk_len + 8 + bin_chunk_len;
+    let out_total_u32 = u32::try_from(out_total)
+        .map_err(|_| OptError::InvalidGeometry("GLB exceeds 4 GiB limit.".to_string()))?;
+
+    let mut out = vec![0u8; out_total];
+    out[0..4].copy_from_slice(&GLB_MAGIC.to_le_bytes());
+    out[4..8].copy_from_slice(&2u32.to_le_bytes());
+    out[8..12].copy_from_slice(&out_total_u32.to_le_bytes());
+
+    out[12..16].copy_from_slice(&(json_chunk_len as u32).to_le_bytes());
+    out[16..20].copy_from_slice(&CHUNK_JSON.to_le_bytes());
+    out[20..20 + raw_json.len()].copy_from_slice(raw_json);
+    for b in &mut out[20 + raw_json.len()..20 + json_chunk_len] {
+        *b = b' ';
+    }
+
+    let bin_hdr = 20 + json_chunk_len;
+    out[bin_hdr..bin_hdr + 4].copy_from_slice(&(bin_chunk_len as u32).to_le_bytes());
+    out[bin_hdr + 4..bin_hdr + 8].copy_from_slice(&CHUNK_BIN.to_le_bytes());
+    out[bin_hdr + 8..bin_hdr + 8 + bin_bytes.len()].copy_from_slice(bin_bytes);
+    Ok(out)
+}
+
+/// Reports `(uses_meshopt, decoded_meshopt_bytes)` from a GLB JSON chunk without decoding BIN.
+pub(crate) fn inspect_glb_meshopt_usage(glb_bytes: &[u8]) -> (bool, usize) {
+    let Ok((raw_json, _)) = parse_glb_chunks_ref(glb_bytes) else {
+        return (false, 0);
+    };
+    let Ok(doc) = serde_json::from_slice::<Value>(raw_json) else {
+        return (false, 0);
+    };
+    let mut used = false;
+    let mut total = 0usize;
+    if let Some(bvs) = doc.get("bufferViews").and_then(Value::as_array) {
+        for bv in bvs {
+            if bv
+                .get("extensions")
+                .and_then(|e| e.get("EXT_meshopt_compression"))
+                .is_some()
+            {
+                used = true;
+                total = total
+                    .saturating_add(bv.get("byteLength").and_then(Value::as_u64).unwrap_or(0) as usize);
+            }
+        }
+    }
+    (used, total)
+}
+
+/// Merges `alphaMeshOptimizer` into `asset.extras` of a GLB without dropping existing metadata
+/// keys (such as `ai_source`, `made_with`, `title`) or modifying the BIN chunk.
+pub(crate) fn stamp_glb_asset_extras(
+    glb_bytes: &[u8],
+    stamp: &AlphaOptimizerStamp,
+) -> Result<Vec<u8>, OptError> {
+    let (raw_json, bin_opt) = parse_glb_chunks_ref(glb_bytes)?;
+    let bin_bytes = bin_opt.unwrap_or(&[]);
+    let mut doc: Value = serde_json::from_slice(raw_json)
+        .map_err(|e| OptError::InvalidGeometry(format!("Invalid GLB JSON: {e}")))?;
+    let root = doc
+        .as_object_mut()
+        .ok_or_else(|| OptError::InvalidGeometry("GLB JSON root is not an object.".to_string()))?;
+    let asset_obj = root
+        .entry("asset".to_string())
+        .or_insert_with(|| json!({ "version": "2.0" }))
+        .as_object_mut()
+        .ok_or_else(|| OptError::InvalidGeometry("GLB 'asset' field is not an object.".to_string()))?;
+    match asset_obj.get_mut("extras") {
+        Some(Value::Object(map)) => {
+            map.insert("alphaMeshOptimizer".to_string(), json!(stamp));
+        }
+        None => {
+            asset_obj.insert("extras".to_string(), json!({ "alphaMeshOptimizer": stamp }));
+        }
+        Some(_) => {
+            return Ok(glb_bytes.to_vec());
+        }
+    }
+    let raw_json_out = serde_json::to_vec(&doc)
+        .map_err(|e| OptError::InvalidGeometry(format!("Failed to serialize GLB JSON: {e}")))?;
+    assemble_glb(&raw_json_out, bin_bytes)
+}
+
+/// Surgically optimizes a self-contained GLB by re-encoding standalone image bufferViews
+/// (WebP when `use_webp`, or JPEG/PNG when `!use_webp`) and optionally compressing eligible
+/// standalone geometry bufferViews (`EXT_meshopt_compression` when `use_meshopt`), while
+/// preserving `scenes`, `nodes` (TRS, `skin`, `extras`), `meshes` (`JOINTS_0`, `WEIGHTS_0`,
+/// morph targets), `skins` (`inverseBindMatrices`), `animations`, and `asset.extras` intact.
+/// Returns `Ok(Some(res))` only if the output is strictly smaller than `glb_bytes` and within
+/// `max_output_bytes` (when specified).
+pub(crate) fn optimize_glb_preserve_rig(
+    glb_bytes: &[u8],
+    max_tex_size: u32,
+    webp_quality: f32,
+    use_webp: bool,
+    use_meshopt: bool,
+    max_output_bytes: Option<usize>,
+    cancel: &CancelToken,
+) -> Result<Option<PreservedGlbResult>, OptError> {
+    cancel.check()?;
+    let (raw_json, bin_opt) = parse_glb_chunks_ref(glb_bytes)?;
+    let Some(bin_chunk) = bin_opt else {
         return Ok(None);
     };
 
@@ -1180,8 +1284,12 @@ pub fn optimize_rigged_character_glb(
             bytes: Vec<u8>,
             decoded_len: usize,
         },
-        ReplaceWebp {
+        ReplaceImage {
             bytes: Vec<u8>,
+            mime_type: String,
+            is_webp: bool,
+            width: u32,
+            height: u32,
             image_indices: Vec<usize>,
         },
         ReplaceMeshopt {
@@ -1247,7 +1355,7 @@ pub fn optimize_rigged_character_glb(
         }
         let raw_slice = &bin_chunk[raw_off..raw_off + raw_len];
 
-        // 1. Check standalone image bufferView -> WebP
+        // 1. Check standalone image bufferView -> WebP (or JPEG/PNG in Universal mode)
         if let Some(img_indices) = image_bvs.get(&bv_idx) {
             if !bv_accessors.contains_key(&bv_idx) && !sparse_bvs.contains(&bv_idx) {
                 let mime = doc["images"][img_indices[0]]
@@ -1264,12 +1372,24 @@ pub fn optimize_rigged_character_glb(
                     content_hash: fnv1a_64(raw_slice),
                     is_linear_data: img_indices.iter().any(|idx| linear_data_images.contains(idx)),
                 };
-                match process_textures(&[payload], max_tex_size, webp_quality, false, cancel, |_, _| {}) {
+                match process_textures_with_format(
+                    &[payload],
+                    max_tex_size,
+                    webp_quality,
+                    false,
+                    use_webp,
+                    cancel,
+                    |_, _| {},
+                ) {
                     Ok(encoded) => {
                         if let Some(Some(enc)) = encoded.into_iter().next() {
-                            if enc.is_webp && enc.bytes.len() < raw_len {
-                                replacements.push(Some(BvReplacement::ReplaceWebp {
+                            if enc.bytes.len() < raw_len {
+                                replacements.push(Some(BvReplacement::ReplaceImage {
                                     bytes: enc.bytes,
+                                    mime_type: enc.mime_type,
+                                    is_webp: enc.is_webp,
+                                    width: enc.width,
+                                    height: enc.height,
                                     image_indices: img_indices.clone(),
                                 }));
                                 continue;
@@ -1286,7 +1406,8 @@ pub fn optimize_rigged_character_glb(
 
         // 2. Check eligible standalone geometry accessor bufferView -> EXT_meshopt_compression
         let acc_list = bv_accessors.get(&bv_idx);
-        let eligible_single = !sparse_bvs.contains(&bv_idx)
+        let eligible_single = use_meshopt
+            && !sparse_bvs.contains(&bv_idx)
             && acc_list.is_some_and(|list| list.len() == 1)
             && raw_len > 0
             && raw_len <= MAX_MESHOPT_VIEW_BYTES;
@@ -1374,8 +1495,10 @@ pub fn optimize_rigged_character_glb(
     let mut new_bin: Vec<u8> = Vec::new();
     let mut fallback_bytes: usize = 0;
     let mut used_meshopt = false;
-    let mut used_webp = false;
+    let mut replaced_images = false;
     let mut webp_image_indices: HashSet<usize> = HashSet::new();
+    let mut non_webp_image_updates: HashMap<usize, String> = HashMap::new();
+    let mut image_dims: Vec<(usize, u32, u32)> = Vec::new();
 
     for (bv_idx, rep_opt) in replacements.into_iter().enumerate() {
         let Some(rep) = rep_opt else { continue };
@@ -1412,11 +1535,15 @@ pub fn optimize_rigged_character_glb(
                     ext.insert("byteLength".to_string(), json!(len));
                 }
             }
-            BvReplacement::ReplaceWebp {
+            BvReplacement::ReplaceImage {
                 bytes,
+                mime_type,
+                is_webp,
+                width,
+                height,
                 image_indices,
             } => {
-                used_webp = true;
+                replaced_images = true;
                 let offset = new_bin.len();
                 let len = bytes.len();
                 new_bin.extend_from_slice(&bytes);
@@ -1425,7 +1552,12 @@ pub fn optimize_rigged_character_glb(
                 bv_obj.insert("byteOffset".to_string(), json!(offset));
                 bv_obj.insert("byteLength".to_string(), json!(len));
                 for img_i in image_indices {
-                    webp_image_indices.insert(img_i);
+                    image_dims.push((img_i, width, height));
+                    if is_webp {
+                        webp_image_indices.insert(img_i);
+                    } else {
+                        non_webp_image_updates.insert(img_i, mime_type.clone());
+                    }
                 }
             }
             BvReplacement::ReplaceMeshopt {
@@ -1472,7 +1604,7 @@ pub fn optimize_rigged_character_glb(
         }
     }
 
-    if !used_meshopt && !used_webp {
+    if !used_meshopt && !replaced_images {
         return Ok(None);
     }
 
@@ -1481,15 +1613,23 @@ pub fn optimize_rigged_character_glb(
             img_obj.insert("mimeType".to_string(), json!("image/webp"));
         }
     }
-    if !webp_image_indices.is_empty() {
+    for (img_i, mime_type) in &non_webp_image_updates {
+        if let Some(img_obj) = doc["images"][*img_i].as_object_mut() {
+            img_obj.insert("mimeType".to_string(), json!(mime_type));
+        }
+    }
+    if !webp_image_indices.is_empty() || !non_webp_image_updates.is_empty() {
         if let Some(textures) = doc.get_mut("textures").and_then(Value::as_array_mut) {
             for tex in textures {
                 let Some(tex_obj) = tex.as_object_mut() else {
                     continue;
                 };
                 let src = tex_obj
-                    .get("source")
+                    .get("extensions")
+                    .and_then(|e| e.get("EXT_texture_webp"))
+                    .and_then(|w| w.get("source"))
                     .and_then(Value::as_u64)
+                    .or_else(|| tex_obj.get("source").and_then(Value::as_u64))
                     .map(|n| n as usize);
                 if let Some(src_idx) = src {
                     if webp_image_indices.contains(&src_idx) {
@@ -1503,17 +1643,45 @@ pub fn optimize_rigged_character_glb(
                             .unwrap_or_default();
                         exts.insert("EXT_texture_webp".to_string(), json!({ "source": src_idx }));
                         tex_obj.insert("extensions".to_string(), Value::Object(exts));
+                    } else if non_webp_image_updates.contains_key(&src_idx) {
+                        if let Some(Value::Object(exts)) = tex_obj.get_mut("extensions") {
+                            exts.remove("EXT_texture_webp");
+                            if exts.is_empty() {
+                                tex_obj.remove("extensions");
+                            }
+                        }
+                        tex_obj.insert("source".to_string(), json!(src_idx));
                     }
                 }
             }
         }
     }
 
+    let any_tex_webp = doc
+        .get("textures")
+        .and_then(Value::as_array)
+        .is_some_and(|textures| {
+            textures.iter().any(|t| {
+                t.get("extensions")
+                    .and_then(|e| e.get("EXT_texture_webp"))
+                    .is_some()
+            })
+        });
+
     let root = doc.as_object_mut().ok_or_else(|| {
         OptError::InvalidGeometry("Character GLB JSON root is not an object.".to_string())
     })?;
-    if used_webp {
+    if any_tex_webp {
         ensure_json_string_array_contains(root, "extensionsUsed", "EXT_texture_webp");
+    } else if !non_webp_image_updates.is_empty() {
+        for key in ["extensionsUsed", "extensionsRequired"] {
+            if let Some(Value::Array(arr)) = root.get_mut(key) {
+                arr.retain(|v| v.as_str() != Some("EXT_texture_webp"));
+                if arr.is_empty() {
+                    root.remove(key);
+                }
+            }
+        }
     }
     if used_meshopt {
         ensure_json_string_array_contains(root, "extensionsUsed", "EXT_meshopt_compression");
@@ -1534,34 +1702,39 @@ pub fn optimize_rigged_character_glb(
 
     let raw_json_out = serde_json::to_vec(&doc)
         .map_err(|e| OptError::InvalidGeometry(format!("Failed to serialize character GLB: {e}")))?;
-    let json_chunk_len = align4(raw_json_out.len());
-    let bin_chunk_len = align4(new_bin.len());
-    let out_total = 12 + 8 + json_chunk_len + 8 + bin_chunk_len;
-    let out_total_u32 = u32::try_from(out_total).map_err(|_| {
-        OptError::InvalidGeometry("Character GLB exceeds 4 GiB limit.".to_string())
-    })?;
+    let out = assemble_glb(&raw_json_out, &new_bin)?;
 
-    let mut out = vec![0u8; out_total];
-    out[0..4].copy_from_slice(&GLB_MAGIC.to_le_bytes());
-    out[4..8].copy_from_slice(&2u32.to_le_bytes());
-    out[8..12].copy_from_slice(&out_total_u32.to_le_bytes());
-
-    out[12..16].copy_from_slice(&(json_chunk_len as u32).to_le_bytes());
-    out[16..20].copy_from_slice(&CHUNK_JSON.to_le_bytes());
-    out[20..20 + raw_json_out.len()].copy_from_slice(&raw_json_out);
-    for b in &mut out[20 + raw_json_out.len()..20 + json_chunk_len] {
-        *b = b' ';
-    }
-
-    let bin_hdr = 20 + json_chunk_len;
-    out[bin_hdr..bin_hdr + 4].copy_from_slice(&(bin_chunk_len as u32).to_le_bytes());
-    out[bin_hdr + 4..bin_hdr + 8].copy_from_slice(&CHUNK_BIN.to_le_bytes());
-    out[bin_hdr + 8..bin_hdr + 8 + new_bin.len()].copy_from_slice(&new_bin);
-
-    if out.len() >= glb_bytes.len() || out.len() > MAX_CUSTOM_CHAR_GLB_BYTES {
+    if out.len() >= glb_bytes.len() || max_output_bytes.is_some_and(|cap| out.len() > cap) {
         return Ok(None);
     }
-    Ok(Some(out))
+    Ok(Some(PreservedGlbResult {
+        bytes: out,
+        used_meshopt,
+        decoded_meshopt_bytes: if used_meshopt { fallback_bytes } else { 0 },
+        image_dims,
+    }))
+}
+
+/// Surgically optimizes an embedded rigged character GLB by converting textures to WebP
+/// (`EXT_texture_webp`) and compressing eligible standalone bufferViews (`EXT_meshopt_compression`)
+/// while preserving `scenes`, `nodes`, `meshes`, `skins`, `animations`, `JOINTS_0`, and `WEIGHTS_0` intact.
+/// Returns `Ok(Some(new_glb))` only if the output is strictly smaller than `glb_bytes` and <= 16 MiB.
+pub fn optimize_rigged_character_glb(
+    glb_bytes: &[u8],
+    max_tex_size: u32,
+    webp_quality: f32,
+    cancel: &CancelToken,
+) -> Result<Option<Vec<u8>>, OptError> {
+    Ok(optimize_glb_preserve_rig(
+        glb_bytes,
+        max_tex_size,
+        webp_quality,
+        true,
+        true,
+        Some(MAX_CUSTOM_CHAR_GLB_BYTES),
+        cancel,
+    )?
+    .map(|r| r.bytes))
 }
 
 fn optimized_glb_filename(embedded_name: &str, in_path: &Path) -> String {

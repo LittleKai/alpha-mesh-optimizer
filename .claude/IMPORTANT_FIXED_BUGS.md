@@ -1,6 +1,6 @@
 # Important Fixed Bugs — ALPHA Mesh Optimizer
 
-**Last Updated:** 2026-12-26
+**Last Updated:** 2026-12-31
 
 ## Mục đích
 
@@ -57,6 +57,7 @@ Một dòng sai ở đây được đọc lại ở mọi session và có thể 
 | 12 | `glb_reader.rs` bỏ qua `EXT_mesh_gpu_instancing`, từ chối nhầm `KHR_mesh_quantization`/`KHR_materials_*`/`KHR_lights_punctual` và chuẩn hóa lại cả normal `F32` làm lệch bit `Legacy` | 🔶 một phần: `ingest/glb_reader.rs::load_gltf_or_glb`, `glb_writer.rs::encode_glb_with_options`, tests `phase4_ext_mesh_gpu_instancing_roundtrip_and_unknown_required_ext_rejected`, `phase4b_accepts_quantization_normalized_and_unnormalized_plus_material_light_exts` | dưới đây |
 | 13 | Đo sai số p95 theo diện tích bị mặt phẳng lớn áp đảo làm lọt viền gãy/răng cưa (`Song_Vong_Phai_Vien_Vang`: `p95=0.0007 mm`, `max=59.1 mm`) và lọt pháp tuyến dải hẹp | ✅ `types.rs::{QUALITY_EDGE_P95_FACTOR,quality_edge_p95_threshold_mm}`, `quality.rs::{extract_feature_edges,sample_feature_edges,eval_edge_direction}`, `world_error.rs::{is_imperceptible_quality,prune_pareto_frontier,greedy_upgrade_in_headroom}`, tests `phase4b_feature_edge_and_strip_normal_catch_thin_pedestal_rim`, `phase4c_edge_p95_limit_is_two_times_surface_threshold`, `phase4b_pareto_frontier_keeps_rim_max_mm_improvement_when_area_p95_is_tiny`, `phase4b_gap_probes_find_intermediate_passing_level_for_flat_open_border_mesh` | dưới đây |
 | 14 | `instancing.rs` quét tuyến tính `local_groups` trong cùng bucket gây chậm bậc hai `O(N^2)` khi nhiều mảnh cùng `(V, T, mat)` nhưng méo khác nhau (`N=16k`: `59.9 s`) | ✅ `instancing.rs::deduplicate_baked_subparts` (dual shifted hash `eigvals` + quantiles `d_i/rms`, `r_tol` prefilter, cap `16/bin` & `16 probes`, inner `cancel.check()?`), test `phase4b_dedup_4000_unique_distorted_components_is_linear_and_cancellable` | dưới đây |
+| 15 | `optimize_file` chạy GLB có `skins`/`animations`/`morph targets` qua `StageScene` tĩnh làm mất sạch `skins`, `inverseBindMatrices`, `JOINTS_0`/`WEIGHTS_0`, `animations`, `node.extras`, `asset.extras` dù vẫn exit `0` | 🔶 `.glb` đã chặn: `pipeline.rs::optimize_glb_preserving_rig`, `ledstudio.rs::{optimize_glb_preserve_rig,stamp_glb_asset_extras}`, test `rigged_animated_glb_roundtrip_preserves_skins_animations_extras_and_bypasses_merge` (`.gltf`/`.fbx` chưa vá) | dưới đây |
 
 ---
 
@@ -159,3 +160,10 @@ Một dòng sai ở đây được đọc lại ở mọi session và có thể 
 - **Fix:** Dùng 2 bảng băm lưới lệch nửa bước trên `[eigvals[0..2], sorted_r_quantiles[0..6]]` (bước `0.005`), prefilter `r_tol`, trần `MAX_PROBES_PER_COMP = 16`, `MAX_PROTOS_PER_BIN = 16` và kiểm `cancel.check()?` mỗi 64 vòng lặp; tuyệt đối không duyệt key `HashMap`.
 - **Do Not Repeat:** Không so khớp tuyến tính tất cả prototype trong bucket `(V, T)`; mọi phép băm bất biến phải giữ thứ tự chèn tất định và có trần công việc cứng.
 - **Related Files:** `crates/mesh-opt-core/src/instancing.rs`
+
+### 2026-12-31 — #15 Tối ưu GLB có rig/animation qua `StageScene` tĩnh làm mất sạch `skins`, `animations` và `extras`
+- **Symptom:** `mesh-opt-cli.exe optimize cubi.glb` (46 joints, 3 clips `Idle`/`Walk`/`Wave`, `asset.extras.ai_source: "Tripo"`) exit `0` nhưng đầu ra mất `skins`, `animations`, `JOINTS_0`/`WEIGHTS_0`, `node.skin`, `node.extras`, và ghi đè `asset.extras` (QA `webgl2videokit` fail `skinPreserved: false, animPreserved: false`).
+- **Root Cause:** `StageScene`/`StageMesh`/`StageNode` chỉ giữ cờ boolean `has_animations`/`has_skin_or_morph`/`is_animated`; `optimize_file` luôn tái xuất toàn bộ GLB qua `glb_writer.rs` nên bỏ rơi dữ liệu rig, track animation, morph targets, TRS và `extras`.
+- **Fix:** Tách `ledstudio.rs::optimize_glb_preserve_rig` (hỗ trợ cả Universal JPEG/PNG và Meshopt+WebP, bỏ trần `16 MiB` cho GLB độc lập, giữ nguyên JSON/BIN rig/animation/TRS/`extras`) + `stamp_glb_asset_extras` (merge `alphaMeshOptimizer` vào `asset.extras` sẵn có) + `inspect_glb_meshopt_usage`; trong `pipeline.rs::optimize_file`, định tuyến mọi `.glb` có `scene.has_animations` sang `optimize_glb_preserving_rig` (bypass simplification, `mergeStaticByMaterial`, `preserveInstances`, `stripTextures`, và fallback giữ nguyên byte gốc nếu không giảm thêm — không bao giờ rơi lại về writer tĩnh).
+- **Do Not Repeat:** Không đưa `.glb` có `skins`/`animations`/`morph targets` qua `optimize_loaded_scene` + `glb_writer.rs`; mọi stamp `asset.extras` trên đường giữ rig phải merge thay vì ghi đè object `extras`; luôn kiểm hồi quy bằng `rigged_animated_glb_roundtrip_preserves_skins_animations_extras_and_bypasses_merge`.
+- **Related Files:** `crates/mesh-opt-core/src/{ledstudio,pipeline,ingest/glb_reader}.rs`

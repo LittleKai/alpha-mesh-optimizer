@@ -1,6 +1,6 @@
 # PROJECT SUMMARY — ALPHA Mesh Optimizer
 
-**Last Updated:** 2026-12-26 · **Session:** 23 · **Setup baseline:** 2026-11-27 · **applied:** 2026-11-28 · **mode:** upgrade
+**Last Updated:** 2026-12-31 · **Session:** 24 · **Setup baseline:** 2026-11-27 · **applied:** 2026-11-28 · **mode:** upgrade
 
 > File này phản ánh **trạng thái hiện tại**. Không dùng làm changelog hay bug-fix log — lỗi im lặng ghi vào `.claude/IMPORTANT_FIXED_BUGS.md`; lỗi vặt không ghi đâu cả.
 
@@ -22,7 +22,7 @@
 | Core Ingest (GLB/glTF/FBX/OBJ/.ledstudio) | ✅ | `crates/mesh-opt-core/src/{ingest/*,ledstudio.rs}` | Meshopt, `EXT_mesh_gpu_instancing`, `KHR_mesh_quantization`, `KHR_materials_*`, `KHR_lights_punctual` |
 | Analyze & LED Protection | ✅ | `crates/mesh-opt-core/src/{analyze,ledstudio}.rs` | `is_led_display_surface`, `bulk_max_extent_m` (1–99%), `250k/250/30MB/96MiB` |
 | Weld, Simplify & Meshopt Encode | ✅ | `crates/mesh-opt-core/src/{weld,instancing,merge,meshopt_facade,pipeline,quality,world_error}.rs` | `WorldError` (0/170), `edge_p95` (`2×` thr) + strip nrm, dedup `O(N)`, `ratio×min` |
-| WebP/Universal Textures & GLB/.ledstudio Writer | ✅ | `crates/mesh-opt-core/src/{texture,glb_writer,pipeline,ledstudio}.rs` | Giữ byte gốc khi không phình (cả ORM/normal), emit `EXT_mesh_gpu_instancing` |
+| WebP/Universal Textures & GLB/.ledstudio Writer | ✅ | `crates/mesh-opt-core/src/{texture,glb_writer,pipeline,ledstudio}.rs` | Giữ byte gốc khi không phình (ORM/normal), `EXT_mesh_gpu_instancing`, `optimize_glb_preserve_rig` |
 | Offline Video Compression | ✅ | `crates/mesh-opt-core/src/video/*`, `scripts/stage-ffmpeg-*` | LGPL FFmpeg, H.264/VP9 (`1080p–360p`, CRF `22–32`, `--target-size-mb`, `h264_mf`), `alphaVideoOptimizer/1` |
 | CLI & Tauri Desktop UI | ✅ | `crates/mesh-opt-cli/src/main.rs`, `src-tauri/src/lib.rs`, `src/{main,theme,tour}.ts` | `WEB_PROFILE_VERSION=4`, `ratio` tới `100%`, bỏ `targetError` UI, giữ `--engine legacy` |
 | Local Bridge, Tray & NSIS Installer | ✅ | `crates/mesh-opt-core/src/{bridge,protocol}.rs`, `src-tauri/{lib,updater}.rs`, `src-tauri/nsis/{hooks.nsh,bridge-setup.ps1}` | `127.0.0.1:47821`, `meshProfileVersion`, Tray, `single-instance`, `bin/mesh-opt-cli.cmd`, NSIS |

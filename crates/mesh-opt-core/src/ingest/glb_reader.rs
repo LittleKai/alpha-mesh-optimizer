@@ -1111,10 +1111,16 @@ pub fn load_gltf_or_glb(path: &Path, cancel: &CancelToken) -> Result<StageScene,
         ));
     }
     if has_animations {
-        warnings.push(
+        let is_glb = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|s| s.eq_ignore_ascii_case("glb"));
+        let msg = if is_glb {
+            "Input contains skins/animations/morph targets: GLB optimize preserves original hierarchy, skins, animation tracks, morph targets, and extras in-place (skipping simplification and static merge)."
+        } else {
             "Input contains skins/animations/morph targets: T1 v1.0 targets static architectural stages and hard-locks animated meshes without preserving skeletal animation tracks."
-                .to_string(),
-        );
+        };
+        warnings.push(msg.to_string());
     }
 
     if meshes.is_empty() {

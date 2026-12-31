@@ -126,10 +126,34 @@ $UploadFiles = @($Artifacts | ForEach-Object { $_.FullName })
 
 # --- Resolve release notes ---
 
+function Get-ChangelogSection {
+    param([string]$ChangelogPath, [string]$TargetVersion)
+    if (-not (Test-Path -LiteralPath $ChangelogPath)) { return "" }
+    $lines = [System.IO.File]::ReadAllText($ChangelogPath, (New-Object System.Text.UTF8Encoding($false))) -split "`r?`n"
+    $start = -1
+    $end = $lines.Length
+    $escaped = [regex]::Escape($TargetVersion)
+    for ($i = 0; $i -lt $lines.Length; $i++) {
+        if ($start -eq -1) {
+            if ($lines[$i] -match "^##[ \t]+\[?v?$escaped(?:\]|\s|$)") {
+                $start = $i + 1
+            }
+        } elseif ($lines[$i] -match '^##[ \t]+') {
+            $end = $i
+            break
+        }
+    }
+    if ($start -eq -1 -or $end -le $start) { return "" }
+    return (($lines[$start..($end - 1)] -join "`n").Trim())
+}
+
+$ChangelogNotes = Get-ChangelogSection -ChangelogPath (Join-Path $ProjectRoot "CHANGELOG.md") -TargetVersion $SemVer
 $ReleaseNotes = if ($NotesFile -and (Test-Path $NotesFile)) {
     [System.IO.File]::ReadAllText((Resolve-Path $NotesFile).Path, (New-Object System.Text.UTF8Encoding($false)))
 } elseif ($Notes) {
     $Notes
+} elseif ($ChangelogNotes) {
+    $ChangelogNotes
 } else {
     "ALPHA Mesh Optimizer $TagVersion"
 }
@@ -157,14 +181,22 @@ if (-not $SkipGitHub) {
             exit 1
         }
 
-        $GhArgs = @("release", "create", $TagVersion) + $UploadFiles + @("--title", "ALPHA Mesh Optimizer $TagVersion", "--notes", $ReleaseNotes)
-        if ($Draft) { $GhArgs += "--draft" }
-        if ($Prerelease) { $GhArgs += "--prerelease" }
+        $TempNotesFile = [System.IO.Path]::GetTempFileName()
+        try {
+            [System.IO.File]::WriteAllText($TempNotesFile, $ReleaseNotes, (New-Object System.Text.UTF8Encoding($false)))
+            $GhArgs = @("release", "create", $TagVersion) + $UploadFiles + @("--title", "ALPHA Mesh Optimizer $TagVersion", "--notes-file", $TempNotesFile)
+            if ($Draft) { $GhArgs += "--draft" }
+            if ($Prerelease) { $GhArgs += "--prerelease" }
 
-        & gh @GhArgs
-        if ($LASTEXITCODE -ne 0) {
-            Write-Err "gh release create failed!"
-            exit 1
+            & gh @GhArgs
+            if ($LASTEXITCODE -ne 0) {
+                Write-Err "gh release create failed!"
+                exit 1
+            }
+        } finally {
+            if (Test-Path -LiteralPath $TempNotesFile) {
+                Remove-Item -LiteralPath $TempNotesFile -Force -ErrorAction SilentlyContinue
+            }
         }
 
         $ReleaseUrl = (& gh release view $TagVersion --json url -q .url 2>$null) -join ""

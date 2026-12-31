@@ -2,6 +2,7 @@ import { Channel, invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { getCurrentWebview } from '@tauri-apps/api/webview';
 import { open, save } from '@tauri-apps/plugin-dialog';
+import changelogRaw from '../CHANGELOG.md?raw';
 import { formatBytes, Lang, t } from './i18n';
 import {
   applyDomTheme,
@@ -334,7 +335,7 @@ interface UpdateInfo {
   canSelfUpdate?: boolean;
 }
 
-type UpdateDialogMode = 'confirm' | 'progress' | 'error';
+type UpdateDialogMode = 'confirm' | 'progress' | 'error' | 'whats-new';
 type UpdatePhase = 'connecting' | 'downloading' | 'verifying' | 'extracting' | 'applying';
 
 interface UpdateProgressEvent {
@@ -343,9 +344,24 @@ interface UpdateProgressEvent {
   total: number;
 }
 
+interface PendingPostUpdate {
+  fromVersion: string;
+  toVersion: string;
+  notes: string;
+}
+
+interface WhatsNewInfo {
+  version: string;
+  fromVersion: string | null;
+  notes: string;
+}
+
 const LANG_STORAGE_KEY = 'alpha-mesh-opt:lang';
 const BRIDGE_PREF_STORAGE_KEY = 'alpha-mesh-opt:web-bridge-enabled';
 const RECENT_JOBS_STORAGE_KEY = 'alpha-mesh-opt:recent-jobs-v1';
+const LAST_SEEN_VERSION_STORAGE_KEY = 'alpha-mesh-opt:last-seen-version';
+const PENDING_POST_UPDATE_STORAGE_KEY = 'alpha-mesh-opt:pending-post-update-v1';
+const THEME_STORAGE_KEY_LEGACY_CHECK = 'alpha-mesh-opt:theme';
 
 interface RecentJobEntry {
   fileName: string;
@@ -427,6 +443,279 @@ function saveLangPreference(lang: Lang): void {
   } catch {
     // Ignore storage restriction.
   }
+}
+
+interface ParsedSemver {
+  major: number;
+  minor: number;
+  patch: number;
+  pre: string[];
+}
+
+function parseSemver(raw: string): ParsedSemver | null {
+  const clean = raw.trim().replace(/^v/i, '').split('+', 1)[0];
+  const m = /^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?$/.exec(clean);
+  if (!m) return null;
+  return {
+    major: Number(m[1]),
+    minor: Number(m[2]),
+    patch: Number(m[3]),
+    pre: m[4] ? m[4].split('.') : [],
+  };
+}
+
+function compareSemver(aRaw: string, bRaw: string): number | null {
+  const a = parseSemver(aRaw);
+  const b = parseSemver(bRaw);
+  if (!a || !b) return null;
+  if (a.major !== b.major) return a.major - b.major;
+  if (a.minor !== b.minor) return a.minor - b.minor;
+  if (a.patch !== b.patch) return a.patch - b.patch;
+  if (a.pre.length === 0 && b.pre.length === 0) return 0;
+  if (a.pre.length === 0) return 1;
+  if (b.pre.length === 0) return -1;
+  const len = Math.max(a.pre.length, b.pre.length);
+  for (let i = 0; i < len; i++) {
+    const ai = a.pre[i];
+    const bi = b.pre[i];
+    if (ai === undefined) return -1;
+    if (bi === undefined) return 1;
+    if (ai === bi) continue;
+    const aNum = /^\d+$/.test(ai);
+    const bNum = /^\d+$/.test(bi);
+    if (aNum && bNum) return Number(ai) - Number(bi);
+    if (aNum) return -1;
+    if (bNum) return 1;
+    return ai < bi ? -1 : 1;
+  }
+  return 0;
+}
+
+function loadLastSeenVersion(): string | null {
+  try {
+    const v = localStorage.getItem(LAST_SEEN_VERSION_STORAGE_KEY)?.trim();
+    return v && parseSemver(v) ? v : null;
+  } catch {
+    return null;
+  }
+}
+
+function saveLastSeenVersion(version: string): void {
+  try {
+    localStorage.setItem(LAST_SEEN_VERSION_STORAGE_KEY, version.trim());
+  } catch {
+    // Ignore storage restriction.
+  }
+}
+
+function loadPendingPostUpdate(): PendingPostUpdate | null {
+  try {
+    const raw = localStorage.getItem(PENDING_POST_UPDATE_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    if (
+      parsed &&
+      typeof parsed.fromVersion === 'string' &&
+      typeof parsed.toVersion === 'string' &&
+      typeof parsed.notes === 'string' &&
+      parseSemver(parsed.fromVersion) &&
+      parseSemver(parsed.toVersion)
+    ) {
+      return {
+        fromVersion: parsed.fromVersion,
+        toVersion: parsed.toVersion,
+        notes: parsed.notes,
+      };
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+function savePendingPostUpdate(info: PendingPostUpdate): void {
+  try {
+    localStorage.setItem(PENDING_POST_UPDATE_STORAGE_KEY, JSON.stringify(info));
+  } catch {
+    // Ignore storage restriction.
+  }
+}
+
+function clearPendingPostUpdate(): void {
+  try {
+    localStorage.removeItem(PENDING_POST_UPDATE_STORAGE_KEY);
+  } catch {
+    // Ignore storage restriction.
+  }
+}
+
+function hasExistingUserState(): boolean {
+  try {
+    return (
+      hasSeenTour() ||
+      localStorage.getItem(LANG_STORAGE_KEY) !== null ||
+      localStorage.getItem(BRIDGE_PREF_STORAGE_KEY) !== null ||
+      localStorage.getItem(RECENT_JOBS_STORAGE_KEY) !== null ||
+      localStorage.getItem(THEME_STORAGE_KEY_LEGACY_CHECK) !== null
+    );
+  } catch {
+    return false;
+  }
+}
+
+function extractVersionChangelog(markdown: string, version: string): string {
+  const cleanVer = version.trim().replace(/^v/i, '');
+  if (!cleanVer) return '';
+  const lines = markdown.replace(/\r\n?/g, '\n').split('\n');
+  let start = -1;
+  let end = lines.length;
+  const verHeaderRe = /^##[ \t]+\[?v?([0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?)\b/;
+  for (let i = 0; i < lines.length; i++) {
+    if (start !== -1 && /^##[ \t]+/.test(lines[i])) {
+      end = i;
+      break;
+    }
+    const m = verHeaderRe.exec(lines[i]);
+    if (!m) continue;
+    if (start === -1 && compareSemver(m[1], cleanVer) === 0) {
+      start = i + 1;
+    }
+  }
+  if (start === -1) return '';
+  return lines.slice(start, end).join('\n').trim();
+}
+
+function selectLocalizedReleaseNotes(rawNotes: string, lang: Lang): string {
+  const normalized = rawNotes.replace(/\r\n?/g, '\n').trim();
+  if (!normalized) return '';
+  const lines = normalized.split('\n');
+  const sections: Partial<Record<Lang, string[]>> = {};
+  let currentLang: Lang | null = null;
+
+  for (const line of lines) {
+    const headingMatch = /^#{2,3}\s+(.+)$/.exec(line.trim());
+    if (headingMatch) {
+      const heading = headingMatch[1].toLowerCase();
+      if (
+        heading.includes('tiếng việt') ||
+        heading.includes('tieng viet') ||
+        heading === 'vi'
+      ) {
+        currentLang = 'vi';
+        sections.vi ??= [];
+        continue;
+      }
+      if (heading.includes('english') || heading === 'en') {
+        currentLang = 'en';
+        sections.en ??= [];
+        continue;
+      }
+    }
+    if (currentLang) {
+      sections[currentLang]!.push(line);
+    }
+  }
+
+  const chosen = sections[lang]?.join('\n').trim();
+  if (chosen) return chosen;
+  const fallback = (lang === 'vi' ? sections.en : sections.vi)?.join('\n').trim();
+  if (fallback) return fallback;
+  return normalized;
+}
+
+function formatInlineCode(escapedText: string): string {
+  return escapedText.replace(/`([^`\n]+)`/g, '<code>$1</code>');
+}
+
+function formatInlineMarkdown(text: string): string {
+  const parts = text.split('**');
+  if (parts.length < 3) return formatInlineCode(esc(text));
+  let out = '';
+  for (let i = 0; i < parts.length; i++) {
+    if (!parts[i]) continue;
+    const escaped = formatInlineCode(esc(parts[i]));
+    if (i % 2 === 1 && i < parts.length - 1) {
+      out += `<strong>${escaped}</strong>`;
+    } else if (i % 2 === 1) {
+      out += `**${escaped}`;
+    } else {
+      out += escaped;
+    }
+  }
+  return out;
+}
+
+function renderReleaseNotesHtml(rawNotes: string, lang: Lang): string {
+  const localized = selectLocalizedReleaseNotes(rawNotes, lang);
+  if (!localized) return '';
+
+  const lines = localized.split('\n');
+  const chunks: string[] = [];
+  let inList = false;
+  let inSubList = false;
+  let hasOpenLi = false;
+
+  const closeLists = () => {
+    if (inSubList) {
+      chunks.push('</ul>');
+      inSubList = false;
+    }
+    if (hasOpenLi) {
+      chunks.push('</li>');
+      hasOpenLi = false;
+    }
+    if (inList) {
+      chunks.push('</ul>');
+      inList = false;
+    }
+  };
+
+  for (const rawLine of lines) {
+    const trimmed = rawLine.trim();
+    if (!trimmed) continue;
+
+    if (trimmed.startsWith('## ') || trimmed.startsWith('### ')) {
+      closeLists();
+      const headingText = trimmed.replace(/^#{2,3}\s+/, '').trim();
+      chunks.push(`<h2 class="release-notes-h">${formatInlineMarkdown(headingText)}</h2>`);
+      continue;
+    }
+
+    const bulletMatch = /^(\s*)[-*]\s+(.+)$/.exec(rawLine);
+    if (bulletMatch) {
+      const isSub = bulletMatch[1].length >= 2 && inList && hasOpenLi;
+      const body = formatInlineMarkdown(bulletMatch[2].trim());
+      if (isSub) {
+        if (!inSubList) {
+          chunks.push('<ul class="release-notes-sublist">');
+          inSubList = true;
+        }
+        chunks.push(`<li>${body}</li>`);
+      } else {
+        if (inSubList) {
+          chunks.push('</ul>');
+          inSubList = false;
+        }
+        if (hasOpenLi) {
+          chunks.push('</li>');
+          hasOpenLi = false;
+        }
+        if (!inList) {
+          chunks.push('<ul class="release-notes-list">');
+          inList = true;
+        }
+        chunks.push(`<li>${body}`);
+        hasOpenLi = true;
+      }
+      continue;
+    }
+
+    closeLists();
+    chunks.push(`<p class="release-notes-p">${formatInlineMarkdown(trimmed)}</p>`);
+  }
+
+  closeLists();
+  return `<div class="release-notes">${chunks.join('')}</div>`;
 }
 
 const initialTheme = loadThemePreference();
@@ -572,6 +861,8 @@ const state = {
   lastOutputMode: 'glb' as 'glb' | 'ledstudio',
   videoResult: null as VideoOptimizationReport | null,
   update: null as UpdateInfo | null,
+  whatsNew: null as WhatsNewInfo | null,
+  whatsNewShown: false,
   updating: false,
   updateDialogOpen: false,
   updateDialogAutoShown: false,
@@ -689,6 +980,13 @@ async function installUpdate() {
   state.updateCancelling = false;
 
   if (selfUpdate) {
+    if (state.update) {
+      savePendingPostUpdate({
+        fromVersion: state.update.current,
+        toVersion: state.update.latest,
+        notes: state.update.notes,
+      });
+    }
     state.updating = true;
     state.updateDialogMode = 'progress';
     state.updatePhase = 'connecting';
@@ -720,6 +1018,7 @@ async function installUpdate() {
       render();
     }
   } catch (err) {
+    clearPendingPostUpdate();
     const msg = String(err);
     state.updating = false;
     state.updateCancelling = false;
@@ -1762,14 +2061,151 @@ function updateUpdateDialogProgressDomOnly() {
   }
 }
 
+let pendingManualUpgradeFrom: string | null | undefined = undefined;
+let whatsNewVisibilityWired = false;
+
+function initPostUpdateTracking(currentVersion: string): void {
+  if (!parseSemver(currentVersion)) return;
+  const pending = loadPendingPostUpdate();
+  const lastSeen = loadLastSeenVersion();
+  const bundledNotes = extractVersionChangelog(changelogRaw, currentVersion);
+
+  if (pending) {
+    const cmpFrom = compareSemver(currentVersion, pending.fromVersion);
+    if (cmpFrom !== null && cmpFrom > 0) {
+      const resolvedNotes =
+        bundledNotes ||
+        (compareSemver(currentVersion, pending.toVersion) === 0 ? pending.notes : '');
+      if (resolvedNotes.trim() || compareSemver(currentVersion, pending.toVersion) === 0) {
+        state.whatsNew = {
+          version: currentVersion,
+          fromVersion: pending.fromVersion,
+          notes: resolvedNotes,
+        };
+        if (!resolvedNotes.trim()) {
+          pendingManualUpgradeFrom = pending.fromVersion;
+        }
+        return;
+      }
+      // Upgraded beyond the originally recorded target version without bundled notes; fetch from manifest.
+      clearPendingPostUpdate();
+      pendingManualUpgradeFrom = pending.fromVersion;
+      return;
+    }
+    // Apply failed and relaunched the previous version (or stale record): never show What's New.
+    clearPendingPostUpdate();
+  }
+
+  if (lastSeen === null) {
+    if (hasExistingUserState()) {
+      if (bundledNotes) {
+        state.whatsNew = {
+          version: currentVersion,
+          fromVersion: null,
+          notes: bundledNotes,
+        };
+      } else {
+        pendingManualUpgradeFrom = null;
+      }
+    } else {
+      saveLastSeenVersion(currentVersion);
+    }
+    return;
+  }
+
+  const cmp = compareSemver(currentVersion, lastSeen);
+  if (cmp !== null && cmp > 0) {
+    if (bundledNotes) {
+      state.whatsNew = {
+        version: currentVersion,
+        fromVersion: lastSeen,
+        notes: bundledNotes,
+      };
+    } else {
+      pendingManualUpgradeFrom = lastSeen;
+    }
+  } else if (cmp === null || cmp < 0) {
+    saveLastSeenVersion(currentVersion);
+  }
+}
+
 function syncUpdateDialog() {
   const dialog = getUpdateDialog();
-  const u = state.update;
-  if (!supportsNativeDialog(dialog) || !u) return;
+  if (!supportsNativeDialog(dialog)) return;
   const L = state.lang;
+  const mode = state.updateDialogMode;
+
+  if (mode === 'whats-new') {
+    const info = state.whatsNew;
+    if (!info) return;
+    const notes = info.notes.trim();
+    dialog.setAttribute('closedby', 'any');
+    dialog.dataset.renderedLang = L;
+    dialog.dataset.renderedVersion = info.version;
+    dialog.dataset.renderedMode = mode;
+
+    const showFrom =
+      Boolean(info.fromVersion) &&
+      compareSemver(info.version, info.fromVersion!) !== 0;
+    const versionsHtml = showFrom
+      ? `
+        <div class="update-dialog-versions tabular">
+          <span class="version-badge">v${esc(info.fromVersion)}</span>
+          <span class="update-dialog-arrow" aria-hidden="true">→</span>
+          <span class="version-badge is-success">v${esc(info.version)}</span>
+        </div>
+      `
+      : `
+        <div class="update-dialog-versions tabular">
+          <span class="version-badge is-success">v${esc(info.version)}</span>
+        </div>
+      `;
+
+    dialog.innerHTML = `
+      <div class="update-dialog-form">
+        <div class="update-dialog-head">
+          <div class="update-dialog-icon is-success" aria-hidden="true">${ICONS.sparkles}</div>
+          <div class="update-dialog-title-wrap">
+            <h1 id="updateDialogTitle" class="update-dialog-title">${esc(
+              t(L, 'Đã cập nhật lên phiên bản mới', 'Updated to New Version')
+            )}</h1>
+            ${versionsHtml}
+          </div>
+        </div>
+        <p id="updateDialogDesc" class="update-dialog-desc">${esc(
+          notes
+            ? t(
+                L,
+                'ALPHA Mesh Optimizer đã được cập nhật thành công. Nội dung thay đổi trong phiên bản này:',
+                'ALPHA Mesh Optimizer has been updated successfully. Here is what changed in this version:'
+              )
+            : t(
+                L,
+                'ALPHA Mesh Optimizer đã được cập nhật thành công lên phiên bản mới nhất.',
+                'ALPHA Mesh Optimizer has been updated successfully to the latest version.'
+              )
+        )}</p>
+        ${
+          notes
+            ? `<div class="update-dialog-notes is-whats-new" tabindex="0" role="region" aria-label="${esc(
+                t(L, 'Nội dung cập nhật', 'Release notes')
+              )}">${renderReleaseNotesHtml(notes, L)}</div>`
+            : ''
+        }
+        <div class="update-dialog-actions">
+          <button type="button" class="btn primary" data-update-action="close" autofocus>${esc(
+            t(L, 'Đã hiểu', 'Got it')
+          )}</button>
+        </div>
+      </div>
+    `;
+    return;
+  }
+
+  const u = state.update;
+  if (!u) return;
   const notes = u.notes.trim();
   const selfUpdate = u.canSelfUpdate !== false;
-  const mode = state.updateDialogMode;
 
   dialog.setAttribute('closedby', isUpdateDialogLocked() ? 'none' : 'any');
   dialog.dataset.renderedLang = L;
@@ -1878,7 +2314,7 @@ function syncUpdateDialog() {
         notes
           ? `<div class="update-dialog-notes" tabindex="0" role="region" aria-label="${esc(
               t(L, 'Ghi chú phát hành', 'Release notes')
-            )}">${esc(notes)}</div>`
+            )}">${renderReleaseNotesHtml(notes, L)}</div>`
           : ''
       }
       <div class="update-dialog-actions">
@@ -1912,12 +2348,14 @@ function openUpdateDialog() {
   }
 }
 
-function maybeAutoShowUpdateDialog() {
+function maybeShowWhatsNewDialog() {
   const dialog = getUpdateDialog();
   if (
     !supportsNativeDialog(dialog) ||
-    !state.update ||
-    state.updateDialogAutoShown ||
+    !state.whatsNew ||
+    state.whatsNewShown ||
+    state.updateDialogOpen ||
+    dialog.open ||
     state.busy ||
     state.batchRunning ||
     state.updating ||
@@ -1925,8 +2363,51 @@ function maybeAutoShowUpdateDialog() {
   ) {
     return;
   }
-  state.updateDialogAutoShown = true;
-  openUpdateDialog();
+  if (document.hidden) {
+    if (!whatsNewVisibilityWired) {
+      whatsNewVisibilityWired = true;
+      const onVisible = () => {
+        if (document.hidden) return;
+        document.removeEventListener('visibilitychange', onVisible);
+        whatsNewVisibilityWired = false;
+        maybeShowWhatsNewDialog();
+      };
+      document.addEventListener('visibilitychange', onVisible);
+    }
+    return;
+  }
+  state.whatsNewShown = true;
+  saveLastSeenVersion(state.whatsNew.version);
+  clearPendingPostUpdate();
+  closeOnboardingTour(false);
+  state.updateDialogMode = 'whats-new';
+  state.updateError = '';
+  state.updateDialogOpen = true;
+  syncUpdateDialog();
+  if (!dialog.open) {
+    dialog.showModal();
+  }
+}
+
+function maybeAutoShowUpdateDialog() {
+  const dialog = getUpdateDialog();
+  if (
+    !supportsNativeDialog(dialog) ||
+    state.updateDialogOpen ||
+    dialog.open ||
+    state.busy ||
+    state.batchRunning ||
+    state.updating ||
+    state.passwordPrompt
+  ) {
+    return;
+  }
+  if (state.update && !state.updateDialogAutoShown) {
+    state.updateDialogAutoShown = true;
+    openUpdateDialog();
+    return;
+  }
+  maybeShowWhatsNewDialog();
 }
 
 function wireUpdateDialog() {
@@ -1949,9 +2430,13 @@ function wireUpdateDialog() {
       return;
     }
     dialog.returnValue = '';
+    const closedMode = state.updateDialogMode;
     state.updateDialogOpen = false;
     state.updateDialogMode = 'confirm';
     state.updateError = '';
+    if (closedMode === 'whats-new') {
+      state.whatsNew = null;
+    }
   });
 
   dialog.addEventListener('click', (ev) => {
@@ -3912,11 +4397,15 @@ function render() {
   wireEvents();
   syncTourOverlay(true);
   const updDlg = getUpdateDialog();
+  const activeDialogVersion =
+    state.updateDialogMode === 'whats-new'
+      ? state.whatsNew?.version
+      : state.update?.latest;
   if (
     state.updateDialogOpen &&
     updDlg?.open &&
     (updDlg.dataset.renderedLang !== state.lang ||
-      updDlg.dataset.renderedVersion !== state.update?.latest ||
+      updDlg.dataset.renderedVersion !== activeDialogVersion ||
       updDlg.dataset.renderedMode !== state.updateDialogMode)
   ) {
     syncUpdateDialog();
@@ -4478,8 +4967,10 @@ async function boot() {
     console.debug('open-file listener skipped:', err);
   }
 
+  let capsLoaded = false;
   try {
     state.caps = await invoke<Capabilities>('get_capabilities');
+    capsLoaded = true;
   } catch (err) {
     console.debug('get_capabilities unavailable, using fallback:', err);
     state.caps = {
@@ -4488,6 +4979,9 @@ async function boot() {
       cpuThreads: 4,
       initialFile: null,
     };
+  }
+  if (capsLoaded && state.caps?.version) {
+    initPostUpdateTracking(state.caps.version);
   }
   try {
     const wp = await invoke<WebProfileInfo>('get_web_profile');
@@ -4506,6 +5000,9 @@ async function boot() {
     );
   }
   render();
+  if (!state.caps?.initialFile) {
+    maybeShowWhatsNewDialog();
+  }
 
   const rerenderForFfmpegStatus = () => {
     if (state.busy || state.batchRunning || state.passwordPrompt) {
@@ -4604,10 +5101,42 @@ async function boot() {
     .then((u) => {
       if (u.available) {
         state.update = u;
+        if (pendingManualUpgradeFrom !== undefined) {
+          pendingManualUpgradeFrom = undefined;
+          if (capsLoaded && state.caps?.version) {
+            saveLastSeenVersion(state.caps.version);
+          }
+        }
         if (!state.busy && !state.batchRunning && !state.passwordPrompt) {
           render();
           maybeAutoShowUpdateDialog();
         }
+        return;
+      }
+
+      if (!capsLoaded || !state.caps?.version) return;
+      const curVer = state.caps.version;
+      if (compareSemver(u.latest, curVer) === 0) {
+        if (pendingManualUpgradeFrom !== undefined && !state.whatsNewShown) {
+          state.whatsNew = {
+            version: curVer,
+            fromVersion: pendingManualUpgradeFrom,
+            notes: u.notes,
+          };
+          pendingManualUpgradeFrom = undefined;
+          if (!state.caps.initialFile || state.analysis || state.videoAnalysis) {
+            maybeShowWhatsNewDialog();
+          }
+        } else if (state.whatsNew && !state.whatsNew.notes.trim() && u.notes.trim()) {
+          state.whatsNew = { ...state.whatsNew, notes: u.notes };
+          if (state.updateDialogOpen && state.updateDialogMode === 'whats-new') {
+            syncUpdateDialog();
+          }
+        }
+      } else if (pendingManualUpgradeFrom !== undefined) {
+        // Running a version ahead of the published manifest (e.g. local build): do not show mismatched notes.
+        pendingManualUpgradeFrom = undefined;
+        saveLastSeenVersion(curVer);
       }
     })
     .catch((err) => console.debug('check_update skipped:', err));

@@ -393,6 +393,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GITHUB_SHA: ${{ github.sha }}
         run: |
+          [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false)
           $files = @(
             "build/release/alpha-mesh-optimizer-setup-v$env:RELEASE_VERSION.exe",
             "build/release/alpha-mesh-optimizer-windows-v$env:RELEASE_VERSION.zip",
@@ -405,17 +406,48 @@ jobs:
           $exists = ($LASTEXITCODE -eq 0)
           $ErrorActionPreference = $prevEap
 
+          $changelogNotes = ""
+          if (Test-Path -LiteralPath "CHANGELOG.md") {
+            $clLines = [System.IO.File]::ReadAllText("CHANGELOG.md", (New-Object System.Text.UTF8Encoding($false))) -split "`r?`n"
+            $start = -1
+            $end = $clLines.Length
+            $escapedVer = [regex]::Escape($env:RELEASE_VERSION)
+            for ($i = 0; $i -lt $clLines.Length; $i++) {
+              if ($start -eq -1) {
+                if ($clLines[$i] -match "^##[ \t]+\[?v?$escapedVer(?:\]|\s|$)") { $start = $i + 1 }
+              } elseif ($clLines[$i] -match '^##[ \t]+') {
+                $end = $i
+                break
+              }
+            }
+            if ($start -ne -1 -and $end -gt $start) {
+              $changelogNotes = ($clLines[$start..($end - 1)] -join "`n").Trim()
+            }
+          }
+
+          $changelogFile = Join-Path $env:RUNNER_TEMP "changelog-notes.md"
+          if ($changelogNotes) {
+            [System.IO.File]::WriteAllText($changelogFile, $changelogNotes, (New-Object System.Text.UTF8Encoding($false)))
+          }
+
           if (-not $exists) {
             $ghArgs = @(
               "release", "create", "$env:RELEASE_TAG",
               "--target", "$env:GITHUB_SHA",
-              "--title", "ALPHA Mesh Optimizer $env:RELEASE_TAG",
-              "--generate-notes"
+              "--title", "ALPHA Mesh Optimizer $env:RELEASE_TAG"
             )
+            if ($changelogNotes) {
+              $ghArgs += @("--notes-file", $changelogFile)
+            } else {
+              $ghArgs += "--generate-notes"
+            }
             if ($env:IS_PRERELEASE -eq "true") {
               $ghArgs += "--prerelease"
             }
             & gh @ghArgs
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          } elseif ($changelogNotes) {
+            & gh release edit "$env:RELEASE_TAG" --notes-file $changelogFile
             if ($LASTEXITCODE) { exit $LASTEXITCODE }
           }
 
@@ -427,7 +459,8 @@ jobs:
           $meta = $metaJson | ConvertFrom-Json
           Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value "url=$($meta.url)"
           $notesFile = Join-Path $env:RUNNER_TEMP "release-notes.txt"
-          [System.IO.File]::WriteAllText($notesFile, ($meta.body + ""), (New-Object System.Text.UTF8Encoding($false)))
+          $finalNotes = if ($changelogNotes) { $changelogNotes } else { $meta.body + "" }
+          [System.IO.File]::WriteAllText($notesFile, $finalNotes, (New-Object System.Text.UTF8Encoding($false)))
           Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value "notes_file=$notesFile"
 
       - name: Upload to Backblaze B2 and verify CDN

@@ -480,11 +480,11 @@ mod tests {
     fn same_or_older_version_is_not_available() {
         let name = "alpha-mesh-optimizer-windows-v1.0.0.zip";
         let url = format!("{RELEASE_PREFIX}{name}");
-        assert!(
-            !pick_update_for(&manifest(name, "1.0.0", &url, ""), "1.0.0", "windows", "zip", true, "zip")
-                .unwrap()
-                .available
-        );
+        let same = pick_update_for(&manifest(name, "1.0.0", &url, ""), "1.0.0", "windows", "zip", true, "zip")
+            .unwrap();
+        assert!(!same.available);
+        assert_eq!(same.latest, "1.0.0");
+        assert_eq!(same.notes, "notes");
         assert!(
             !pick_update_for(&manifest(name, "0.9.0", &url, ""), "1.0.0", "windows", "zip", true, "zip")
                 .unwrap()

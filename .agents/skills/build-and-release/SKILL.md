@@ -23,6 +23,12 @@ Build, verify, package, and publish **ALPHA Mesh Optimizer** (`tools/alpha-mesh-
   - Default CDN base: `https://download.giaiphapsangtao.com/file/alpha-studio`
 - **Security rules:** NEVER commit `.env`, print/log B2 keys or `GITHUB_TOKEN`, or bundle credentials inside `src-tauri/` or frontend `dist/`.
 
+## Release Notes (Single Source of Truth)
+
+- Ghi nội dung cập nhật song ngữ **VI / EN** (góc nhìn người dùng, không nhắc tên file/hàm nội bộ) trong `CHANGELOG.md` theo header `## [X.Y.Z] - YYYY-MM-DD` với 2 mục `### 🇻🇳 Tiếng Việt` và `### 🇬🇧 English`.
+- `/pre-commit-review` (`review_scope.py bump-version`) tự phát hiện `CHANGELOG.md` và nhắc bổ sung mục cho bản mới mỗi khi tăng version.
+- Cả `release.ps1` (phát hành cục bộ), `.github/workflows/release.yml` (GitHub Release + B2 `version.json`), và hộp thoại cập nhật / sau cập nhật trong app (`src/main.ts`) đều tự động trích đúng mục `## [X.Y.Z]` từ `CHANGELOG.md` và lọc hiển thị theo ngôn ngữ `VI`/`EN` đang chọn.
+
 ## Pre-build Verification Gate
 
 Before packaging (unless `-SkipChecks` is explicitly passed on `build.ps1`):

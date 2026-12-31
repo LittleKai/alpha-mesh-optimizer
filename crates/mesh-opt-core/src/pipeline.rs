@@ -37,6 +37,12 @@ pub(crate) fn is_ledstudio_path(path: &Path) -> bool {
         .is_some_and(|s| s.eq_ignore_ascii_case("ledstudio"))
 }
 
+fn is_glb_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|s| s.eq_ignore_ascii_case("glb"))
+}
+
 pub(crate) fn ensure_distinct_paths(in_path: &Path, out_path: &Path) -> Result<(), OptError> {
     let in_canon = in_path.canonicalize().map_err(OptError::Io)?;
     if let Ok(out_canon) = out_path.canonicalize() {
@@ -2552,6 +2558,283 @@ where
     })
 }
 
+#[allow(clippy::too_many_arguments)]
+fn optimize_glb_preserving_rig<F>(
+    in_path: &Path,
+    out_path: &Path,
+    mut scene: StageScene,
+    input_bytes: u64,
+    config: &JobConfig,
+    started: Instant,
+    cancel: &CancelToken,
+    on_progress: &mut F,
+) -> Result<OptimizationReport, OptError>
+where
+    F: FnMut(ProgressEvent) + Send,
+{
+    let in_name = in_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("model");
+    let pre_analysis = analyze_scene(&scene, in_name, input_bytes);
+    let raw_bytes = fs::read(in_path)?;
+    cancel.check()?;
+
+    let mut effective_config = config.to_profile();
+    let mut config_adjustments: Vec<String> = Vec::new();
+    if effective_config.merge_static_by_material {
+        effective_config.merge_static_by_material = false;
+        config_adjustments.push("mergeStaticByMaterial -> false (rig/animation preserved)".to_string());
+    }
+    if effective_config.preserve_instances {
+        effective_config.preserve_instances = false;
+        config_adjustments.push("preserveInstances -> false (rig/animation preserved)".to_string());
+    }
+    if effective_config.strip_textures {
+        effective_config.strip_textures = false;
+        config_adjustments.push("stripTextures -> false (rig/animation preserved)".to_string());
+    }
+    let effective_max_tex = if config.fit_web_budget && config.max_tex_size == 0 {
+        2048
+    } else if config.fit_web_budget {
+        config.max_tex_size.min(2048)
+    } else {
+        config.max_tex_size
+    };
+    if effective_max_tex != config.max_tex_size {
+        effective_config.max_tex_size = effective_max_tex;
+        config_adjustments.push(format!(
+            "maxTexSize {} -> {}px (fitWebBudget)",
+            config.max_tex_size, effective_max_tex
+        ));
+    }
+
+    on_progress(ProgressEvent {
+        phase: "textures".to_string(),
+        done: 0,
+        total: scene.textures.len().max(1),
+        message: "Optimizing textures/buffers while preserving skins & animations...".to_string(),
+    });
+
+    let use_meshopt = matches!(config.export_compat, ExportCompatMode::Meshopt);
+    let use_webp = use_meshopt;
+    let mut auto_switched_to_meshopt = false;
+
+    let mut preserved = crate::ledstudio::optimize_glb_preserve_rig(
+        &raw_bytes,
+        effective_max_tex,
+        config.webp_quality,
+        use_webp,
+        use_meshopt,
+        None,
+        cancel,
+    )?;
+
+    if config.export_compat == ExportCompatMode::Auto && !use_meshopt {
+        let cur_len = preserved.as_ref().map_or(raw_bytes.len(), |r| r.bytes.len());
+        if (cur_len as u64) > WEB_STAGE_MAX_BYTES {
+            if let Some(mo_res) = crate::ledstudio::optimize_glb_preserve_rig(
+                &raw_bytes,
+                effective_max_tex,
+                config.webp_quality,
+                true,
+                true,
+                None,
+                cancel,
+            )? {
+                if mo_res.bytes.len() < cur_len {
+                    preserved = Some(mo_res);
+                    auto_switched_to_meshopt = true;
+                    effective_config.export_compat = ExportCompatMode::Meshopt;
+                    config_adjustments
+                        .push("exportCompat auto -> meshopt (> 30 MB Web budget)".to_string());
+                }
+            }
+        }
+    }
+
+    let mut warnings: Vec<String> = std::mem::take(&mut scene.warnings)
+        .into_iter()
+        .filter(|w| {
+            !w.starts_with("Input contains skins/animations/morph targets:")
+                && !w.starts_with("Input uses glTF extension(s) not preserved on export")
+        })
+        .collect();
+    let (mut out_bytes, final_used_meshopt, decoded_meshopt_bytes, was_optimized) =
+        if let Some(res) = preserved {
+            for (img_i, w, h) in res.image_dims {
+                if let Some(tex) = scene.textures.get_mut(img_i) {
+                    tex.width = w;
+                    tex.height = h;
+                }
+            }
+            warnings.push(
+                "Input contains skins/animations/morph targets: preserved original hierarchy, skins, inverseBindMatrices, JOINTS_0/WEIGHTS_0, animation tracks, morph targets, and extras; skipped simplification and static merge (optimized textures/buffers in-place)."
+                    .to_string(),
+            );
+            (
+                res.bytes,
+                res.used_meshopt,
+                res.decoded_meshopt_bytes,
+                true,
+            )
+        } else {
+            let (orig_meshopt, orig_decoded) =
+                crate::ledstudio::inspect_glb_meshopt_usage(&raw_bytes);
+            warnings.push(
+                "Input contains skins/animations/morph targets: preserved original GLB bytes untouched (no further texture/buffer savings under current settings)."
+                    .to_string(),
+            );
+            (raw_bytes.clone(), orig_meshopt, orig_decoded, false)
+        };
+    if final_used_meshopt && effective_config.export_compat != ExportCompatMode::Meshopt {
+        effective_config.export_compat = ExportCompatMode::Meshopt;
+        config_adjustments.push(
+            "exportCompat -> meshopt (existing EXT_meshopt_compression preserved with rig)"
+                .to_string(),
+        );
+    }
+    if auto_switched_to_meshopt {
+        warnings.push(
+            "Auto-switched to EXT_meshopt_compression to keep output <= 30 MB for Web (choose Universal mode for Blender / 3D Viewer)."
+                .to_string(),
+        );
+    }
+
+    let mut post_analysis = analyze_scene(&scene, "optimized.glb", out_bytes.len() as u64);
+    let mut web_blocking_reasons = evaluate_web_hard_block(&post_analysis, decoded_meshopt_bytes);
+    let mut web_ready = web_blocking_reasons.is_empty();
+
+    if was_optimized {
+        let mut stamp = AlphaOptimizerStamp {
+            schema: 1,
+            tool_version: crate::core_version().to_string(),
+            web_ready,
+            fit_web_budget: config.fit_web_budget,
+            expanded_tris: post_analysis.total_tris,
+            draw_calls: post_analysis.mesh_count,
+            decoded_meshopt_bytes,
+            max_tex_dim: post_analysis.max_tex_dim,
+            preserve_instances: None,
+            unique_tris: None,
+            rendered_tris: None,
+            instanced_groups: None,
+            total_instances: None,
+            instance_vram_bytes: None,
+            quality_status: Some(QualityStatus::Ok),
+        };
+        if let Ok(mut stamped) = crate::ledstudio::stamp_glb_asset_extras(&out_bytes, &stamp) {
+            if stamped.len() < raw_bytes.len() {
+                let stamped_analysis =
+                    analyze_scene(&scene, "optimized.glb", stamped.len() as u64);
+                let stamped_blocking =
+                    evaluate_web_hard_block(&stamped_analysis, decoded_meshopt_bytes);
+                let stamped_ready = stamped_blocking.is_empty();
+                if stamped_ready != stamp.web_ready {
+                    stamp.web_ready = stamped_ready;
+                    if let Ok(re_stamped) =
+                        crate::ledstudio::stamp_glb_asset_extras(&out_bytes, &stamp)
+                    {
+                        if re_stamped.len() < raw_bytes.len() {
+                            stamped = re_stamped;
+                        }
+                    }
+                }
+                post_analysis =
+                    analyze_scene(&scene, "optimized.glb", stamped.len() as u64);
+                web_blocking_reasons =
+                    evaluate_web_hard_block(&post_analysis, decoded_meshopt_bytes);
+                web_ready = web_blocking_reasons.is_empty();
+                out_bytes = stamped;
+            }
+        }
+    }
+
+    let output_bytes = out_bytes.len() as u64;
+    write_glb_atomic(out_path, &out_bytes)?;
+
+    let byte_savings_pct = if input_bytes > 0 {
+        ((1.0 - (output_bytes as f64 / input_bytes as f64)) * 1000.0).round() / 10.0
+    } else {
+        0.0
+    };
+    let mesh_results: Vec<MeshOptResultItem> = scene
+        .meshes
+        .iter()
+        .enumerate()
+        .map(|(idx, m)| {
+            let tris = m.tri_count();
+            MeshOptResultItem {
+                index: idx,
+                name: m.name.clone(),
+                before_tris: tris,
+                after_tris: tris,
+                actual_error: 0.0,
+                skipped: true,
+                reason: "rig_preserved".to_string(),
+            }
+        })
+        .collect();
+    let exceeds_web_tri_cap = post_analysis.total_tris > WEB_IMPORT_MAX_TRIS;
+    let post_reasons = post_analysis.reasons;
+    let post_heavy = !post_reasons.is_empty();
+
+    on_progress(ProgressEvent {
+        phase: "done".to_string(),
+        done: 1,
+        total: 1,
+        message: "Done".to_string(),
+    });
+
+    Ok(OptimizationReport {
+        input_path: in_path.to_string_lossy().into_owned(),
+        output_path: out_path.to_string_lossy().into_owned(),
+        input_bytes,
+        output_bytes,
+        byte_savings_pct,
+        before_tris: pre_analysis.total_tris,
+        after_tris: post_analysis.total_tris,
+        tri_savings_pct: 0.0,
+        before_mesh_count: pre_analysis.mesh_count,
+        mesh_count: post_analysis.mesh_count,
+        texture_count: post_analysis.texture_count,
+        elapsed_ms: started.elapsed().as_millis() as u64,
+        exceeds_web_tri_cap,
+        post_heavy,
+        post_reasons,
+        warnings,
+        mesh_results,
+        is_ledstudio: false,
+        output_kind: "glb".to_string(),
+        characters_optimized: 0,
+        character_bytes_before: 0,
+        character_bytes_after: 0,
+        videos_optimized: 0,
+        video_bytes_before: 0,
+        video_bytes_after: 0,
+        crops_rescaled: 0,
+        web_ready,
+        web_blocking_reasons,
+        decoded_meshopt_bytes,
+        passes_run: 1,
+        used_meshopt: final_used_meshopt,
+        preserved_instances: false,
+        unique_tris: post_analysis.unique_tris,
+        draw_calls: post_analysis.mesh_count,
+        instanced_groups: 0,
+        total_instances: 0,
+        instance_vram_bytes: 0,
+        effective_config,
+        profile_version: WEB_PROFILE_VERSION,
+        config_adjustments,
+        quality: QualityReport {
+            measured_mesh_count: scene.meshes.len(),
+            ..Default::default()
+        },
+        simplify_engine: config.simplify_engine,
+    })
+}
+
 pub fn optimize_file<F>(
     in_path: &Path,
     out_path: &Path,
@@ -2585,6 +2868,19 @@ where
     });
     let scene = load_stage_scene(in_path, config.memory_limit_bytes, cancel)?;
     cancel.check()?;
+
+    if is_glb_path(in_path) && scene.has_animations {
+        return optimize_glb_preserving_rig(
+            in_path,
+            out_path,
+            scene,
+            input_bytes,
+            config,
+            started,
+            cancel,
+            &mut on_progress,
+        );
+    }
 
     let in_name = in_path
         .file_name()
@@ -5559,5 +5855,433 @@ f 9 11 12
             );
         }
         assert!(out.warnings.iter().any(|w| w.contains("Deduplicated")));
+    }
+
+    fn build_rigged_test_glb(big_texture: bool) -> Vec<u8> {
+        use image::{ImageBuffer, ImageFormat, Rgba};
+        use std::io::Cursor;
+
+        let dim = if big_texture { 256u32 } else { 1u32 };
+        let img = ImageBuffer::from_fn(dim, dim, |x, y| {
+            Rgba([
+                ((x.wrapping_mul(3).wrapping_add(y)) & 255) as u8,
+                ((y.wrapping_mul(5)) & 255) as u8,
+                ((x.wrapping_add(y.wrapping_mul(2))) & 255) as u8,
+                255,
+            ])
+        });
+        let mut png_bytes = Vec::new();
+        img.write_to(&mut Cursor::new(&mut png_bytes), ImageFormat::Png)
+            .unwrap();
+
+        let vcount = 64usize;
+        let mut pos_b = Vec::with_capacity(vcount * 12);
+        let mut nrm_b = Vec::with_capacity(vcount * 12);
+        let mut uv_b = Vec::with_capacity(vcount * 8);
+        let mut jnt_b = Vec::with_capacity(vcount * 4);
+        let mut wgt_b = Vec::with_capacity(vcount * 16);
+        for i in 0..vcount {
+            let x = (i % 8) as f32 * 0.1;
+            let y = (i / 8) as f32 * 0.1;
+            for f in [x, y, 0.0f32] {
+                pos_b.extend_from_slice(&f.to_le_bytes());
+            }
+            for f in [0.0f32, 0.0, 1.0] {
+                nrm_b.extend_from_slice(&f.to_le_bytes());
+            }
+            for f in [(i % 8) as f32 / 8.0, (i / 8) as f32 / 8.0] {
+                uv_b.extend_from_slice(&f.to_le_bytes());
+            }
+            jnt_b.extend_from_slice(&[0u8, 1, 0, 0]);
+            for f in [0.75f32, 0.25, 0.0, 0.0] {
+                wgt_b.extend_from_slice(&f.to_le_bytes());
+            }
+        }
+        let mut idx_b = Vec::new();
+        for t in 0..60u16 {
+            for idx in [t, (t + 1) % vcount as u16, (t + 2) % vcount as u16] {
+                idx_b.extend_from_slice(&idx.to_le_bytes());
+            }
+        }
+        let ibm_vals: [f32; 32] = [
+            1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+            1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, -0.5, 0.0, 1.0,
+        ];
+        let ibm_b: Vec<u8> = ibm_vals.iter().flat_map(|f| f.to_le_bytes()).collect();
+        let anim_t_b: Vec<u8> = [0.0f32, 1.0].iter().flat_map(|f| f.to_le_bytes()).collect();
+        let anim_v_b: Vec<u8> = [0.0f32, 0.0, 0.0, 0.0, 0.2, 0.0]
+            .iter()
+            .flat_map(|f| f.to_le_bytes())
+            .collect();
+
+        let mut bin = Vec::new();
+        let mut bvs = Vec::new();
+        let mut push_bv = |data: &[u8], stride: Option<usize>| {
+            let off = bin.len();
+            bin.extend_from_slice(data);
+            while !bin.len().is_multiple_of(4) {
+                bin.push(0);
+            }
+            let idx = bvs.len();
+            let mut bv = serde_json::json!({
+                "buffer": 0,
+                "byteOffset": off,
+                "byteLength": data.len(),
+            });
+            if let Some(s) = stride {
+                bv.as_object_mut()
+                    .unwrap()
+                    .insert("byteStride".to_string(), serde_json::json!(s));
+            }
+            bvs.push(bv);
+            idx
+        };
+
+        let bv_pos = push_bv(&pos_b, Some(12));
+        let bv_nrm = push_bv(&nrm_b, Some(12));
+        let bv_uv = push_bv(&uv_b, Some(8));
+        let bv_jnt = push_bv(&jnt_b, Some(4));
+        let bv_wgt = push_bv(&wgt_b, Some(16));
+        let bv_idx = push_bv(&idx_b, None);
+        let bv_ibm = push_bv(&ibm_b, None);
+        let bv_at = push_bv(&anim_t_b, None);
+        let bv_av = push_bv(&anim_v_b, None);
+        let bv_img = push_bv(&png_bytes, None);
+
+        let doc = serde_json::json!({
+            "asset": {
+                "version": "2.0",
+                "generator": "Tripo Test",
+                "extras": {
+                    "ai_generated": true,
+                    "ai_source": "Tripo",
+                    "title": "Rigged Bot",
+                    "made_with": { "model": "Tripo AI" }
+                }
+            },
+            "scene": 0,
+            "scenes": [{ "name": "RigScene", "nodes": [0, 4] }],
+            "nodes": [
+                { "name": "Armature", "extras": { "role": "armature" }, "children": [1, 2] },
+                { "name": "Body", "extras": { "role": "skinned_mesh" }, "mesh": 0, "skin": 0 },
+                { "name": "Hips", "extras": { "role": "joint" }, "translation": [0.0, 0.5, 0.0], "children": [3] },
+                { "name": "Spine", "extras": { "role": "joint" }, "rotation": [0.0, 0.0, 0.0, 1.0], "translation": [0.0, 0.4, 0.0] },
+                { "name": "StaticProp", "mesh": 1, "translation": [2.0, 0.0, 0.0] }
+            ],
+            "skins": [{ "joints": [2, 3], "skeleton": 2, "inverseBindMatrices": 6 }],
+            "animations": [
+                {
+                    "name": "Idle",
+                    "samplers": [{ "input": 7, "output": 8, "interpolation": "LINEAR" }],
+                    "channels": [{ "sampler": 0, "target": { "node": 3, "path": "translation" } }]
+                },
+                {
+                    "name": "Walk",
+                    "samplers": [{ "input": 7, "output": 8, "interpolation": "LINEAR" }],
+                    "channels": [{ "sampler": 0, "target": { "node": 2, "path": "translation" } }]
+                }
+            ],
+            "meshes": [
+                {
+                    "name": "BodyMesh",
+                    "primitives": [{
+                        "attributes": {
+                            "POSITION": 0,
+                            "NORMAL": 1,
+                            "TEXCOORD_0": 2,
+                            "JOINTS_0": 3,
+                            "WEIGHTS_0": 4
+                        },
+                        "indices": 5,
+                        "material": 0
+                    }]
+                },
+                {
+                    "name": "PropMesh",
+                    "primitives": [{
+                        "attributes": { "POSITION": 0, "NORMAL": 1, "TEXCOORD_0": 2 },
+                        "indices": 5,
+                        "material": 0
+                    }]
+                }
+            ],
+            "materials": [{
+                "name": "BotMat",
+                "pbrMetallicRoughness": {
+                    "baseColorTexture": { "index": 0 }
+                }
+            }],
+            "textures": [{ "source": 0 }],
+            "images": [{ "bufferView": bv_img, "mimeType": "image/png" }],
+            "accessors": [
+                { "bufferView": bv_pos, "componentType": 5126, "count": vcount, "type": "VEC3", "min": [0.0, 0.0, 0.0], "max": [0.7, 0.7, 0.0] },
+                { "bufferView": bv_nrm, "componentType": 5126, "count": vcount, "type": "VEC3" },
+                { "bufferView": bv_uv, "componentType": 5126, "count": vcount, "type": "VEC2" },
+                { "bufferView": bv_jnt, "componentType": 5121, "count": vcount, "type": "VEC4" },
+                { "bufferView": bv_wgt, "componentType": 5126, "count": vcount, "type": "VEC4" },
+                { "bufferView": bv_idx, "componentType": 5123, "count": 180, "type": "SCALAR" },
+                { "bufferView": bv_ibm, "componentType": 5126, "count": 2, "type": "MAT4" },
+                { "bufferView": bv_at, "componentType": 5126, "count": 2, "type": "SCALAR", "min": [0.0], "max": [1.0] },
+                { "bufferView": bv_av, "componentType": 5126, "count": 2, "type": "VEC3" }
+            ],
+            "bufferViews": bvs,
+            "buffers": [{ "byteLength": bin.len() }]
+        });
+
+        let mut json_raw = serde_json::to_vec(&doc).unwrap();
+        while !json_raw.len().is_multiple_of(4) {
+            json_raw.push(b' ');
+        }
+        while !bin.len().is_multiple_of(4) {
+            bin.push(0);
+        }
+        let total = 12 + 8 + json_raw.len() + 8 + bin.len();
+        let mut out = Vec::with_capacity(total);
+        out.extend_from_slice(&0x4654_6C67u32.to_le_bytes());
+        out.extend_from_slice(&2u32.to_le_bytes());
+        out.extend_from_slice(&(total as u32).to_le_bytes());
+        out.extend_from_slice(&(json_raw.len() as u32).to_le_bytes());
+        out.extend_from_slice(&0x4E4F_534Au32.to_le_bytes());
+        out.extend_from_slice(&json_raw);
+        out.extend_from_slice(&(bin.len() as u32).to_le_bytes());
+        out.extend_from_slice(&0x004E_4942u32.to_le_bytes());
+        out.extend_from_slice(&bin);
+        out
+    }
+
+    fn parse_glb_json_bytes(glb: &[u8]) -> serde_json::Value {
+        let jlen = u32::from_le_bytes(glb[12..16].try_into().unwrap()) as usize;
+        serde_json::from_slice(&glb[20..20 + jlen]).unwrap()
+    }
+
+    #[test]
+    fn rigged_animated_glb_roundtrip_preserves_skins_animations_extras_and_bypasses_merge() {
+        let dir = std::env::temp_dir().join("alpha_mesh_opt_rigged_glb_rt");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let in_path = dir.join("rigged_in.glb");
+        let out_auto = dir.join("rigged_auto.glb");
+        let out_mo = dir.join("rigged_meshopt.glb");
+        let raw_in = build_rigged_test_glb(true);
+        fs::write(&in_path, &raw_in).unwrap();
+
+        // 1. Auto/Universal mode with --merge-static, --preserve-instances, --strip-textures
+        let cfg_auto = JobConfig {
+            ratio: 0.5,
+            target_error: 0.01,
+            max_tex_size: 2048,
+            webp_quality: 0.8,
+            strip_textures: true,
+            merge_static_by_material: true,
+            preserve_instances: true,
+            export_compat: ExportCompatMode::Auto,
+            ..Default::default()
+        };
+        let rep = optimize_file(&in_path, &out_auto, &cfg_auto, &CancelToken::new(), |_| {})
+            .unwrap();
+        assert!(!rep.used_meshopt, "Auto mode <= 30 MB must emit Pure glTF 2.0");
+        assert!(!rep.effective_config.merge_static_by_material);
+        assert!(!rep.effective_config.preserve_instances);
+        assert!(!rep.effective_config.strip_textures);
+        assert!(rep.output_bytes < rep.input_bytes);
+        assert!(rep.mesh_results.iter().all(|r| r.reason == "rig_preserved" && r.skipped));
+        assert!(rep
+            .warnings
+            .iter()
+            .any(|w| w.contains("preserved original hierarchy, skins")));
+        assert!(!rep
+            .warnings
+            .iter()
+            .any(|w| w.contains("without preserving skeletal animation tracks")));
+
+        let out_bytes = fs::read(&out_auto).unwrap();
+        let doc = parse_glb_json_bytes(&out_bytes);
+        assert_eq!(doc["skins"].as_array().unwrap().len(), 1);
+        assert_eq!(doc["skins"][0]["joints"], serde_json::json!([2, 3]));
+        assert_eq!(doc["skins"][0]["skeleton"], 2);
+        assert_eq!(doc["skins"][0]["inverseBindMatrices"], 6);
+        assert_eq!(doc["animations"].as_array().unwrap().len(), 2);
+        assert_eq!(doc["animations"][0]["name"], "Idle");
+        assert_eq!(doc["animations"][1]["name"], "Walk");
+        let attrs = &doc["meshes"][0]["primitives"][0]["attributes"];
+        assert!(attrs["JOINTS_0"].is_u64());
+        assert!(attrs["WEIGHTS_0"].is_u64());
+        assert_eq!(doc["nodes"][1]["skin"], 0);
+        assert_eq!(doc["nodes"][1]["extras"]["role"], "skinned_mesh");
+        assert_eq!(doc["nodes"][2]["translation"], serde_json::json!([0.0, 0.5, 0.0]));
+        assert_eq!(doc["nodes"][3]["extras"]["role"], "joint");
+        assert_eq!(doc["scenes"][0]["name"], "RigScene");
+        assert_eq!(doc["asset"]["extras"]["ai_source"], "Tripo");
+        assert_eq!(doc["asset"]["extras"]["made_with"]["model"], "Tripo AI");
+        assert!(doc["asset"]["extras"]["alphaMeshOptimizer"].is_object());
+        assert!(doc.get("extensionsRequired").is_none());
+
+        let reloaded = load_stage_scene(&out_auto, 64 * 1024 * 1024, &CancelToken::new()).unwrap();
+        assert!(reloaded.has_animations);
+        assert_eq!(reloaded.meshes.len(), 2);
+
+        // 2. Meshopt mode also preserves skins/animations/extras/JOINTS_0/WEIGHTS_0
+        let cfg_mo = JobConfig {
+            ratio: 0.5,
+            target_error: 0.01,
+            max_tex_size: 2048,
+            webp_quality: 0.8,
+            export_compat: ExportCompatMode::Meshopt,
+            ..Default::default()
+        };
+        let rep_mo = optimize_file(&in_path, &out_mo, &cfg_mo, &CancelToken::new(), |_| {})
+            .unwrap();
+        assert!(rep_mo.used_meshopt);
+        assert!(rep_mo.output_bytes < rep_mo.input_bytes);
+        let mo_bytes = fs::read(&out_mo).unwrap();
+        let mo_doc = parse_glb_json_bytes(&mo_bytes);
+        assert_eq!(mo_doc["skins"][0]["joints"], serde_json::json!([2, 3]));
+        assert_eq!(mo_doc["animations"].as_array().unwrap().len(), 2);
+        assert!(mo_doc["meshes"][0]["primitives"][0]["attributes"]["JOINTS_0"].is_u64());
+        assert!(mo_doc["meshes"][0]["primitives"][0]["attributes"]["WEIGHTS_0"].is_u64());
+        assert_eq!(mo_doc["asset"]["extras"]["ai_source"], "Tripo");
+        assert!(mo_doc["extensionsRequired"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v.as_str() == Some("EXT_meshopt_compression")));
+        let reloaded_mo = load_stage_scene(&out_mo, 64 * 1024 * 1024, &CancelToken::new()).unwrap();
+        assert!(reloaded_mo.has_animations);
+
+        // 3. Incompressible rigged GLB returns exact original bytes untouched
+        let in_tiny = dir.join("rigged_tiny.glb");
+        let out_tiny = dir.join("rigged_tiny_out.glb");
+        let raw_tiny = build_rigged_test_glb(false);
+        fs::write(&in_tiny, &raw_tiny).unwrap();
+        let rep_tiny = optimize_file(&in_tiny, &out_tiny, &cfg_auto, &CancelToken::new(), |_| {})
+            .unwrap();
+        assert_eq!(rep_tiny.output_bytes, raw_tiny.len() as u64);
+        assert_eq!(fs::read(&out_tiny).unwrap(), raw_tiny);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rigged_glb_webp_required_downscale_in_universal_clears_extensions_required_and_reports_cleanly()
+    {
+        let dir = std::env::temp_dir().join("alpha_mesh_opt_rigged_webp_req");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        // Build a rigged GLB with a 256x256 WebP image marked in both extensionsUsed and
+        // extensionsRequired, plus KHR_materials_emissive_strength in extensionsUsed.
+        let base_glb = build_rigged_test_glb(true);
+        let jlen = u32::from_le_bytes(base_glb[12..16].try_into().unwrap()) as usize;
+        let mut doc: serde_json::Value = serde_json::from_slice(&base_glb[20..20 + jlen]).unwrap();
+        let bin_hdr = 20 + jlen;
+        let blen = u32::from_le_bytes(base_glb[bin_hdr..bin_hdr + 4].try_into().unwrap()) as usize;
+        let old_bin = &base_glb[bin_hdr + 8..bin_hdr + 8 + blen];
+
+        // Replace image 0 bufferView bytes with high-entropy 512x512 WebP so downscaling to 64px
+        // in Universal mode produces a strictly smaller JPEG.
+        let img512 = image::ImageBuffer::from_fn(512u32, 512u32, |x, y| {
+            let mut h = x.wrapping_mul(374_761_393).wrapping_add(y.wrapping_mul(668_265_263));
+            h = (h ^ (h >> 13)).wrapping_mul(1_274_126_177);
+            h ^= h >> 16;
+            image::Rgba([
+                (h & 255) as u8,
+                ((h >> 8) & 255) as u8,
+                ((h >> 16) & 255) as u8,
+                255,
+            ])
+        });
+        let webp_mem = webp::Encoder::from_rgba(img512.as_raw(), 512, 512).encode(95.0);
+        let webp_bytes: &[u8] = &webp_mem;
+
+        let mut new_bin = old_bin.to_vec();
+        while !new_bin.len().is_multiple_of(4) {
+            new_bin.push(0);
+        }
+        let img_bv_idx = doc["images"][0]["bufferView"].as_u64().unwrap() as usize;
+        let new_off = new_bin.len();
+        new_bin.extend_from_slice(webp_bytes);
+        while !new_bin.len().is_multiple_of(4) {
+            new_bin.push(0);
+        }
+        doc["bufferViews"][img_bv_idx]["byteOffset"] = serde_json::json!(new_off);
+        doc["bufferViews"][img_bv_idx]["byteLength"] = serde_json::json!(webp_bytes.len());
+        doc["buffers"][0]["byteLength"] = serde_json::json!(new_bin.len());
+        doc["images"][0]["mimeType"] = serde_json::json!("image/webp");
+        doc["textures"][0] = serde_json::json!({
+            "extensions": { "EXT_texture_webp": { "source": 0 } }
+        });
+        doc["extensionsUsed"] =
+            serde_json::json!(["EXT_texture_webp", "KHR_materials_emissive_strength"]);
+        doc["extensionsRequired"] = serde_json::json!(["EXT_texture_webp"]);
+
+        let mut json_raw = serde_json::to_vec(&doc).unwrap();
+        while !json_raw.len().is_multiple_of(4) {
+            json_raw.push(b' ');
+        }
+        let total = 12 + 8 + json_raw.len() + 8 + new_bin.len();
+        let mut in_glb = Vec::with_capacity(total);
+        in_glb.extend_from_slice(&0x4654_6C67u32.to_le_bytes());
+        in_glb.extend_from_slice(&2u32.to_le_bytes());
+        in_glb.extend_from_slice(&(total as u32).to_le_bytes());
+        in_glb.extend_from_slice(&(json_raw.len() as u32).to_le_bytes());
+        in_glb.extend_from_slice(&0x4E4F_534Au32.to_le_bytes());
+        in_glb.extend_from_slice(&json_raw);
+        in_glb.extend_from_slice(&(new_bin.len() as u32).to_le_bytes());
+        in_glb.extend_from_slice(&0x004E_4942u32.to_le_bytes());
+        in_glb.extend_from_slice(&new_bin);
+
+        let in_path = dir.join("webp_req_in.glb");
+        let out_path = dir.join("webp_req_out.glb");
+        fs::write(&in_path, &in_glb).unwrap();
+
+        let cfg = JobConfig {
+            ratio: 0.5,
+            target_error: 0.01,
+            max_tex_size: 64,
+            webp_quality: 0.8,
+            export_compat: ExportCompatMode::Universal,
+            ..Default::default()
+        };
+        let rep = optimize_file(&in_path, &out_path, &cfg, &CancelToken::new(), |_| {}).unwrap();
+        assert!(rep.output_bytes < rep.input_bytes);
+        let out_bytes = fs::read(&out_path).unwrap();
+        let out_doc = parse_glb_json_bytes(&out_bytes);
+        // F-01: EXT_texture_webp must be cleared from BOTH extensionsUsed and extensionsRequired.
+        let used_has_webp = out_doc
+            .get("extensionsUsed")
+            .and_then(|v| v.as_array())
+            .is_some_and(|a| a.iter().any(|x| x.as_str() == Some("EXT_texture_webp")));
+        let req_has_webp = out_doc
+            .get("extensionsRequired")
+            .and_then(|v| v.as_array())
+            .is_some_and(|a| a.iter().any(|x| x.as_str() == Some("EXT_texture_webp")));
+        assert!(!used_has_webp, "EXT_texture_webp should be removed from extensionsUsed");
+        assert!(
+            !req_has_webp,
+            "EXT_texture_webp must also be removed from extensionsRequired (glTF 2.0 §3.12)"
+        );
+        // F-03: No stale "stripped in the output GLB" warning on rig-preserving path.
+        assert!(
+            !rep.warnings
+                .iter()
+                .any(|w| w.starts_with("Input uses glTF extension(s) not preserved on export")),
+            "rig-preserving GLB path must not emit stripped-extension warning: {:?}",
+            rep.warnings
+        );
+
+        // F-04: Pre-compressed meshopt rigged GLB re-run in Universal mode reflects Meshopt in effective_config.
+        let mo_in = dir.join("pre_mo_in.glb");
+        let mo_out = dir.join("pre_mo_out.glb");
+        let mo_cfg = JobConfig {
+            max_tex_size: 2048,
+            export_compat: ExportCompatMode::Meshopt,
+            ..Default::default()
+        };
+        optimize_file(&in_path, &mo_in, &mo_cfg, &CancelToken::new(), |_| {}).unwrap();
+        let rep_u = optimize_file(&mo_in, &mo_out, &cfg, &CancelToken::new(), |_| {}).unwrap();
+        assert!(rep_u.used_meshopt);
+        assert_eq!(rep_u.effective_config.export_compat, ExportCompatMode::Meshopt);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
